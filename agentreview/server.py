@@ -1,0 +1,614 @@
+import io
+import json
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import structure, t3
+from .render import compare, coords, png, render_document
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+)
+R = "/api/reviews"
+S = R + "/{rid}"
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">'
+    '<rect width="20" height="20" rx="5" fill="#18181b"/>'
+    '<rect x="4" y="3.5" width="12" height="13" rx="2" stroke="#fff" stroke-width="1.6"/>'
+    '<path d="M6.8 7.5h6.4M6.8 10.5h4" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>'
+    '<circle cx="13" cy="13" r="1.8" fill="#10b981"/>'
+    "</svg>"
+)
+
+
+@app.get("/api/health")
+def health():
+    return {"agentreview": 3}
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return Response(
+        FAVICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.middleware("http")
+async def local(request, call_next):
+    if request.method not in ("GET", "HEAD"):
+        origin = request.headers.get("origin")
+        if request.headers.get("x-review") != "1" or (
+            origin and origin != "http://" + request.headers["host"]
+        ):
+            return Response(status_code=403)
+    response = await call_next(request)
+    if "Cache-Control" not in response.headers:
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@contextmanager
+def db(write=False):
+    folder = Path(os.environ.get("AGENTREVIEW_HOME", Path.home() / ".agentreview"))
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    con = sqlite3.connect(folder / "review.db", timeout=100)
+    try:
+        with con:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY,data TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS images(id TEXT,v INTEGER,p INTEGER,data BLOB,PRIMARY KEY(id,v,p))"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,thread TEXT,v INTEGER,path TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
+            )
+            if write:
+                con.execute("BEGIN IMMEDIATE")
+            yield con
+    finally:
+        con.close()
+
+
+def get(con, rid, version=None):
+    row = con.execute("SELECT data FROM reviews WHERE id=?", (rid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "找不到审阅")
+    s = json.loads(row[0])
+    # The two T3 commands time out after 12s and 25s. A crash in between
+    # leaves the outcome unknown. Never resend automatically.
+    if s.get("delivery") == "sending" and time.time() - s.get("sending_at", 0) > 90:
+        s["delivery"] = "uncertain"
+        s.pop("sending_at", None)
+    if version is not None and version != s["version"]:
+        raise HTTPException(409, "版本已更新，请刷新")
+    return s
+
+
+def save(con, s):
+    con.execute("INSERT OR REPLACE INTO reviews VALUES(?,?)", (s["id"], json.dumps(s)))
+    return s
+
+
+def image(con, rid, v, p):
+    row = con.execute(
+        "SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, v, p)
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "找不到页面")
+    return row[0]
+
+
+def comment(s, cid):
+    for c in s["comments"]:
+        if c["id"] == cid:
+            return c
+    raise HTTPException(404, "找不到批注")
+
+
+def recording_item(s, rec_id):
+    for r in s.get("recordings", []):
+        if r["id"] == rec_id:
+            return r
+    raise HTTPException(404, "找不到录制")
+
+
+def page_elements(con, rid, v, p):
+    row = con.execute(
+        "SELECT data FROM structures WHERE id=? AND v=? AND p=?", (rid, v, p)
+    ).fetchone()
+    if row:
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return []
+    # Lazy backfill for pre-existing artifacts (e.g. uploaded before structures table existed)
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        db_path = Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
+        art_dir = db_path / "artifacts" / rid
+        matches = sorted(art_dir.glob(f"v{v}.*")) if art_dir.exists() else []
+        for candidate in matches:
+            if candidate.suffix.lower() == ".pptx":
+                pages = structure.extract_pptx(candidate.read_bytes())
+                return pages.get(p, [])
+    return []
+
+
+def recompute_status(s):
+    statuses = {c["status"] for c in s["comments"]} | {
+        r["status"] for r in s.get("recordings", [])
+    }
+    if not statuses:
+        s["status"] = "review" if s["version"] > 1 else "draft"
+    elif statuses == {"accepted"}:
+        s["status"] = "approved"
+    elif "open" in statuses:
+        s["status"] = "draft"
+    elif "submitted" in statuses:
+        s["status"] = "submitted"
+    else:
+        s["status"] = "review"
+    if "submitted" not in statuses:
+        s.pop("batch", None)
+        s.pop("delivery", None)
+        s.pop("sending_at", None)
+
+
+@app.get(R)
+def listing():
+    with db() as con:
+        return [
+            {k: s[k] for k in ("id", "name", "version")}
+            for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC")
+            for s in [json.loads(row[0])]
+        ]
+
+
+@app.get(S)
+def review(rid: str):
+    with db() as con:
+        return get(con, rid)
+
+
+@app.get(S + "/pages/{v}/{p}")
+def page(rid: str, v: int, p: int):
+    with db() as con:
+        return Response(
+            image(con, rid, v, p),
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600, immutable"},
+        )
+
+
+@app.get(S + "/elements/{v}/{p}")
+def elements(rid: str, v: int, p: int):
+    with db() as con:
+        get(con, rid)
+        items = page_elements(con, rid, v, p)
+    return Response(
+        json.dumps(items, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Cache-Control": "private, max-age=3600, immutable"},
+    )
+
+
+def add(file, rid=None, version=None, batch=None, managed=False):
+    data = file.file.read(50 * 1024 * 1024 + 1)
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(413, "文件上限 50 MB")
+    name = Path(file.filename or "").name
+    with db(True) as con:
+        s = (
+            get(con, rid, version)
+            if rid
+            else {
+                "id": uuid.uuid4().hex,
+                "name": name,
+                "version": 0,
+                "versions": [],
+                "comments": [],
+                "status": "draft",
+            }
+        )
+        if batch != s.get("batch"):
+            raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
+        pending = any(c["status"] == "submitted" for c in s["comments"]) or any(
+            r["status"] == "submitted" for r in s.get("recordings", [])
+        )
+        if batch and not pending:
+            raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+        v = s["version"] + 1
+        old = s["versions"][-1]["pages"] if rid else 0
+        changes = []
+        try:
+            rendered_pages, structs = render_document(name, data)
+            for n, im in enumerate(rendered_pages, 1):
+                if rid:
+                    prior = (
+                        Image.open(io.BytesIO(image(con, rid, v - 1, n)))
+                        if n <= old
+                        else None
+                    )
+                    boxes = [
+                        c["box"]
+                        for c in s["comments"]
+                        if c["page"] == n
+                        and (
+                            c["status"] == "submitted"
+                            if pending
+                            else c["status"] != "accepted"
+                        )
+                    ]
+                    changes.extend(compare(prior, im, boxes, n))
+                con.execute(
+                    "INSERT INTO images VALUES(?,?,?,?)", (s["id"], v, n, png(im))
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO structures VALUES(?,?,?,?)",
+                    (s["id"], v, n, json.dumps(structs.get(n, []), ensure_ascii=False)),
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                422, "无法渲染，请检查文件格式、加密或 LibreOffice"
+            ) from exc
+        for p in range(n + 1, old + 1):
+            changes.append({"page": p, "box": [0, 0, 1, 1], "unexpected": True})
+        s["versions"].append(
+            {"version": v, "name": name, "pages": n, "changes": changes}
+        )
+        s["version"] = v
+        if managed:
+            s["managed"] = True
+        if managed or s.get("linked") or s.get("managed"):
+            rid_key = s["id"]
+            s.pop("batch", None)
+            s.pop("delivery", None)
+            s.pop("sending_at", None)
+            # Keep an editable copy for the agent, including revisions uploaded via UI.
+            folder = (
+                Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
+                / "artifacts"
+                / rid_key
+            )
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            original = folder / (f"v{v}" + Path(name).suffix.lower())
+            original.write_bytes(data)
+            if managed:
+                con.execute(
+                    "INSERT INTO bindings VALUES(?,?,?,?)",
+                    (rid_key, None, v, str(original)),
+                )
+            else:
+                con.execute(
+                    "UPDATE bindings SET v=?,path=? WHERE id=?", (v, str(original), rid)
+                )
+        if rid:
+            s["status"] = "review"
+            for c in s["comments"]:
+                if c["status"] == "open" and pending:
+                    s["status"] = "draft"
+                elif c["status"] != "accepted":
+                    c["status"] = "review"
+            for r in s.get("recordings", []):
+                if r["status"] == "open" and pending:
+                    s["status"] = "draft"
+                elif r["status"] != "accepted":
+                    r["status"] = "review"
+        return save(con, s)
+
+
+@app.post(R)
+def create(file: UploadFile, managed: bool = Form(False)):
+    return add(file, managed=managed)
+
+
+@app.post(S + "/revision")
+def revision(
+    rid: str, file: UploadFile, version: int = Form(...), batch: str | None = Form(None)
+):
+    return add(file, rid, version, batch)
+
+
+class Version(BaseModel):
+    version: int
+
+
+class Note(Version):
+    page: int
+    text: str = Field(min_length=1, max_length=8000)
+    box: tuple[float, float, float, float]
+
+
+class Decision(Version):
+    status: Literal["open", "accepted"]
+    reply: str = Field("", max_length=8000)
+
+
+@app.post(S + "/comments")
+def annotate(rid: str, note: Note):
+    with db(True) as con:
+        s = get(con, rid, note.version)
+        x, y, w, h = note.box
+        if not (
+            note.text.strip()
+            and 1 <= note.page <= s["versions"][-1]["pages"]
+            and 0 <= x < x + w <= 1.000001
+            and 0 <= y < y + h <= 1.000001
+        ):
+            raise HTTPException(422, "请选择页内区域并填写批注")
+        s["comments"].append(
+            dict(**note.model_dump(), id=uuid.uuid4().hex, status="open", replies=[])
+        )
+        s["status"] = "draft"
+        return save(con, s)
+
+
+@app.post(S + "/comments/{cid}")
+def decide(rid: str, cid: str, d: Decision):
+    with db(True) as con:
+        s = get(con, rid, d.version)
+        c = comment(s, cid)
+        if d.reply.strip():
+            c["replies"].append(d.reply.strip())
+        c["status"] = d.status
+        recompute_status(s)
+        return save(con, s)
+
+
+@app.delete(S + "/comments/{cid}")
+def delete_comment(rid: str, cid: str):
+    with db(True) as con:
+        s = get(con, rid)
+        c = comment(s, cid)
+        if c["status"] != "open":
+            raise HTTPException(409, "只能删除尚未发送的批注")
+        s["comments"] = [item for item in s["comments"] if item["id"] != cid]
+        recompute_status(s)
+        return save(con, s)
+
+
+@app.post(S + "/recordings")
+def add_recording(
+    rid: str,
+    file: Annotated[UploadFile, File()],
+    version: int = Form(...),
+    page: int = Form(1),
+    duration_ms: int = Form(0),
+    note: str = Form(""),
+    transcript: str = Form(""),
+    keyframes: Annotated[list[UploadFile], File()] = (),
+):
+    video_bytes = file.file.read(50 * 1024 * 1024 + 1)
+    if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
+        raise HTTPException(413, "录制文件为空或超过 50 MB 上限")
+    mime = (file.content_type or "video/webm").split(";")[0].strip()
+    ext = ".mp4" if "mp4" in mime else ".webm"
+    with db(True) as con:
+        s = get(con, rid, version)
+        rec_id = uuid.uuid4().hex
+        rec_dir = (
+            Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
+            / "artifacts"
+            / rid
+            / "recordings"
+        )
+        rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        video_path = rec_dir / f"{rec_id}{ext}"
+        video_path.write_bytes(video_bytes)
+        kf_paths = []
+        for idx, kf in enumerate(keyframes[:8]):
+            kb = kf.file.read(8 * 1024 * 1024 + 1)
+            if kb and len(kb) <= 8 * 1024 * 1024:
+                kf_path = rec_dir / f"{rec_id}-kf-{idx}.png"
+                kf_path.write_bytes(kb)
+                kf_paths.append(str(kf_path))
+        s.setdefault("recordings", []).append(
+            {
+                "id": rec_id,
+                "version": version,
+                "page": max(1, min(page, s["versions"][-1]["pages"])),
+                "duration_ms": max(0, int(duration_ms)),
+                "note": note.strip()[:8000],
+                "transcript": transcript.strip()[:8000],
+                "mime_type": mime,
+                "path": str(video_path),
+                "keyframe_paths": kf_paths,
+                "status": "open",
+            }
+        )
+        s["status"] = "draft"
+        return save(con, s)
+
+
+@app.get(S + "/recordings/{rec_id}")
+def get_recording(rid: str, rec_id: str):
+    with db() as con:
+        rec = recording_item(get(con, rid), rec_id)
+    path = Path(rec["path"])
+    if not path.exists():
+        raise HTTPException(404, "录制文件不存在")
+    return Response(
+        path.read_bytes(),
+        media_type=rec.get("mime_type", "video/webm"),
+        headers={"Cache-Control": "private, max-age=3600, immutable"},
+    )
+
+
+@app.get(S + "/recordings/{rec_id}/keyframes/{idx}")
+def get_recording_keyframe(rid: str, rec_id: str, idx: int):
+    with db() as con:
+        rec = recording_item(get(con, rid), rec_id)
+    paths = rec.get("keyframe_paths") or []
+    if not (0 <= idx < len(paths)):
+        raise HTTPException(404, "关键帧不存在")
+    path = Path(paths[idx])
+    if not path.exists():
+        raise HTTPException(404, "关键帧不存在")
+    return Response(
+        path.read_bytes(),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600, immutable"},
+    )
+
+
+@app.delete(S + "/recordings/{rec_id}")
+def delete_recording(rid: str, rec_id: str):
+    with db(True) as con:
+        s = get(con, rid)
+        rec = recording_item(s, rec_id)
+        if rec["status"] != "open":
+            raise HTTPException(409, "只能删除尚未发送的录制")
+        s["recordings"] = [r for r in s.get("recordings", []) if r["id"] != rec_id]
+        recompute_status(s)
+        return save(con, s)
+
+
+class Submission(Version):
+    notify: bool = False
+    retry: str | None = None
+
+
+@app.post(S + "/submit")
+def submit(rid: str, d: Submission):
+    with db(True) as con:
+        s = get(con, rid, d.version)
+        if s.get("linked") and not d.notify:
+            raise HTTPException(409, "此稿已连接 T3，请刷新后确认发送")
+        if d.retry:
+            if (
+                not s.get("linked")
+                or s.get("batch") != d.retry
+                or s.get("delivery") not in ("blocked", "uncertain")
+                or s["status"] != "submitted"
+            ):
+                raise HTTPException(409, "批次已变化，请刷新")
+        else:
+            has_open = any(c["status"] == "open" for c in s["comments"]) or any(
+                r["status"] == "open" for r in s.get("recordings", [])
+            )
+            if not has_open:
+                raise HTTPException(409, "没有新批注")
+            for c in s["comments"]:
+                if c["status"] == "open":
+                    c["status"] = "submitted"
+            for r in s.get("recordings", []):
+                if r["status"] == "open":
+                    r["status"] = "submitted"
+            s["status"] = "submitted"
+        if not s.get("linked"):
+            if s.get("managed"):
+                s["batch"] = uuid.uuid4().hex
+            return save(con, s)
+        tid = con.execute("SELECT thread FROM bindings WHERE id=?", (rid,)).fetchone()[
+            0
+        ]
+        batch = d.retry or uuid.uuid4().hex
+        if s.get("delivery") == "sending":
+            raise HTTPException(409, "上一批正在发送，请稍后再试")
+        s.update(batch=batch, delivery="sending", sending_at=time.time())
+        save(con, s)
+    # Commit before waking the agent so it can immediately read the batch.
+    result = t3.deliver(tid, rid, d.version, batch)
+    with db(True) as con:
+        s = get(con, rid)
+        if s.get("batch") == batch:
+            s.pop("sending_at", None)
+            s["delivery"] = result
+            save(con, s)
+        return s
+
+
+@app.get(S + "/feedback")
+def feedback(rid: str, include_accepted: bool = False):
+    with db() as con:
+        s = get(con, rid)
+        comments_out = []
+        for c in s["comments"]:
+            if not include_accepted and c["status"] == "accepted":
+                continue
+            elems = page_elements(con, rid, c["version"], c["page"])
+            matched = structure.match_elements(elems, c["box"])
+            matched_text = " | ".join(
+                dict.fromkeys(m["text"] for m in matched if m.get("text"))
+            )
+            item = {
+                **c,
+                "crop": f"/api/reviews/{rid}/crop/{c['id']}",
+                "current_crop": f"/api/reviews/{rid}/crop/{c['id']}?version={s['version']}"
+                if c["page"] <= s["versions"][-1]["pages"]
+                else None,
+                "original_page": f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}",
+                "matched_elements": matched,
+            }
+            if matched_text:
+                item["matched_text"] = matched_text
+            comments_out.append(item)
+        recordings_out = [
+            {
+                "id": r["id"],
+                "version": r["version"],
+                "page": r["page"],
+                "duration_ms": r["duration_ms"],
+                "note": r.get("note", ""),
+                **({"transcript": r["transcript"]} if r.get("transcript") else {}),
+                "status": r["status"],
+                "url": f"/api/reviews/{rid}/recordings/{r['id']}",
+                "file_path": r["path"],
+                "keyframes": [
+                    f"/api/reviews/{rid}/recordings/{r['id']}/keyframes/{i}"
+                    for i in range(len(r.get("keyframe_paths") or []))
+                ],
+                "keyframe_paths": r.get("keyframe_paths") or [],
+            }
+            for r in s.get("recordings", [])
+            if include_accepted or r["status"] != "accepted"
+        ]
+    return {
+        "id": rid,
+        "version": s["version"],
+        "name": s["versions"][-1]["name"],
+        "batch": s.get("batch"),
+        "delivery": s.get("delivery"),
+        "status": s["status"],
+        "include_accepted": include_accepted,
+        "comments": comments_out,
+        "recordings": recordings_out,
+    }
+
+
+@app.get(S + "/crop/{cid}")
+def crop(rid: str, cid: str, version: int | None = None):
+    with db() as con:
+        c = comment(get(con, rid), cid)
+        im = Image.open(
+            io.BytesIO(
+                image(con, rid, c["version"] if version is None else version, c["page"])
+            )
+        )
+        return Response(
+            png(im.crop(coords(c["box"], *im.size))), media_type="image/png"
+        )
+
+
+app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True))

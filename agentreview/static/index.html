@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgentReview</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+  <link rel="stylesheet" href="./style.css" onerror="this.onerror=null;this.href='/static/style.css'">
+</head>
+<body>
+  <div id="app" class="app-shell" data-review-status="none" data-recording="false">
+    <!-- Ultra-Minimal Single-Row Topbar -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-left">
+        <a href="#" class="brand" id="brand-home" title="返回首页" aria-label="AgentReview 首页">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3" y="2.5" width="14" height="15" rx="2.5"/>
+              <path d="M6.5 7h7M6.5 10.5h4.5"/>
+              <circle cx="13.5" cy="13.5" r="2" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
+          <span class="brand-text">AgentReview</span>
+        </a>
+
+        <div id="review-switcher-wrap" class="review-switcher" hidden>
+          <select id="review-select" class="select-control select-ghost" aria-label="切换文件">
+            <option value="">选择文件…</option>
+          </select>
+        </div>
+
+        <span id="review-status-badge" class="status-badge" data-status="submitted" hidden>AI 修改中</span>
+      </div>
+
+      <div class="topbar-right">
+        <div id="review-actions" class="review-actions" hidden>
+          <button type="button" id="record-btn" class="btn btn-subtle btn-record" aria-pressed="false" title="录制演示与圈画，支持可选语音转文字">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="record-btn-label">录制</span>
+          </button>
+
+          <button type="button" id="submit-batch-btn" class="btn btn-primary" hidden>
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M13.8 2.2L7.2 8.8M13.8 2.2l-4.2 11.6-2.4-5-5-2.4 11.6-4.2z"/>
+            </svg>
+            <span id="submit-batch-label">发给 AI 修改</span>
+          </button>
+
+          <div class="more-menu-wrap">
+            <button type="button" id="more-menu-btn" class="btn btn-icon-subtle" aria-haspopup="menu" aria-expanded="false" aria-label="更多" title="更多">
+              <svg class="icon" viewBox="0 0 16 16" fill="currentColor">
+                <circle cx="3.5" cy="8" r="1.3"/>
+                <circle cx="8" cy="8" r="1.3"/>
+                <circle cx="12.5" cy="8" r="1.3"/>
+              </svg>
+            </button>
+            <div id="more-menu" class="more-menu" role="menu" hidden>
+              <button type="button" id="toggle-comments-menu-btn" class="menu-item" role="menuitem" hidden>
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+                  <path d="M10.5 2.5v11"/>
+                </svg>
+                <span id="toggle-comments-menu-label">隐藏批注栏</span>
+              </button>
+              <button type="button" id="save-page-png-btn" class="menu-item" role="menuitem">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M8 2.5v7.5M8 10L5.2 7.2M8 10l2.8-2.8M3 12.2v1a.8.8 0 00.8.8h8.4a.8.8 0 00.8-.8v-1"/>
+                </svg>
+                <span>保存当前页图片</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Error Banner -->
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <div class="error-banner-content">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+          <circle cx="8" cy="8" r="6"/>
+          <path d="M8 5v3.5M8 11h.01"/>
+        </svg>
+        <span id="error-message">操作失败</span>
+      </div>
+      <button type="button" id="error-dismiss-btn" class="btn-icon" aria-label="关闭提示">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path d="M4 4l8 8M12 4l-8 8"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Minimal Landing State -->
+    <main id="empty-state" class="empty-state">
+      <div class="empty-container">
+        <div id="empty-guide" class="empty-guide">
+          <div class="empty-guide-icon" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="4.5" y="3.5" width="19" height="21" rx="3.5"/>
+              <path d="M9 10h10M9 14.5h6.5"/>
+              <circle cx="18.5" cy="18.5" r="2.6" fill="currentColor" stroke="none"/>
+            </svg>
+          </div>
+          <h1 class="empty-guide-title">让 AI 打开文件即可开始审阅</h1>
+          <p class="empty-guide-desc">在对话中把 PPT、PDF、Word、HTML 报告或长图交给 AI，直接圈选或录制提出修改意见</p>
+          <code class="empty-guide-cmd">agentreview present &lt;文件路径&gt;</code>
+        </div>
+
+        <section id="recent-reviews-section" class="recent-reviews" hidden>
+          <div class="section-header">
+            <h2 class="section-title">最近打开</h2>
+            <span id="recent-reviews-count" class="count-pill">0</span>
+          </div>
+          <div id="recent-reviews-list" class="recent-reviews-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Pure Document + Annotation Workspace -->
+    <div id="workspace" class="workspace" hidden>
+      <!-- Quiet Page Strip (only shown for multi-page documents) -->
+      <aside id="thumbnails-panel" class="thumbnails-panel" aria-label="页面列表">
+        <div id="thumbnails-list" class="thumbnails-list" role="list"></div>
+      </aside>
+
+      <!-- Full-Focus Document Stage -->
+      <section class="canvas-column" aria-label="文档预览与批注">
+        <!-- Recording Active Strip -->
+        <div id="recording-bar" class="recording-bar" hidden>
+          <div class="recording-bar-left">
+            <span class="rec-dot is-live"></span>
+            <span id="recording-status-text">正在录制演示（可翻页、滚动或直接圈画）</span>
+            <span id="recording-live-transcript" class="recording-live-transcript" hidden></span>
+          </div>
+          <div class="recording-bar-actions">
+            <button type="button" id="recording-voice-btn" class="btn btn-subtle btn-xs" aria-pressed="false" title="边录制边说话，自动转文字给 AI">
+              <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <rect x="5.5" y="2" width="5" height="8" rx="2.5"/>
+                <path d="M3.5 7.5a4.5 4.5 0 009 0M8 12v2.2"/>
+              </svg>
+              <span id="recording-voice-label">语音解说</span>
+            </button>
+            <button type="button" id="recording-stop-btn" class="btn btn-danger btn-xs">完成录制</button>
+          </div>
+        </div>
+
+        <!-- Scrollable Document Viewport -->
+        <div id="canvas-viewport" class="canvas-viewport">
+          <div id="stage-row" class="stage-row">
+            <div id="page-stage" class="page-stage">
+              <img id="page-image" class="page-image" alt="当前页面">
+              <canvas id="laser-layer" class="laser-layer" hidden></canvas>
+              <div id="page-overlay" class="page-overlay" title="点击或框选页面"></div>
+              <div id="comments-layer" class="comments-layer">
+                <div id="hover-box" class="hover-box" hidden>
+                  <span id="hover-label" class="hover-label"></span>
+                </div>
+                <div id="draft-box" class="draft-box" hidden></div>
+              </div>
+
+              <!-- Direct Comment Popover -->
+              <form id="comment-composer" class="comment-composer" hidden>
+                <div class="composer-header">
+                  <span class="composer-title">这里想怎么改？</span>
+                  <span id="composer-coords" class="composer-coords">第 1 页</span>
+                </div>
+                <textarea
+                  id="comment-input"
+                  class="composer-textarea"
+                  rows="3"
+                  placeholder="写下你的修改要求…"
+                ></textarea>
+                <div id="composer-error" class="composer-error" role="alert" hidden></div>
+                <div class="composer-actions">
+                  <button type="button" id="comment-cancel-btn" class="btn btn-ghost btn-sm">取消</button>
+                  <button type="submit" id="comment-save-btn" class="btn btn-primary btn-sm">添加</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Crisp Integer-Aligned Floating Controls -->
+        <div class="canvas-dock-wrap">
+          <div id="canvas-guide-pill" class="canvas-guide-pill" hidden>
+            点击或框选页面，标出想改的地方
+          </div>
+          <div id="canvas-dock" class="canvas-dock">
+            <div id="page-nav" class="dock-group">
+              <button type="button" id="prev-page-btn" class="dock-btn" title="上一页 (←)" aria-label="上一页">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M10 3.5L5.5 8 10 12.5"/>
+                </svg>
+              </button>
+              <span id="page-indicator" class="dock-indicator">1 / 1</span>
+              <button type="button" id="next-page-btn" class="dock-btn" title="下一页 (→)" aria-label="下一页">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M6 3.5L10.5 8 6 12.5"/>
+                </svg>
+              </button>
+            </div>
+
+            <span id="dock-sep-pages" class="dock-sep"></span>
+
+            <div class="dock-group">
+              <button type="button" id="zoom-out-btn" class="dock-btn" title="缩小" aria-label="缩小">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M3.5 8h9"/>
+                </svg>
+              </button>
+              <button type="button" id="zoom-reset-btn" class="dock-btn dock-zoom" title="切换适合屏幕 / 原尺寸">
+                <span id="zoom-level">适应</span>
+              </button>
+              <button type="button" id="zoom-in-btn" class="dock-btn" title="放大" aria-label="放大">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M8 3.5v9M3.5 8h9"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Lightweight Right Rail (auto-hidden when empty!) -->
+      <aside id="comments-panel" class="comments-panel" aria-label="本轮批注与录制" hidden>
+        <div class="panel-header">
+          <span class="panel-title">待发给 AI</span>
+          <span id="comments-total-badge" class="count-pill">0</span>
+        </div>
+        <div id="comments-list" class="comments-list" role="list"></div>
+      </aside>
+    </div>
+
+    <!-- Recording Review & Save Modal -->
+    <div id="recording-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="recording-modal-title">
+      <div class="modal-card modal-card-sm">
+        <div class="modal-header">
+          <h3 id="recording-modal-title" class="modal-title">保存录制演示</h3>
+          <button type="button" id="recording-discard-btn" class="btn-icon" aria-label="丢弃录制">
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+        <div class="media-preview-body">
+          <video id="recording-preview-video" class="media-preview-video" controls playsinline></video>
+          <textarea
+            id="recording-note-input"
+            class="composer-textarea"
+            rows="2"
+            placeholder="补充一句修改说明（可选，例如：把刚才指到的图表字号放大）…"
+          ></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="recording-download-btn" class="btn btn-subtle">下载视频</button>
+          <button type="button" id="recording-save-btn" class="btn btn-primary">加入待发列表</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script src="./app.js" defer onerror="var s=document.createElement('script');s.src='/static/app.js';document.head.appendChild(s)"></script>
+</body>
+</html>

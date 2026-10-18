@@ -1,0 +1,33 @@
+[project]
+name = "agentreview-local"
+version = "0.3.0b1"
+license = "MIT"
+readme = "README.md"
+description = "Visual annotation, recording, and structural element matching for AI-generated deliverables (PPTX, PDF, Word, HTML reports, long images)."
+requires-python = ">=3.11"
+dependencies = [
+  "playwright>=1.45",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30",
+  "pillow>=11",
+  "python-multipart>=0.0.20",
+  "pypdfium2>=4.30",
+  "python-pptx>=1.0",
+  "mcp>=1.10,<2",
+  "httpx>=0.27",
+]
+[project.optional-dependencies]
+html = ["playwright>=1.45"]
+[project.scripts]
+agentreview = "agentreview.cli:main"
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.package-data]
+agentreview = ["static/*", "SKILL.md"]
+[dependency-groups]
+dev = ["pytest","playwright","python-pptx","ruff"]
+[tool.setuptools]
+packages = ["agentreview"]
+[tool.setuptools.data-files]
+"share/agentreview/skills/agentreview" = ["skills/agentreview/SKILL.md"]

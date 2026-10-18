@@ -1,0 +1,249 @@
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from . import install as installer
+from . import t3
+
+PORT = int(os.getenv("AGENTREVIEW_PORT", "7823"))
+BASE = f"http://127.0.0.1:{PORT}"
+API = BASE + "/api/reviews"
+
+
+def valid(value):
+    if not re.fullmatch("[0-9a-f]{32}", value):
+        raise ValueError("Invalid review/comment id")
+    return value
+
+
+def ensure_server():
+    """Start on first use, without inheriting the MCP stdio pipes."""
+    with httpx.Client(trust_env=False, timeout=3) as client:
+        for attempt in range(80):
+            try:
+                response = client.get(BASE + "/api/health")
+            except httpx.ConnectError:
+                if not attempt:
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "uvicorn",
+                            "agentreview.server:app",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            str(PORT),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        cwd=Path.home(),
+                        env={
+                            k: v
+                            for k, v in os.environ.items()
+                            if k != "T3CODE_THREAD_ID"
+                        },
+                    )
+                time.sleep(0.1)
+                continue
+            if response.status_code != 200 or response.json() != {"agentreview": 3}:
+                raise ValueError(
+                    f"{BASE} 端口被占用或服务版本过旧，请重启 AgentReview 或更换端口"
+                )
+            return
+    raise ValueError("AgentReview 启动失败，请运行 agentreview serve 查看详情")
+
+
+def upload(path, rid=None, version=None, batch=None, *, managed=True):
+    file = Path(path).resolve(strict=True)
+    ensure_server()
+    url = API + ("/" + valid(rid) + "/revision" if rid else "")
+    with file.open("rb") as f:
+        res = httpx.post(
+            url,
+            files={"file": (file.name, f)},
+            data={"version": str(version), **({"batch": batch} if batch else {})}
+            if rid
+            else {"managed": str(managed)},
+            headers={"X-Review": "1"},
+            timeout=150,
+            trust_env=False,
+        )
+    if res.status_code == 409:
+        raise ValueError(res.json()["detail"])
+    res.raise_for_status()
+    s = res.json()
+    return {
+        "id": s["id"],
+        "url": BASE + "/#" + s["id"],
+        "version": s["version"],
+        "pages": s["versions"][-1]["pages"],
+        "changes": s["versions"][-1]["changes"],
+    }
+
+
+def present(path, open_browser=True):
+    """Explicit opt-in. Never guess a thread from history or current focus."""
+    tid = os.environ.get("T3CODE_THREAD_ID", "")
+    if not tid:
+        return {
+            **upload(path),
+            "linked": False,
+            "next": "Show url, then use review_get_feedback with wait_seconds=45. Resume by id after timeout.",
+        }
+    t3.inspect_thread(tid)
+    result = upload(path, managed=False)
+    t3.bind(result["id"], path, tid)
+    result["linked"] = True
+    if open_browser:
+        try:
+            t3.command("browser", "open", result["url"])
+        except (OSError, subprocess.SubprocessError):
+            result["warning"] = "请在 T3 内打开返回的 URL"
+    return result
+
+
+def feedback(rid, wait=0, include_accepted=False):
+    ensure_server()
+    end = time.monotonic() + max(0, min(wait, 120))
+    params = {"include_accepted": "1"} if include_accepted else {}
+    while True:
+        data = (
+            httpx.get(
+                API + "/" + valid(rid) + "/feedback",
+                params=params,
+                trust_env=False,
+            )
+            .raise_for_status()
+            .json()
+        )
+        if (
+            data["status"] == "approved"
+            or any(c["status"] == "submitted" for c in data["comments"])
+            or any(r["status"] == "submitted" for r in data.get("recordings", []))
+            or time.monotonic() >= end
+        ):
+            break
+        time.sleep(1)
+    for c in data["comments"]:
+        for key in ("crop", "original_page", "current_crop"):
+            if c.get(key):
+                c[key] = BASE + c[key]
+    for r in data.get("recordings", []):
+        if r.get("url"):
+            r["url"] = BASE + r["url"]
+        r["keyframes"] = [BASE + u for u in r.get("keyframes", [])]
+    if data.get("batch"):
+        from .server import db
+
+        with db() as con:
+            row = con.execute(
+                "SELECT path FROM bindings WHERE id=? AND v=?", (rid, data["version"])
+            ).fetchone()
+            if row:
+                data["editable_path"] = row[0]
+    return data
+
+
+def mcp_server():
+    from mcp.server.fastmcp import FastMCP, Image
+
+    m = FastMCP("AgentReview")
+
+    @m.tool()
+    def review_present(path: str) -> dict[str, Any]:
+        """Open local slides, documents, HTML or images. Show url. T3 can notify its original thread. If linked=false, wait with review_get_feedback(id, wait_seconds=45); resume by id after timeout."""
+        return present(path)
+
+    @m.tool()
+    def review_open(path: str) -> dict[str, Any]:
+        """Open a trusted local artifact with an absolute path. Show the returned URL."""
+        return upload(path)
+
+    @m.tool()
+    def review_get_feedback(
+        id: str, wait_seconds: int = 0, include_accepted: bool = False
+    ) -> dict[str, Any]:
+        """Fetch feedback (unresolved by default, or all when include_accepted=True), optionally waiting for submission for up to 120 s."""
+        return feedback(id, wait_seconds, include_accepted=include_accepted)
+
+    @m.tool()
+    def review_crop(id: str, comment_id: str, version: int | None = None) -> Image:
+        """View the annotated region in the original or specified version."""
+        ensure_server()
+        r = httpx.get(
+            f"{API}/{valid(id)}/crop/{valid(comment_id)}",
+            params={} if version is None else {"version": version},
+            trust_env=False,
+        )
+        return Image(data=r.raise_for_status().content, format="png")
+
+    @m.tool()
+    def review_submit_revision(
+        id: str, version: int, path: str, batch: str | None = None
+    ) -> dict[str, Any]:
+        """Submit a new file for human review. Pass the batch from review_get_feedback when present and current base version."""
+        return upload(path, id, version, batch)
+
+    m.run()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    cmd = p.add_subparsers(required=True, dest="cmd")
+    cmd.add_parser("serve")
+    cmd.add_parser("mcp")
+    cmd.add_parser("status")
+    inst = cmd.add_parser("install")
+    inst.add_argument(
+        "--target",
+        choices=["auto", "skill", "claude", "codex", "cursor", "gemini", "all"],
+        default="auto",
+    )
+    inst.add_argument("--dry-run", action="store_true")
+    cmd.add_parser("present").add_argument("path")
+    cmd.add_parser("open").add_argument("path")
+    f = cmd.add_parser("feedback")
+    f.add_argument("id")
+    f.add_argument("--wait", type=int, default=0)
+    f.add_argument("--all", action="store_true", dest="include_accepted")
+    r = cmd.add_parser("revision")
+    r.add_argument("id")
+    r.add_argument("version", type=int)
+    r.add_argument("path")
+    r.add_argument("--batch")
+    a = p.parse_args()
+    if a.cmd == "serve":
+        import uvicorn
+
+        uvicorn.run("agentreview.server:app", host="127.0.0.1", port=PORT)
+        return
+    if a.cmd == "mcp":
+        return mcp_server()
+    try:
+        result = (
+            installer.status(PORT)
+            if a.cmd == "status"
+            else installer.install(target=a.target, dry_run=a.dry_run)
+            if a.cmd == "install"
+            else present(a.path)
+            if a.cmd == "present"
+            else feedback(a.id, a.wait, include_accepted=a.include_accepted)
+            if a.cmd == "feedback"
+            else upload(a.path)
+            if a.cmd == "open"
+            else upload(a.path, a.id, a.version, a.batch)
+        )
+    except (httpx.HTTPError, ValueError, OSError, subprocess.SubprocessError) as e:
+        p.error(str(e))
+    print(json.dumps(result, ensure_ascii=False, indent=2))

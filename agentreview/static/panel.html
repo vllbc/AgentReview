@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>AgentReview · 审阅</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f3f4f6;
+      color: #20282b;
+      font:
+        14px -apple-system,
+        BlinkMacSystemFont,
+        "PingFang SC",
+        sans-serif;
+    }
+    header,
+    nav,
+    .line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    header {
+      padding: 14px 18px;
+      background: white;
+      border-bottom: 1px solid #dedfe3;
+    }
+    b {
+      font-size: 17px;
+      letter-spacing: -0.6px;
+    }
+    strong {
+      font-weight: 600;
+    }
+    button,
+    select,
+    .btn,
+    textarea {
+      font: inherit;
+      color: inherit;
+      border: 1px solid #dfe2e4;
+      background: white;
+      border-radius: 8px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button:hover,
+    .btn:hover {
+      background: #e6efe9;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .dark {
+      background: #183e37;
+      color: white;
+      border-color: #183e37;
+    }
+    .dark:hover {
+      background: #2b564e;
+    }
+    .push {
+      margin-left: auto;
+    }
+    select {
+      max-width: 38vw;
+    }
+    main {
+      max-width: 1220px;
+      margin: auto;
+      padding: 18px;
+    }
+    nav {
+      margin: 0 auto 14px;
+    }
+    #canvas {
+      overflow: auto;
+      padding: 4px 2px 14px;
+    }
+    #sheets {
+      display: flex;
+      gap: 12px;
+      align-items: start;
+      justify-content: center;
+    }
+    .sheet-wrap {
+      flex: 1 1 0;
+      min-width: 0;
+      width: 100%;
+    }
+    .sheet-cap {
+      font-size: 12px;
+      font-weight: 600;
+      color: #536067;
+      margin: 0 0 5px;
+    }
+    .sheet-cap.curr {
+      color: #135749;
+    }
+    .sheet {
+      position: relative;
+      width: 100%;
+      touch-action: none;
+      cursor: crosshair;
+      user-select: none;
+      box-shadow: 0 2px 7px #25304420;
+    }
+    .sheet img {
+      display: block;
+      width: 100%;
+      pointer-events: none;
+    }
+    .area {
+      position: absolute;
+      border: 2px solid #16866c;
+      background: #16866c12;
+      pointer-events: none;
+    }
+    .area em {
+      background: #147764;
+      color: white;
+      font: 600 12px system-ui;
+      border-radius: 12px;
+      padding: 3px 7px;
+      position: absolute;
+      left: -7px;
+      top: -8px;
+    }
+    .warn {
+      border-color: #e17738;
+      background: #e1773812;
+    }
+    .warn em {
+      background: #b64c16;
+    }
+    .line {
+      margin: 10px 0;
+    }
+    article,
+    form,
+    #empty {
+      padding: 16px 20px;
+      margin: 10px 0;
+      border: 1px solid #e3e6e7;
+      background: white;
+      border-radius: 13px;
+    }
+    #empty {
+      padding: 80px 12px;
+      text-align: center;
+      border: 2px dashed #d8dddb;
+    }
+    small,
+    p {
+      color: #626f75;
+      line-height: 1.65;
+    }
+    article p {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: #223033;
+    }
+    textarea {
+      cursor: text;
+      width: 100%;
+      resize: vertical;
+      margin: 10px auto;
+    }
+    #hint {
+      color: #9f4b1d;
+    }
+    a {
+      color: #116753;
+    }
+    mark {
+      background: #ddede7;
+      border-radius: 6px;
+      color: #17624e;
+      padding: 4px 9px;
+    }
+    h2 {
+      font-size: 21px;
+    }
+    .icon {
+      background: #135749;
+      color: white;
+      border-radius: 9px;
+      padding: 6px 9px;
+      font-weight: bold;
+    }
+    button:focus-visible {
+      outline: 2px solid #387e6f;
+    }
+    #msg {
+      color: #ae4722;
+    }
+    input {
+      display: none;
+    }
+    #send {
+      position: sticky;
+      bottom: 8px;
+    }
+    #oldlabel {
+      font-size: 12px;
+    }
+    @media (max-width: 650px) {
+      main {
+        padding: 10px;
+      }
+      header {
+        padding: 10px;
+      }
+      button,
+      .btn,
+      select {
+        padding: 7px 9px;
+        font-size: 13px;
+      }
+      #sheets.pair {
+        flex-direction: row;
+        gap: 8px;
+      }
+      article {
+        padding: 12px;
+      }
+    }
+    .area em {
+      top: auto;
+      bottom: calc(100% + 4px);
+      white-space: nowrap;
+      line-height: 1.2;
+    }
+    .area {
+      background: transparent;
+      border-width: 1.5px;
+    }
+    .warn {
+      outline: 3px solid #e1773824;
+    }
+    @media (max-width: 540px) {
+      header {
+        display: grid;
+        grid-template-columns: 28px 1fr auto;
+        gap: 7px;
+      }
+      header .push {
+        grid-row: 2;
+        grid-column: 1/3;
+        max-width: none;
+        width: 100%;
+      }
+      header .btn {
+        grid-row: 2;
+        grid-column: 3;
+      }
+      nav {
+        gap: 5px;
+      }
+      nav button,
+      nav select {
+        padding: 7px 8px;
+      }
+      nav .btn {
+        width: 100%;
+        text-align: center;
+      }
+    }
+    #thumbs {
+      display: flex;
+      gap: 7px;
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+    #thumbs button {
+      position: relative;
+      padding: 3px;
+      flex-shrink: 0;
+    }
+    #thumbs button:disabled {
+      opacity: 1;
+      border-color: #16866c;
+    }
+    #thumbs img {
+      width: 72px;
+      height: 43px;
+      object-fit: contain;
+      display: block;
+    }
+    #thumbs span {
+      position: absolute;
+      bottom: 3px;
+      left: 3px;
+      font-size: 10px;
+      color: white;
+      background: #1f3837cc;
+      border-radius: 3px;
+      padding: 1px 4px;
+    }
+  </style>
+  <header>
+    <span class="icon">◩</span><b>AgentReview</b
+    ><a id="full" href="/">工作台 ↗</a
+    ><select class="push" id="list" aria-label="历史审阅"></select
+    ><label class="btn dark"
+      >＋ 新建<input id="file" type="file" accept=".pdf,.png,.jpeg,.jpg,.pptx"
+    /></label>
+  </header>
+  <main>
+    <div id="msg" role="status"></div>
+    <div id="empty">
+      <h2>在稿件上，直接指出要改的地方</h2>
+      <p>导入 PDF、图片或演示文稿 · 仅在本机处理</p>
+      <br /><label class="btn dark" for="file">选取文件</label>
+    </div>
+    <div hidden id="work">
+      <nav>
+        <button id="prev">‹</button
+        ><select id="pages" aria-label="选择页码"></select
+        ><button id="next">›</button
+        ><select id="versions" aria-label="版本"></select
+        ><button id="compare">对照</button><button id="zoom">100%</button
+        ><label class="btn push"
+          >上传新版<input
+            id="update"
+            type="file"
+            accept=".pdf,.png,.jpeg,.jpg,.pptx"
+        /></label>
+      </nav>
+      <div id="hint"></div>
+      <small id="oldlabel"></small>
+      <div id="canvas"><div id="sheets"></div></div>
+      <form id="note" hidden>
+        <strong id="locationText"></strong
+        ><textarea
+          required
+          maxlength="8000"
+          placeholder="写下具体的修改意见…"
+          rows="2"
+        ></textarea>
+        <div class="line">
+          <button id="cancel" type="button">取消</button
+          ><button class="dark push">保存批注</button>
+        </div>
+      </form>
+      <div class="line">
+        <strong id="count"></strong><mark id="statusText"></mark
+        ><a id="exportLink" class="push" download="feedback.json">导出反馈</a
+        ><button id="send" class="dark">提交反馈</button>
+      </div>
+      <div id="comments"></div>
+    </div>
+  </main>
+  <script type="module" src="panel.js"></script>
+</html>

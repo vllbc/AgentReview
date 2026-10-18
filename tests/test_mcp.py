@@ -1,0 +1,120 @@
+import asyncio
+import os
+import socket
+import subprocess
+import sys
+import time
+
+import httpx
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from PIL import Image
+
+
+def test_mcp(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = dict(os.environ, AGENTREVIEW_PORT=str(port), AGENTREVIEW_HOME=str(tmp_path))
+    env.pop("T3CODE_THREAD_ID", None)
+    base = f"http://127.0.0.1:{port}/api/reviews"
+    path = tmp_path / "demo.png"
+    Image.new("RGB", (64, 64), "white").save(path)
+
+    async def run():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-c", "from agentreview.cli import mcp_server;mcp_server()"],
+            env=env,
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+
+            async def call(name, **kw):
+                res = await session.call_tool("review_" + name, kw)
+                assert not res.isError, res.content
+                return res
+
+            assert (await call("open", path=str(path))).structuredContent[
+                "version"
+            ] == 1
+            info = (await call("present", path=str(path))).structuredContent
+            assert info["linked"] is False
+            rid = info["id"]
+            with httpx.Client(headers={"X-Review": "1"}, trust_env=False) as c:
+                c.post(
+                    base + "/" + rid + "/comments",
+                    json={
+                        "version": 1,
+                        "page": 1,
+                        "box": [0.1, 0.1, 0.3, 0.3],
+                        "text": "change",
+                    },
+                ).raise_for_status()
+                c.post(
+                    base + "/" + rid + "/submit", json={"version": 1}
+                ).raise_for_status()
+            feedback = (
+                await call("get_feedback", id=rid, wait_seconds=1)
+            ).structuredContent
+            from pathlib import Path
+
+            note = feedback["comments"][0]
+            assert Path(feedback["editable_path"]).read_bytes() == path.read_bytes()
+            assert feedback["batch"]
+            stale = await session.call_tool(
+                "review_submit_revision",
+                {"id": rid, "version": 1, "path": str(path), "batch": "stale"},
+            )
+            assert stale.isError
+            assert (await call("crop", id=rid, comment_id=note["id"])).content[
+                0
+            ].type == "image"
+            assert (
+                await call(
+                    "submit_revision",
+                    id=rid,
+                    version=1,
+                    path=str(path),
+                    batch=feedback["batch"],
+                )
+            ).structuredContent["version"] == 2
+            with httpx.Client(headers={"X-Review": "1"}, trust_env=False) as c:
+                c.post(
+                    base + "/" + rid + "/comments/" + note["id"],
+                    json={"version": 2, "status": "accepted", "reply": "done"},
+                ).raise_for_status()
+            unresolved = (
+                await call("get_feedback", id=rid, wait_seconds=0)
+            ).structuredContent
+            assert unresolved["comments"] == []
+            all_fb = (
+                await call(
+                    "get_feedback", id=rid, wait_seconds=0, include_accepted=True
+                )
+            ).structuredContent
+            assert len(all_fb["comments"]) == 1
+            assert all_fb["comments"][0]["replies"] == ["done"]
+
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "agentreview.server:app",
+            "--port",
+            str(port),
+        ],
+        env=env,
+    )
+    try:
+        for _ in range(100):
+            try:
+                if httpx.get(base, trust_env=False).status_code == 200:
+                    break
+            except httpx.ConnectError:
+                time.sleep(0.1)
+        asyncio.run(run())
+    finally:
+        server.terminate()
+        server.wait(timeout=10)

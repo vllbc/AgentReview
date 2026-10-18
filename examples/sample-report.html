@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>2026 Q4 模型推理性能评估报告</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 48px 56px; background: #f8fafc; color: #0f172a; font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .container { max-width: 980px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 40px 44px; box-shadow: 0 8px 30px rgba(15,23,42,0.06); }
+    .eyebrow { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: #2563eb; text-transform: uppercase; }
+    h1 { margin: 8px 0 10px; font-size: 30px; letter-spacing: -0.02em; }
+    .subtitle { margin: 0 0 28px; color: #475569; }
+    .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 32px; }
+    .kpi { padding: 18px 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc; }
+    .kpi-label { font-size: 12px; color: #64748b; font-weight: 600; }
+    .kpi-val { font-size: 28px; font-weight: 700; margin: 4px 0; color: #0f172a; }
+    .kpi-delta { font-size: 12px; color: #059669; font-weight: 600; }
+    h2 { font-size: 18px; margin: 28px 0 12px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-size: 14px; }
+    th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid #e2e8f0; }
+    th { background: #f1f5f9; color: #334155; font-weight: 600; }
+    .chart-box { padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; margin-bottom: 28px; }
+    .note { padding: 16px 20px; border-left: 4px solid #2563eb; background: #eff6ff; border-radius: 0 10px 10px 0; color: #1e3a8a; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="eyebrow" id="report-tag">BENCHMARK REPORT · 2026 Q4</div>
+    <h1 id="report-title">多模态推理加速方案评估报告</h1>
+    <p class="subtitle" id="report-subtitle">对比 Baseline、KV-Cache 量化与 Speculative Decoding 在 1,000 条真实样本上的吞吐与延迟表现。</p>
+
+    <div class="kpis">
+      <div class="kpi" id="kpi-latency">
+        <div class="kpi-label">首字延迟 (TTFT)</div>
+        <div class="kpi-val">182 ms</div>
+        <div class="kpi-delta">较基线降低 41.2%</div>
+      </div>
+      <div class="kpi" id="kpi-throughput">
+        <div class="kpi-label">峰值吞吐</div>
+        <div class="kpi-val">2,840 tok/s</div>
+        <div class="kpi-delta">提升 2.15×</div>
+      </div>
+      <div class="kpi" id="kpi-accuracy">
+        <div class="kpi-label">评测集准确率</div>
+        <div class="kpi-val">93.6%</div>
+        <div class="kpi-delta">无损（-0.1%）</div>
+      </div>
+    </div>
+
+    <h2 id="section-chart">各方案吞吐对比</h2>
+    <div class="chart-box" id="throughput-chart">
+      <svg viewBox="0 0 760 220" width="100%" height="220" xmlns="http://www.w3.org/2000/svg">
+        <line x1="60" y1="180" x2="720" y2="180" stroke="#cbd5e1" stroke-width="1.5"/>
+        <rect x="110" y="110" width="110" height="70" rx="6" fill="#94a3b8"/>
+        <text x="165" y="100" text-anchor="middle" font-size="13" font-weight="600" fill="#334155">1,320</text>
+        <text x="165" y="202" text-anchor="middle" font-size="13" fill="#475569">Baseline</text>
+
+        <rect x="320" y="72" width="110" height="108" rx="6" fill="#3b82f6"/>
+        <text x="375" y="62" text-anchor="middle" font-size="13" font-weight="600" fill="#1d4ed8">2,050</text>
+        <text x="375" y="202" text-anchor="middle" font-size="13" fill="#475569">INT8 KV-Cache</text>
+
+        <rect x="530" y="30" width="110" height="150" rx="6" fill="#0f766e"/>
+        <text x="585" y="20" text-anchor="middle" font-size="13" font-weight="700" fill="#0f766e">2,840</text>
+        <text x="585" y="202" text-anchor="middle" font-size="13" fill="#0f172a" font-weight="600">Speculative + INT8</text>
+      </svg>
+    </div>
+
+    <h2 id="section-table">详细指标明细</h2>
+    <table id="benchmark-table">
+      <thead>
+        <tr><th>方案</th><th>TTFT (ms)</th><th>吞吐 (tok/s)</th><th>显存占用</th><th>准确率</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Baseline (FP16)</td><td>310</td><td>1,320</td><td>38.4 GB</td><td>93.7%</td></tr>
+        <tr><td>INT8 KV-Cache</td><td>224</td><td>2,050</td><td>24.1 GB</td><td>93.6%</td></tr>
+        <tr><td>Speculative + INT8</td><td>182</td><td>2,840</td><td>25.8 GB</td><td>93.6%</td></tr>
+      </tbody>
+    </table>
+
+    <div class="note" id="conclusion">
+      <strong>结论建议：</strong>推荐在线上默认启用 Speculative + INT8 方案，可在几乎无损精度（-0.1%）的前提下将首字延迟压缩 41% 以上。
+    </div>
+  </div>
+</body>
+</html>
