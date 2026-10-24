@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="146" height="30" viewBox="0 0 146 30">
+  <title>DEMO · 20 SEC</title>
+  <path fill="#252c3b" d="M0 0h72v30H0z"/><path fill="#6945cb" d="M72 0h74v30H72z"/>
+  <path transform="translate(7 6) scale(.88)" d="M6 3l10 7-10 7z" stroke="white" stroke-width="1.6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+  <g font-family="Arial,Helvetica,sans-serif" font-size="12" text-anchor="middle" fill="white" letter-spacing="1">
+    <text x="48.0" y="19.5">DEMO</text><text x="109.0" y="19.5" font-weight="bold">20 SEC</text>
+  </g>
+</svg>

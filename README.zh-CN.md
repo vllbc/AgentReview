@@ -1,0 +1,109 @@
+<p align="center">
+  <img src="docs/hero.svg" width="100%" alt="AgentReview — Visual feedback for your coding agent">
+</p>
+
+<p align="center"><strong>在文档上点选想改的地方，告诉 AI 怎么改，在原页面查看新稿。</strong></p>
+
+<p align="center">
+  <a href="#install"><img src="docs/badges/install.svg" height="28" alt="INSTALL · ONE PROMPT"></a>
+  <a href="docs/agentreview.mp4"><img src="docs/badges/demo.svg" height="28" alt="DEMO · 20 SEC"></a>
+  <a href="#first-review"><img src="docs/badges/guide.svg" height="28" alt="GUIDE · FIRST EDIT"></a>
+  <a href="examples"><img src="docs/badges/samples.svg" height="28" alt="FILES · SAMPLES"></a>
+  <a href="LICENSE"><img src="docs/badges/license.svg" height="28" alt="LICENSE · MIT"></a>
+</p>
+
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+
+<a id="install"></a>
+
+## 一句话安装
+
+复制下面这条消息发给你的本地编程助手。私有测试期间，运行助手的电脑需要有仓库访问权限。
+
+```text
+帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并打开示例 PDF 验证。
+```
+
+助手会按[安装指南](INSTALL.md)配置工具。首次打开文件时，审阅服务会自动启动。安装后如果找不到工具，请重新加载助手的工具列表。
+
+<details>
+<summary>从本地仓库手动安装</summary>
+
+在项目根目录使用 [uv](https://docs.astral.sh/uv/) 执行以下命令，再打开返回的链接。
+
+```sh
+uv run --frozen --no-dev agentreview install
+uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
+```
+
+</details>
+
+<a id="first-review"></a>
+
+## 使用教程
+
+<p align="center">
+  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="720" alt="Select a bar on a PowerPoint slide and change its color"></a>
+</p>
+
+[观看 20 秒有声演示](docs/agentreview.mp4) · [示例文件](examples)
+
+视频展示真实的 PowerPoint 选区和页面刷新。演示使用脚本按图形编号和索引修改副本，日常使用时由你的编程助手完成修改。
+
+### 试着改一根柱子的颜色
+
+**1. 让助手打开文件。** 安装后，在原对话里发送下面这句话。示例 [demo-v1.pptx](examples/demo-v1.pptx) 需要 LibreOffice。如果还没安装，可以先用 [示例 PDF](examples/sample-paper.pdf) 圈选一段文字试试。
+
+```text
+用 AgentReview 打开安装目录里的 examples/demo-v1.pptx。等我提交批注后，按意见修改副本，把新版送回同一个审阅页面，并在对话里给我改好的 PPT 文件链接。
+```
+
+**2. 点选或框选。** 打开助手返回的链接，或直接看 T3 右侧预览。第 1 页有五根柱子，把鼠标移到中间的绿色柱子上，等边框亮起后单击。输入「把这根柱子改成橙色，保持高度和位置不变」，点 **添加**，或按 `⌘ Enter` / `Ctrl Enter`。
+
+想一次选中多处，按住鼠标直接拖出矩形即可。点 **添加** 只会保存草稿，可以继续翻页批注，或在 **待发给 AI** 列表里删除选错的条目。
+
+**3. 提交给助手。** 根据右上角显示的按钮操作。
+
+| 看到的按钮 | 怎么做 |
+| --- | --- |
+| **发给 AI 修改** | 点击后，AgentReview 会通知已绑定的 T3 原对话。若显示 **重试发送**，先检查原对话，确认没收到再重试。 |
+| **提交意见** | 点击后，正在等待的助手可以读取批注。如果助手已经结束等待，点 **复制给 AI**，把复制的消息粘贴到原对话并发送。 |
+
+**4. 查看结果。** 助手回传后，原页面自动刷新。检查第 1 页中间的柱子是否变成橙色，另外四根是否保持原样。需要再改，直接在新稿上继续圈选。要使用可编辑的 PPT，请打开助手在对话里返回的文件链接。
+
+**想边演示边提意见？** 点 **录制**，翻页、滚动或圈画，再点 **完成录制**。回放并填写说明，点 **加入待发列表**，然后按第 3 步提交。可选的 **语音解说** 使用浏览器语音识别，敏感内容建议改用文字。
+
+## 助手能看到什么
+
+提交后，助手可以读取选区截图、原始页面和可能匹配的源文件元素。遇到旋转、组合图形、重复文字或字体替换时，请结合截图核对。原生图表可以整体选中，单个数据点可能仍需助手判断。
+
+| 文件 | 提供给助手的信息 | 本机依赖 |
+| --- | --- | --- |
+| PowerPoint | 图形编号、组合路径、图表数据系列、表格预览 | LibreOffice |
+| Word | 渲染后的文字、DOCX 段落或表格位置 | LibreOffice |
+| PDF | 文本块 | 已内置 |
+| 静态 HTML | 元素选择器和文字，禁用脚本 | Chrome 或 Playwright Chromium |
+| PNG、JPEG、WebP | 局部截图和完整页面 | 已内置 |
+
+## 接入编程助手
+
+T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后可自动通知原会话。Claude Code、Codex、Cursor 和 Gemini CLI 可使用安装器配置，其他本地 MCP 客户端可参考安装器输出的通用配置。用 `agentreview install --dry-run` 预览配置变更。
+
+| MCP 工具 | 命令行 |
+| --- | --- |
+| review_present | `agentreview present FILE` |
+| review_open（不绑定会话） | `agentreview open FILE` |
+| review_get_feedback | `agentreview feedback ID --wait 45` |
+| review_submit_revision | `agentreview revision ID VERSION NEW_FILE --batch BATCH` |
+
+助手只处理已提交的意见，保留原始副本，另存新稿后使用同一审阅编号、版本和批次回传。过期批次会被拒绝。
+
+## 隐私与运行
+
+只在可信的个人电脑上打开可信文档。服务默认监听 `127.0.0.1:7823`，没有身份验证，本机进程可以访问审阅内容。请勿公开转发端口。审阅记录、录制和文件副本保存在 `~/.agentreview`，直至手动删除。自定义目录和端口时，各进程的 `AGENTREVIEW_HOME` 和 `AGENTREVIEW_PORT` 需保持一致。升级后请重启旧服务。
+
+AgentReview 无需单独的模型密钥。编程助手可能将文档内容发送给模型服务商，浏览器也可能使用在线语音识别。处理敏感资料时请关闭语音解说。
+
+## 开发与测试
+
+运行 `uv sync --frozen`，再执行 `uv run python -m pytest -q`、`uv run python tests/browser.py`、`uv run python tests/t3_browser.py` 和 `uv build`。浏览器测试需要 Chrome 和 LibreOffice。T3 测试模拟消息发送，实际修改 PPTX 副本。

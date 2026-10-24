@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="30" viewBox="0 0 176 30">
+  <title>GUIDE · FIRST EDIT</title>
+  <path fill="#252c3b" d="M0 0h76v30H0z"/><path fill="#057c72" d="M76 0h100v30H76z"/>
+  <path transform="translate(7 6) scale(.88)" d="M2 3h5l3 2 3-2h5v13h-5l-3 2-3-2H2zM10 5v12" stroke="white" stroke-width="1.6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+  <g font-family="Arial,Helvetica,sans-serif" font-size="12" text-anchor="middle" fill="white" letter-spacing="1">
+    <text x="50.0" y="19.5">GUIDE</text><text x="126.0" y="19.5" font-weight="bold">FIRST EDIT</text>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="206" height="30" viewBox="0 0 206 30">
+  <title>INSTALL · ONE PROMPT</title>
+  <path fill="#252c3b" d="M0 0h86v30H0z"/><path fill="#1769d9" d="M86 0h120v30H86z"/>
+  <path transform="translate(7 6) scale(.88)" d="M4 4l6 6-6 6M11 16h6" stroke="white" stroke-width="1.6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+  <g font-family="Arial,Helvetica,sans-serif" font-size="12" text-anchor="middle" fill="white" letter-spacing="1">
+    <text x="55.0" y="19.5">INSTALL</text><text x="146.0" y="19.5" font-weight="bold">ONE PROMPT</text>
+  </g>
+</svg>
