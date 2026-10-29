@@ -180,6 +180,7 @@ def listing():
             {k: s[k] for k in ("id", "name", "version")}
             for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC")
             for s in [json.loads(row[0])]
+            if not s.get("web")
         ]
 
 
@@ -229,6 +230,8 @@ def add(file, rid=None, version=None, batch=None, managed=False):
                 "status": "draft",
             }
         )
+        if s.get("web"):
+            raise HTTPException(409, "网页请使用 web-done 确认完成")
         if batch != s.get("batch"):
             raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
         pending = any(c["status"] == "submitted" for c in s["comments"]) or any(
@@ -426,6 +429,7 @@ def add_recording(
         s.setdefault("recordings", []).append(
             {
                 "id": rec_id,
+                "created": time.time(),
                 "version": version,
                 "page": max(1, min(page, s["versions"][-1]["pages"])),
                 "duration_ms": max(0, int(duration_ms)),
@@ -529,7 +533,9 @@ def submit(rid: str, d: Submission):
         s.update(batch=batch, delivery="sending", sending_at=time.time())
         save(con, s)
     # Commit before waking the agent so it can immediately read the batch.
-    result = t3.deliver(tid, rid, d.version, batch)
+    result = (t3.deliver_web if s.get("web") else t3.deliver)(
+        tid, rid, d.version, batch
+    )
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:
@@ -592,6 +598,7 @@ def feedback(rid: str, include_accepted: bool = False):
         "delivery": s.get("delivery"),
         "status": s["status"],
         "include_accepted": include_accepted,
+        "web": s.get("web", False),
         "comments": comments_out,
         "recordings": recordings_out,
     }

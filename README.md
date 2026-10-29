@@ -68,6 +68,18 @@ The video shows a real PowerPoint selection and refresh. A deterministic script 
 
 For a walkthrough, choose **录制** (Record), point or draw, then click **完成录制** (Finish). Review the clip, add a note, and click **加入待发列表** (Add to queue) before sending.
 
+## Live web apps (experimental)
+
+Ask your agent to open a trusted HTTP(S) app with AgentReview, or run `agentreview web --detach http://localhost:3000`. A separate Chrome window opens with a temporary session. Sign in there and navigate normally.
+
+- Click **批注** or press Alt+A to select an element or drag a region. Add a note with **添加**. Esc cancels. **↔** moves the toolbar.
+- **录制** and **停止** capture a short silent walkthrough (FFmpeg required, low frame rate, up to 60 seconds). **撤回** removes the last draft.
+- **发给 AI** notifies the original T3 thread. Otherwise use **提交意见** and copy the follow-up prompt if the agent stopped waiting. Use `--local` to disable thread binding.
+
+MCP clients use `review_web_open(url)`, `review_get_feedback` and `review_web_done(id,batch)`. After verifying code changes, CLI clients run `agentreview web-done ID BATCH`. Live updates depend on the target dev server. AgentReview does not deploy code.
+
+Only the original tab and origin are instrumented. Cross-origin frame contents and individual canvas objects cannot be picked. Captures include visible page content and paths. Form fields are masked but sensitive information elsewhere may remain visible. Use only on trusted sites and avoid sensitive screens. Close the window to end the session.
+
 ## What the agent sees
 
 Click a highlighted object, drag across several, or record a walkthrough with a pointer. Submitted notes include a crop, page context and candidate source objects. Check the crop for ambiguous matches. AgentReview supplies the context. Your agent edits a separate file.

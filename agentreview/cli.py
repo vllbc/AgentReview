@@ -143,7 +143,7 @@ def feedback(rid, wait=0, include_accepted=False):
         if r.get("url"):
             r["url"] = BASE + r["url"]
         r["keyframes"] = [BASE + u for u in r.get("keyframes", [])]
-    if data.get("batch"):
+    if data.get("batch") and not data.get("web"):
         from .server import db
 
         with db() as con:
@@ -153,6 +153,42 @@ def feedback(rid, wait=0, include_accepted=False):
             if row:
                 data["editable_path"] = row[0]
     return data
+
+
+def launch_web(url, local=False):
+    """Start a GUI worker and detach its pipes from the caller's MCP transport."""
+    import tempfile
+
+    from .live import origin
+
+    origin(url)
+    ensure_server()
+    with tempfile.TemporaryFile() as out:
+        worker = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agentreview.cli",
+                "web",
+                url,
+                *(["--local"] if local else []),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(600):
+            if worker.poll() is not None:
+                raise ValueError(
+                    "无法启动网页，请检查 Chrome、网络和 T3 会话，或在终端运行 agentreview web URL"
+                )
+            if os.fstat(out.fileno()).st_size:
+                out.seek(0)
+                return json.loads(out.readline())
+            time.sleep(0.1)
+        worker.terminate()
+        raise ValueError("网页启动超时")
 
 
 def mcp_server():
@@ -195,12 +231,31 @@ def mcp_server():
         """Submit a new file for human review. Pass the batch from review_get_feedback when present and current base version."""
         return upload(path, id, version, batch)
 
+    @m.tool()
+    def review_web_open(url: str) -> dict[str, Any]:
+        """Launch a visible interactive review browser on this computer for an authorized HTTP(S) URL. Return review ID. Wait for submitted feedback if unlinked."""
+        return launch_web(url)
+
+    @m.tool()
+    def review_web_done(id: str, batch: str) -> dict[str, Any]:
+        """Acknowledge completed web code changes after verification. Never submit a file revision for web feedback."""
+        from .live import complete
+
+        return complete(valid(id), batch)
+
     m.run()
 
 
 def main():
     p = argparse.ArgumentParser()
     cmd = p.add_subparsers(required=True, dest="cmd")
+    web = cmd.add_parser("web")
+    web.add_argument("url")
+    web.add_argument("--local", action="store_true")
+    web.add_argument("--detach", action="store_true")
+    done = cmd.add_parser("web-done")
+    done.add_argument("id")
+    done.add_argument("batch")
     cmd.add_parser("serve")
     cmd.add_parser("mcp")
     cmd.add_parser("status")
@@ -231,6 +286,17 @@ def main():
     if a.cmd == "mcp":
         return mcp_server()
     try:
+        if a.cmd in ("web", "web-done"):
+            from .live import complete, run
+
+            if a.cmd == "web":
+                if a.detach:
+                    print(json.dumps(launch_web(a.url, a.local)))
+                    return
+                ensure_server()
+                return run(a.url, a.local)
+            print(json.dumps(complete(valid(a.id), a.batch)))
+            return
         result = (
             installer.status(PORT)
             if a.cmd == "status"
@@ -247,3 +313,7 @@ def main():
     except (httpx.HTTPError, ValueError, OSError, subprocess.SubprocessError) as e:
         p.error(str(e))
     print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,9 @@
 ---
 name: agentreview
-description: Open slides, Word, PDF, HTML reports and images for visual feedback, then apply annotations and recordings. 用户要求审阅、圈选、录制、批注改稿或收到 [AgentReview] 时使用。
+description: Review live websites and dynamic web apps. Open slides, Word, PDF, HTML reports and images for visual feedback, then apply annotations and recordings. 用户要求审阅、圈选、录制、批注改稿或收到 [AgentReview] 时使用。
 ---
+
+For a live HTTP(S) app, use review_web_open(url) or run `agentreview web --detach "URL"` in the original T3 shell. Use the installed absolute CLI path if needed. A separate local Chrome window opens. Tell the user to sign in there, click 批注 or press Alt+A, select or drag, add notes and send. If unlinked, wait using review_get_feedback as below. On [AgentReview Web] or web=true, verify the batch, inspect the selected DOM context and screenshots, and edit only authorized project sources. Never deploy without authorization. After verification call review_web_done(id,batch) or `agentreview web-done ID BATCH`. Do not upload file revisions for web reviews. Report if project access is missing.
 
 1. For a new trusted document use review_present with an absolute path. In T3 prefer running `agentreview present "FILE"` from the original thread shell so it inherits T3CODE_THREAD_ID. Never guess a thread ID or open a second review on fallback. For CLI only, use the same command anywhere. If the executable isn't on PATH, check ~/.local/share/agentreview/.venv/bin/agentreview from the GitHub installation, or use the installed MCP tool.
 2. Show the returned URL immediately. If linked=true, end the turn and let T3 notify the original thread. Otherwise show the link in a progress message before waiting. Use review_get_feedback(id, wait_seconds=45) or agentreview feedback ID --wait 45. If no submitted items arrive, ask the user to paste the viewer's “复制给 AI” message when ready. Do not loop. Never claim automatic wakeup outside T3.
