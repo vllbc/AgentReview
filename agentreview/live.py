@@ -29,12 +29,14 @@ def origin(url):
 
 
 def create(url, tid):
-    key = origin(url)
+    return create_session("Web · " + origin(url), tid, "web")
+
+
+def create_session(name, tid, kind):
     if tid:
         t3.inspect_thread(tid)
     rid = uuid.uuid4().hex
     with db(True) as con:
-        name = "Web · " + key
         save(
             con,
             {
@@ -44,7 +46,7 @@ def create(url, tid):
                 "versions": [{"version": 1, "name": name, "pages": 0, "changes": []}],
                 "status": "draft",
                 "comments": [],
-                "web": True,
+                kind: True,
                 "linked": bool(tid),
                 "managed": True,
             },
@@ -54,11 +56,11 @@ def create(url, tid):
     return rid
 
 
-def complete(rid, batch):
+def complete(rid, batch, kind="web"):
     with db(True) as con:
         s = get(con, rid)
-        if not s.get("web") or not batch or s.get("batch") != batch:
-            raise ValueError("批次已变更，请重新读取网页反馈")
+        if not s.get(kind) or not batch or s.get("batch") != batch:
+            raise ValueError("批次已变更，请重新读取反馈")
         for item in s["comments"] + s.get("recordings", []):
             if item["status"] == "submitted":
                 item["status"] = "review"

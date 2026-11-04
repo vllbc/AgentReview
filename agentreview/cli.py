@@ -143,7 +143,7 @@ def feedback(rid, wait=0, include_accepted=False):
         if r.get("url"):
             r["url"] = BASE + r["url"]
         r["keyframes"] = [BASE + u for u in r.get("keyframes", [])]
-    if data.get("batch") and not data.get("web"):
+    if data.get("batch") and not data.get("web") and not data.get("desktop"):
         from .server import db
 
         with db() as con:
@@ -249,6 +249,12 @@ def mcp_server():
 def main():
     p = argparse.ArgumentParser()
     cmd = p.add_subparsers(required=True, dest="cmd")
+    desk = cmd.add_parser("desktop", help="macOS floating annotations")
+    desk.add_argument("--local", action="store_true")
+    desk.add_argument("--check", action="store_true")
+    finish = cmd.add_parser("desktop-done")
+    finish.add_argument("id")
+    finish.add_argument("batch")
     web = cmd.add_parser("web")
     web.add_argument("url")
     web.add_argument("--local", action="store_true")
@@ -286,6 +292,16 @@ def main():
     if a.cmd == "mcp":
         return mcp_server()
     try:
+        if a.cmd == "desktop":
+            from .desktop import launch
+
+            print(json.dumps(launch(a.local, a.check), ensure_ascii=False))
+            return
+        if a.cmd == "desktop-done":
+            from .live import complete
+
+            print(json.dumps(complete(valid(a.id), a.batch, "desktop")))
+            return
         if a.cmd in ("web", "web-done"):
             from .live import complete, run
 

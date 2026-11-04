@@ -180,7 +180,7 @@ def listing():
             {k: s[k] for k in ("id", "name", "version")}
             for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC")
             for s in [json.loads(row[0])]
-            if not s.get("web")
+            if not s.get("web") and not s.get("desktop")
         ]
 
 
@@ -230,6 +230,8 @@ def add(file, rid=None, version=None, batch=None, managed=False):
                 "status": "draft",
             }
         )
+        if s.get("desktop"):
+            raise HTTPException(409, "桌面批注请使用 desktop-done")
         if s.get("web"):
             raise HTTPException(409, "网页请使用 web-done 确认完成")
         if batch != s.get("batch"):
@@ -533,9 +535,13 @@ def submit(rid: str, d: Submission):
         s.update(batch=batch, delivery="sending", sending_at=time.time())
         save(con, s)
     # Commit before waking the agent so it can immediately read the batch.
-    result = (t3.deliver_web if s.get("web") else t3.deliver)(
-        tid, rid, d.version, batch
-    )
+    result = (
+        t3.deliver_desktop
+        if s.get("desktop")
+        else t3.deliver_web
+        if s.get("web")
+        else t3.deliver
+    )(tid, rid, d.version, batch)
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:
@@ -599,6 +605,7 @@ def feedback(rid: str, include_accepted: bool = False):
         "status": s["status"],
         "include_accepted": include_accepted,
         "web": s.get("web", False),
+        "desktop": s.get("desktop", False),
         "comments": comments_out,
         "recordings": recordings_out,
     }

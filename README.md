@@ -68,6 +68,15 @@ The video shows a real PowerPoint selection and refresh. A deterministic script 
 
 For a walkthrough, choose **录制** (Record), point or draw, then click **完成录制** (Finish). Review the clip, add a note, and click **加入待发列表** (Add to queue) before sending.
 
+## macOS desktop annotations (prototype)
+
+Ask your agent to run `agentreview desktop` in the receiving T3 thread. The first build uses Apple's Command Line Tools. With **AR** in the menu bar, press **Option+Shift+A** in any app, drag on the display under the pointer, check the preview and context, then write and send a note. Esc or right-click cancels. Every send creates a separate review. The agent returns the result in chat.
+
+- Allow Screen Recording and restart AR, or use **Control+Shift+Command+4** and **AR → 从剪贴板批注** to annotate a clipboard image. Identify the file in your note for clipboard captures.
+- **AR → 授权文件定位** optionally enables Accessibility for the front window title and document path when available. These hints may differ from the selected window. Check them before sending. Screenshots are not redacted.
+- Quit AR before switching threads. With `--local` or outside T3, paste the copied prompt into an agent on the same machine. Screenshots and notes are stored in the local review database. Check permissions with `agentreview desktop --check`.
+- Keep using document and web modes for slide structure, DOM selection or recording. Desktop feedback contains pixels and context only.
+
 ## Live web apps (experimental)
 
 Ask your agent to open a trusted HTTP(S) app with AgentReview, or run `agentreview web --detach http://localhost:3000`. A separate Chrome window opens with a temporary session. Sign in there and navigate normally.
