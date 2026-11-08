@@ -287,7 +287,7 @@
         ? "重试发送"
         : s.copy
           ? "复制给 AI"
-          : (s.linked ? "发给 AI" : "提交意见") + " (" + s.count + ")";
+          : (s.linked ? "发给 " + (s.agent || "AI") : "提交意见") + " (" + s.count + ")";
       if (msg) tell(msg);
       else if (Date.now() > messageUntil) {
         messageUntil = 0;

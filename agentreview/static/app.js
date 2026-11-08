@@ -575,7 +575,7 @@
           ? '已保存。请先确认原对话没有待回答问题，再点击重试。'
           : '送达状态未知，请检查原对话后决定是否重试。');
       } else {
-        showToast(updated.linked ? '已发给 AI，完成后会自动刷新' : '意见已保存。若 AI 未在等待，点击「复制给 AI」回到对话继续。');
+        showToast(updated.delivery === 'launched' ? '已请求打开终端，请在那里确认' : updated.linked ? '已发给 AI，完成后会自动刷新' : '意见已保存。若 AI 未在等待，点击「复制给 AI」回到对话继续。');
       }
     } catch (err) {
       showError(err.message);
@@ -1054,7 +1054,7 @@
       el.reviewStatusBadge.hidden = false;
     } else if (state.status === 'submitted' && openCount === 0) {
       el.reviewStatusBadge.dataset.status = 'submitted';
-      el.reviewStatusBadge.textContent = state.linked ? 'AI 修改中' : '等待 AI 更新';
+      el.reviewStatusBadge.textContent = state.delivery === 'launched' ? '请查看终端' : state.linked ? 'AI 修改中' : '等待 AI 更新';
       el.reviewStatusBadge.hidden = false;
     } else {
       el.reviewStatusBadge.hidden = true;
@@ -1067,7 +1067,7 @@
       el.submitBatchLabel.textContent = canRetry(state)
         ? '重试发送'
         : openCount > 0
-          ? `发给 AI 修改 (${openCount})`
+          ? `发给 ${state.agent||"AI"} 修改 (${openCount})`
           : '等待 AI 修改';
     } else {
       el.submitBatchLabel.textContent = openCount > 0

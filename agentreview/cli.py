@@ -10,8 +10,8 @@ from typing import Any
 
 import httpx
 
+from . import agents, t3
 from . import install as installer
-from . import t3
 
 PORT = int(os.getenv("AGENTREVIEW_PORT", "7823"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -56,7 +56,7 @@ def ensure_server():
                     )
                 time.sleep(0.1)
                 continue
-            if response.status_code != 200 or response.json() != {"agentreview": 3}:
+            if response.status_code != 200 or response.json() != {"agentreview": 4}:
                 raise ValueError(
                     f"{BASE} 端口被占用或服务版本过旧，请重启 AgentReview 或更换端口"
                 )
@@ -94,18 +94,19 @@ def upload(path, rid=None, version=None, batch=None, *, managed=True):
 
 def present(path, open_browser=True):
     """Explicit opt-in. Never guess a thread from history or current focus."""
-    tid = os.environ.get("T3CODE_THREAD_ID", "")
+    tid = agents.resolve()
     if not tid:
         return {
             **upload(path),
             "linked": False,
             "next": "Show url, then use review_get_feedback with wait_seconds=45. Resume by id after timeout.",
         }
-    t3.inspect_thread(tid)
+    agents.check(tid)
     result = upload(path, managed=False)
-    t3.bind(result["id"], path, tid)
+    agents.bind(result["id"], path, tid)
+    result["agent"] = agents.label(tid)
     result["linked"] = True
-    if open_browser:
+    if open_browser and not agents.is_cli(tid):
         try:
             t3.command("browser", "open", result["url"])
         except (OSError, subprocess.SubprocessError):
@@ -181,7 +182,7 @@ def launch_web(url, local=False):
         for _ in range(600):
             if worker.poll() is not None:
                 raise ValueError(
-                    "无法启动网页，请检查 Chrome、网络和 T3 会话，或在终端运行 agentreview web URL"
+                    "无法启动网页，请检查 Chrome、网络和 Agent 配置，或在终端运行 agentreview web URL"
                 )
             if os.fstat(out.fileno()).st_size:
                 out.seek(0)
@@ -198,7 +199,7 @@ def mcp_server():
 
     @m.tool()
     def review_present(path: str) -> dict[str, Any]:
-        """Open local slides, documents, HTML or images. Show url. T3 can notify its original thread. If linked=false, wait with review_get_feedback(id, wait_seconds=45); resume by id after timeout."""
+        """Open local slides, documents, HTML or images. Show url. The configured agent receives submitted feedback. If linked=false, wait with review_get_feedback(id, wait_seconds=45); resume by id after timeout."""
         return present(path)
 
     @m.tool()
@@ -249,6 +250,11 @@ def mcp_server():
 def main():
     p = argparse.ArgumentParser()
     cmd = p.add_subparsers(required=True, dest="cmd")
+    init = cmd.add_parser("init", help="Choose the default agent")
+    init.add_argument("--agent", choices=agents.LABELS)
+    init.add_argument("--project")
+    init.add_argument("--gui", action="store_true")
+    init.add_argument("--show", action="store_true")
     desk = cmd.add_parser("desktop", help="macOS floating annotations")
     desk.add_argument("--local", action="store_true")
     desk.add_argument("--check", action="store_true")
@@ -292,6 +298,18 @@ def main():
     if a.cmd == "mcp":
         return mcp_server()
     try:
+        if a.cmd == "init":
+            if a.show:
+                result = {
+                    "configured": agents.settings(),
+                    "installed": agents.available(),
+                }
+            elif a.agent:
+                result = agents.configure(a.agent, a.project)
+            else:
+                result = agents.choose(a.gui) or {"cancelled": True}
+            print(json.dumps(result, ensure_ascii=False))
+            return
         if a.cmd == "desktop":
             from .desktop import launch
 

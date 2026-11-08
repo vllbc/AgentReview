@@ -106,6 +106,7 @@ for (let id of ["file", "update"])
     run(async () => {
       let data = new FormData();
       data.append("file", file);
+      if(id==="file") data.append("use_default","true");
       if (id === "update") data.append("version", s.version);
       if (id === "update" && s.batch) data.append("batch", s.batch);
       setState(
@@ -337,19 +338,19 @@ function render() {
     (!retry() && openCount === 0) || v !== s.version || s.delivery === "sending";
   $("send").textContent = s.linked
     ? retry()
-      ? "重试发送至 T3"
+      ? `重试发送至 ${s.agent||"T3"}`
       : openCount > 0
-        ? `发送给 T3 修改 (${openCount})`
+        ? `发送给 ${s.agent||"T3"} 修改 (${openCount})`
         : s.status === "submitted"
-          ? "等待 T3 改稿"
+          ? `等待 ${s.agent||"T3"} 改稿`
           : "无待提交批注"
     : openCount > 0
       ? `本地提交 (${openCount})`
       : s.status === "submitted"
         ? "等待上传新版"
         : "无待提交批注";
-  if (!s.linked && s.status==="submitted") $("statusText").textContent="本地已提交 · 未发送 T3";
-  if(retry())$("statusText").textContent="请检查 T3 原会话";
+  if (!s.linked && s.status==="submitted") $("statusText").textContent="本地已提交 · 未发送给 AI";
+  if(retry())$("statusText").textContent="请检查接收端";
   $("exportLink").href = url() + "/feedback?include_accepted=1";
   const exportBase = (meta().name || s.name || s.id).replace(/\.[^.]+$/, "");
   $("exportLink").download = exportBase + "-feedback-v" + s.version + ".json";

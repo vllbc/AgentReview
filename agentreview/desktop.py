@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import live, t3
+from . import agents, live, messages
 from .cli import ensure_server
 from .server import Submission, submit
 
@@ -40,7 +40,7 @@ def send(data, tid):
     return {
         "id": rid,
         "delivery": state.get("delivery", "local"),
-        "message": t3.desktop_message(rid, state["batch"]),
+        "message": messages.desktop_message(rid, state["batch"]),
     }
 
 
@@ -92,11 +92,18 @@ def launch(local=False, check=False):
     if check:
         return json.loads(subprocess.check_output([binary, "--check"]))
     env = dict(os.environ, AR_PYTHON=sys.executable)
+    for key in ("AR_FIRST_RUN", "AR_MANUAL_ONLY"):
+        env.pop(key, None)
     if local:
         env.pop("T3CODE_THREAD_ID", None)
-    tid = env.get("T3CODE_THREAD_ID")
-    if tid:
-        t3.inspect_thread(tid)
+    tid = agents.resolve(local)
+    agents.check(tid)
+    env["AR_TARGET"] = tid or ""
+    env["AR_LABEL"] = agents.label(tid)
+    if local:
+        env["AR_MANUAL_ONLY"] = "1"
+    elif not (agents.home() / "agent.json").exists():
+        env["AR_FIRST_RUN"] = "1"
     ensure_server()
     with tempfile.TemporaryDirectory() as tmp:
         ready = Path(tmp) / "ready"
@@ -112,7 +119,12 @@ def launch(local=False, check=False):
             if worker.poll() is not None:
                 break
             if ready.exists():
-                return {"pid": worker.pid, "linked": bool(tid), "shortcut": "⌥⇧A"}
+                return {
+                    "pid": worker.pid,
+                    "agent": agents.label(tid),
+                    "linked": bool(tid),
+                    "shortcut": "⌥⇧A",
+                }
             time.sleep(0.05)
         if worker.poll() is None:
             worker.terminate()
@@ -124,7 +136,23 @@ def launch(local=False, check=False):
 if __name__ == "__main__":
     try:
         data = json.load(sys.stdin)
-        ensure_server()
-        print(json.dumps(send(data, os.getenv("T3CODE_THREAD_ID"))))
+        if data.get("configure"):
+            cfg = agents.choose(gui=True)
+            if cfg:
+                target = agents.resolve(cfg=cfg)
+                print(
+                    json.dumps({"target": target or "", "label": agents.label(target)})
+                )
+            else:
+                print("{}")
+        else:
+            ensure_server()
+            print(
+                json.dumps(
+                    send(
+                        data, data.get("target", os.getenv("T3CODE_THREAD_ID")) or None
+                    )
+                )
+            )
     except Exception as exc:  # noqa: BLE001 - return an error to the native dialog
         print(json.dumps({"error": str(exc)[:300]}))

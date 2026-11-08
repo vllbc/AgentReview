@@ -103,11 +103,29 @@ Click a highlighted object, drag across several, or record a walkthrough with a 
 
 The viewer is in Chinese. Font substitution, grouped or rotated shapes, repeated text and rasterized charts can affect matching. A chart is selectable as an object, individual data points may require interpretation.
 
-## One protocol, two delivery modes
+## Choose your default agent
+
+AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI, `--gui` on macOS, or `--agent` flags), or switch anytime from the macOS menu bar **AR → 接收批注…**:
+
+```sh
+agentreview init                                           # interactive picker
+agentreview init --agent claude --project /path/to/project # bind Claude Code
+agentreview init --agent codex --project /path/to/project  # bind Codex CLI
+agentreview init --agent gemini --project /path/to/project # bind Gemini CLI
+agentreview init --agent auto                              # T3 thread if present, else copy
+agentreview init --show                                    # inspect current binding
+```
+
+- **T3 Code** sends submitted batches back into the originating thread.
+- **Codex, Claude Code, and Gemini CLI** open a new interactive terminal session in the trusted project directory you chose so normal login and approval prompts still apply.
+- **Manual (`manual`)** copies a ready-to-paste prompt for any local agent.
+- Each review remembers the agent bound when it was created, so changing the default later never reroutes an older review.
+
+## One protocol, flexible delivery
 
 - **T3 Code** uses `agentreview present FILE` in the originating shell. A valid thread binding lets the viewer notify that conversation. Never guess a thread ID.
-- **Claude Code, Codex, Cursor and Gemini CLI** have installer targets. The default detects local config directories. Preview with `agentreview install --dry-run`. For other local stdio MCP hosts, use the printed command and args. CLI-only agents can use the same operations.
-- **Outside T3**, show the URL before waiting. If the agent stops waiting, click **复制给 AI** after submission and paste into the conversation. No background access to another host's chat is required.
+- **Claude Code, Codex, Cursor and Gemini CLI** have installer targets (`agentreview install --dry-run`) and can also be bound as the default receiver via `agentreview init`. For other local stdio MCP hosts, use the printed command and args.
+- **Manual / unlinked sessions** show the URL before waiting. If the agent stops waiting, click **复制给 AI** after submission and paste into the conversation. No background access to another host's chat is required.
 
 | MCP | CLI |
 | --- | --- |

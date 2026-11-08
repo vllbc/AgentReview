@@ -99,7 +99,7 @@ def status(port: int = 7823) -> dict:
         )
         if r.status_code == 200 and httpx.get(
             f"http://127.0.0.1:{port}/api/health", trust_env=False, timeout=2
-        ).json() == {"agentreview": 3}:
+        ).json() == {"agentreview": 4}:
             server_ok = True
             review_count = len(r.json())
 
@@ -109,11 +109,22 @@ def status(port: int = 7823) -> dict:
         else None
     )
 
+    from . import agents
+
+    try:
+        configured_agent = agents.settings()
+    except (OSError, ValueError) as exc:
+        configured_agent = {"error": str(exc)}
+
     return {
         "server": {
             "running": server_ok,
             "url": f"http://127.0.0.1:{port}",
             "reviews": review_count,
+        },
+        "agent": {
+            "configured": configured_agent,
+            "available": agents.available(),
         },
         "capabilities": {
             "pdf_and_images": True,

@@ -56,6 +56,9 @@ static NSRect region(NSPoint a, NSPoint b, CGFloat top) {
 
 @interface Desk : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
+@property(copy) NSString *target;
+@property(copy) NSString *label;
+@property(strong) NSMenuItem *settings;
 @property BOOL busy;
 @property BOOL sending;
 @end
@@ -98,11 +101,44 @@ static void alert(NSString *title, NSString *message) {
         [menu addItemWithTitle:pair[0] action:NSSelectorFromString(pair[1]) keyEquivalent:@""].target =
             self;
     }
+    self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
+    self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"];
+    self.settings = [menu insertItemWithTitle:@""
+                                       action:@selector(configure:)
+                                keyEquivalent:@""
+                                      atIndex:2];
+    self.settings.target = self;
+    [self updateLabel];
+    if (getenv("AR_MANUAL_ONLY"))
+        self.settings.action = NULL;
     self.item.menu = menu;
     [@"ready" writeToFile:NSProcessInfo.processInfo.arguments[1]
                atomically:YES
                  encoding:NSUTF8StringEncoding
                     error:nil];
+    if (getenv("AR_FIRST_RUN"))
+        [self performSelector:@selector(configure:) withObject:nil afterDelay:0.2];
+}
+- (void)updateLabel {
+    self.settings.title = [NSString stringWithFormat:@"接收批注 · %@…", self.label];
+    self.item.button.toolTip = [NSString stringWithFormat:@"AgentReview · %@ · ⌥⇧A", self.label];
+}
+- (void)configure:(id)sender {
+    if (self.busy || self.sending || getenv("AR_MANUAL_ONLY"))
+        return;
+    self.busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"configure" : @YES}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (reply[@"target"]) {
+            self.target = reply[@"target"];
+            self.label = reply[@"label"];
+            [self updateLabel];
+        } else if (!reply || reply[@"error"])
+            alert(@"未更新接收者", reply[@"error"] ?: @"请运行 agentreview init");
+        self.busy = NO;
+      });
+    });
 }
 - (void)quit:(id)sender {
     if (!self.busy && !self.sending)
@@ -214,7 +250,9 @@ static void alert(NSString *title, NSString *message) {
 - (void)compose:(NSImage *)img info:(NSMutableDictionary *)info {
     NSAlert *a = [NSAlert new];
     a.messageText = @"这里怎么改？";
-    BOOL linked = getenv("T3CODE_THREAD_ID") != NULL;
+    BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
+    if (self.target)
+        info[@"target"] = self.target;
     a.informativeText =
         [[@[ info[@"application"] ?: @"", info[@"window"] ?: @"", info[@"document"] ?: @"" ]
             componentsJoinedByString:@"\n"]
@@ -231,7 +269,8 @@ static void alert(NSString *title, NSString *message) {
     a.accessoryView = content;
     a.window.initialFirstResponder = field;
     [a.window makeFirstResponder:field];
-    [a addButtonWithTitle:linked ? @"发送到 T3" : @"复制给 AI"];
+    [a addButtonWithTitle:linked ? [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"]
+                                 : @"复制给 AI"];
     [a addButtonWithTitle:@"取消"].keyEquivalent = @"\e";
     while ([a runModal] == NSAlertFirstButtonReturn) {
         NSString *text = [field.stringValue
@@ -250,12 +289,13 @@ static void alert(NSString *title, NSString *message) {
             self.sending = NO;
             self.busy = YES;
             self.item.button.title = @"AR";
-            if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"]) {
+            if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
+                ![reply[@"delivery"] isEqual:@"launched"]) {
                 [NSPasteboard.generalPasteboard clearContents];
                 [NSPasteboard.generalPasteboard setString:reply[@"message"]
                                                   forType:NSPasteboardTypeString];
                 alert(linked ? @"自动发送未确认，已复制指令" : @"已复制指令",
-                      linked ? @"请先检查原会话，未收到时再粘贴。" : @"粘贴到本机 AI 会话中继续。");
+                      linked ? @"请检查接收端，未收到时再粘贴。" : @"粘贴到本机 AI 会话中继续。");
             } else if (!reply[@"message"]) {
                 alert(@"未能提交，保留批注", reply[@"error"] ?: @"请检查本地服务。");
                 [self compose:img info:info];

@@ -51,7 +51,7 @@ def check(browser, base):
     page.fill("textarea", "提高中间柱")
     page.get_by_text("保存批注").click()
     page.click("#send")
-    page.wait_for_selector('#statusText:has-text("未发送 T3")')
+    page.wait_for_selector('#statusText:has-text("未发送给 AI")')
     assert state()["status"] == "submitted"
     assert not errors, errors
     assert not console_errors, console_errors

@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-from agentreview import live
+from agentreview import live, t3
 from agentreview.server import db, feedback, image
 
 
@@ -105,10 +105,8 @@ def test_web(tmp_path, monkeypatch):
 def test_web_thread(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     events = []
-    monkeypatch.setattr(
-        live.t3, "inspect_thread", lambda tid: {"pendingRequestCount": 0}
-    )
-    monkeypatch.setattr(live.t3, "command", lambda *args, **kw: events.append(args))
+    monkeypatch.setattr(t3, "inspect_thread", lambda tid: {"pendingRequestCount": 0})
+    monkeypatch.setattr(t3, "command", lambda *args, **kw: events.append(args))
     rid = live.create("https://example.test/workspace?private=yes", "thread")
     item = {"kind": "web_element", "box": [0, 0, 1, 1], "selector": "#button"}
     live.annotate(rid, item, "private note", b"test")

@@ -15,7 +15,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import structure, t3
+from . import agents, structure
 from .render import compare, coords, png, render_document
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -36,7 +36,7 @@ FAVICON_SVG = (
 
 @app.get("/api/health")
 def health():
-    return {"agentreview": 3}
+    return {"agentreview": 4}
 
 
 @app.get("/favicon.ico")
@@ -212,7 +212,7 @@ def elements(rid: str, v: int, p: int):
     )
 
 
-def add(file, rid=None, version=None, batch=None, managed=False):
+def add(file, rid=None, version=None, batch=None, managed=False, target=None):
     data = file.file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "文件上限 50 MB")
@@ -285,6 +285,8 @@ def add(file, rid=None, version=None, batch=None, managed=False):
         s["version"] = v
         if managed:
             s["managed"] = True
+        if target:
+            s.update(linked=True, agent=agents.label(target))
         if managed or s.get("linked") or s.get("managed"):
             rid_key = s["id"]
             s.pop("batch", None)
@@ -299,10 +301,10 @@ def add(file, rid=None, version=None, batch=None, managed=False):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             original = folder / (f"v{v}" + Path(name).suffix.lower())
             original.write_bytes(data)
-            if managed:
+            if managed or target:
                 con.execute(
                     "INSERT INTO bindings VALUES(?,?,?,?)",
-                    (rid_key, None, v, str(original)),
+                    (rid_key, target, v, str(original)),
                 )
             else:
                 con.execute(
@@ -324,8 +326,18 @@ def add(file, rid=None, version=None, batch=None, managed=False):
 
 
 @app.post(R)
-def create(file: UploadFile, managed: bool = Form(False)):
-    return add(file, managed=managed)
+def create(
+    file: UploadFile, managed: bool = Form(False), use_default: bool = Form(False)
+):
+    target = None
+    if use_default:
+        try:
+            cfg = agents.settings()
+            if cfg["agent"] in agents.CLIENTS:
+                target = agents.resolve(cfg=cfg)
+        except (ValueError, OSError) as e:
+            raise HTTPException(409, str(e)) from e
+    return add(file, managed=managed and not target, target=target)
 
 
 @app.post(S + "/revision")
@@ -500,7 +512,7 @@ def submit(rid: str, d: Submission):
     with db(True) as con:
         s = get(con, rid, d.version)
         if s.get("linked") and not d.notify:
-            raise HTTPException(409, "此稿已连接 T3，请刷新后确认发送")
+            raise HTTPException(409, "此稿已连接 Agent，请刷新后确认发送")
         if d.retry:
             if (
                 not s.get("linked")
@@ -535,13 +547,7 @@ def submit(rid: str, d: Submission):
         s.update(batch=batch, delivery="sending", sending_at=time.time())
         save(con, s)
     # Commit before waking the agent so it can immediately read the batch.
-    result = (
-        t3.deliver_desktop
-        if s.get("desktop")
-        else t3.deliver_web
-        if s.get("web")
-        else t3.deliver
-    )(tid, rid, d.version, batch)
+    result = agents.deliver(tid, s, batch)
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:

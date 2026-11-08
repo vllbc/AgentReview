@@ -109,9 +109,27 @@ agentreview web --detach http://localhost:3000
 | 静态 HTML | 元素选择器和文字，禁用脚本 | Chrome 或 Playwright Chromium |
 | PNG、JPEG、WebP | 局部截图和完整页面 | 已内置 |
 
+## 初始化绑定你的默认 Agent
+
+AgentReview 不强绑定 T3 Code。首次使用时运行 `agentreview init`（或在 macOS 菜单栏点击 **AR → 接收批注…**、首次双击 `Start AgentReview.command`）即可绑定自己常用的 Agent：
+
+```sh
+agentreview init                                           # 交互式选择
+agentreview init --agent claude --project /path/to/project # 绑定 Claude Code
+agentreview init --agent codex --project /path/to/project  # 绑定 Codex CLI
+agentreview init --agent gemini --project /path/to/project # 绑定 Gemini CLI
+agentreview init --agent auto                              # 在 T3 里回传原会话，否则复制指令
+agentreview init --show                                    # 查看当前绑定与已安装 CLI
+```
+
+- **T3 Code**：直接把批注发回启动时的原会话。
+- **Codex / Claude Code / Gemini CLI**：每批提交会在你指定的信任项目目录中新开一个交互终端会话，保留正常的登录与权限确认流程。
+- **手动复制（`manual`）**：生成可直接粘贴给任意本地 AI 的指令。
+- 每份审阅都会记住创建时绑定的接收者与项目目录，之后更改默认设置不会影响旧审阅。
+
 ## 接入编程助手
 
-T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后可自动通知原会话。Claude Code、Codex、Cursor 和 Gemini CLI 可使用安装器配置，其他本地 MCP 客户端可参考安装器输出的通用配置。用 `agentreview install --dry-run` 预览配置变更。
+T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后可自动通知原会话。Claude Code、Codex、Cursor 和 Gemini CLI 既可以通过 `agentreview install` 注册 MCP/Skill，也可以用 `agentreview init` 绑定为默认接收者。用 `agentreview install --dry-run` 预览配置变更。
 
 | MCP 工具 | 命令行 |
 | --- | --- |

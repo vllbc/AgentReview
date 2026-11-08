@@ -1,7 +1,6 @@
 """Interactive Chromium sessions. The website never receives a Python binding."""
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +12,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, UploadFile
 from playwright.sync_api import Error, sync_playwright
 
-from . import t3
+from . import agents
 from .server import Submission, add_recording, db, get, recompute_status, save, submit
 
 
@@ -34,7 +33,7 @@ def create(url, tid):
 
 def create_session(name, tid, kind):
     if tid:
-        t3.inspect_thread(tid)
+        agents.check(tid)
     rid = uuid.uuid4().hex
     with db(True) as con:
         save(
@@ -48,6 +47,7 @@ def create_session(name, tid, kind):
                 "comments": [],
                 kind: True,
                 "linked": bool(tid),
+                "agent": agents.label(tid),
                 "managed": True,
             },
         )
@@ -259,6 +259,8 @@ class Session:
             self.msg = (
                 "请检查原对话"
                 if result.get("delivery") in ("blocked", "uncertain")
+                else "已请求打开终端"
+                if result.get("delivery") == "launched"
                 else "已提交"
             )
         elif a == "record":
@@ -330,6 +332,7 @@ class Session:
             "count": len(drafts(s)),
             "retry": retry,
             "linked": s["linked"],
+            "agent": s.get("agent"),
             "waiting": bool(s.get("batch")),
             "copy": copy,
             "recording": bool(self.rec),
@@ -342,6 +345,7 @@ class Session:
 
 def run(url, local=False):
     origin(url)
+    target = agents.resolve(local)
     with sync_playwright() as pw:
         try:
             browser = pw.chromium.launch(channel="chrome", headless=False)
@@ -349,7 +353,7 @@ def run(url, local=False):
             browser = pw.chromium.launch(headless=False)
         page = browser.new_page(no_viewport=True)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        rid = create(url, None if local else os.getenv("T3CODE_THREAD_ID"))
+        rid = create(url, target)
         live = Session(page, url, rid)
         live.tick()
         print(
@@ -357,7 +361,8 @@ def run(url, local=False):
                 {
                     "id": rid,
                     "origin": live.key,
-                    "linked": bool(os.getenv("T3CODE_THREAD_ID") and not local),
+                    "linked": bool(target),
+                    "agent": agents.label(target),
                 }
             ),
             flush=True,
