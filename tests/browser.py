@@ -74,7 +74,15 @@ def wide(browser, base):
     assert page.locator("#upload-dropzone").count() == 0
     assert page.locator("#upload-new-btn").count() == 0
     assert page.locator("#upload-revision-btn").count() == 0
+    assert page.locator("#agent-pill-btn").is_visible()
+    assert page.locator("#web-launch-form").is_visible()
     page.screenshot(path="/tmp/ar-home.png")
+    page.click("#agent-pill-btn")
+    page.wait_for_selector("#agent-modal:not([hidden])")
+    assert page.locator(".agent-option-card").count() >= 5
+    page.screenshot(path="/tmp/ar-agent-modal.png")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#agent-modal[hidden]", state="attached")
     with open(ROOT / "examples/demo-v1.pptx", "rb") as f:
         created = (
             httpx.post(

@@ -8,6 +8,9 @@
 
   const store = {
     reviews: [],
+    allReviews: [],
+    agentData: null,
+    selectedAgentDraft: 'auto',
     state: null,
     lastStateSignature: '',
     currentPage: 1,
@@ -35,6 +38,36 @@
     reviewSelect: document.getElementById('review-select'),
     reviewStatusBadge: document.getElementById('review-status-badge'),
     reviewActions: document.getElementById('review-actions'),
+
+    agentPillBtn: document.getElementById('agent-pill-btn'),
+    agentPillDot: document.getElementById('agent-pill-dot'),
+    agentPillLabel: document.getElementById('agent-pill-label'),
+
+    hubAgentDot: document.getElementById('hub-agent-dot'),
+    hubAgentName: document.getElementById('hub-agent-name'),
+    hubAgentSub: document.getElementById('hub-agent-sub'),
+    hubSessionBadge: document.getElementById('hub-session-badge'),
+    hubNewSessionBtn: document.getElementById('hub-new-session-btn'),
+    hubAgentConfigBtn: document.getElementById('hub-agent-config-btn'),
+    copyPresentCmdBtn: document.getElementById('copy-present-cmd-btn'),
+    webLaunchForm: document.getElementById('web-launch-form'),
+    webUrlInput: document.getElementById('web-url-input'),
+    webLaunchBtn: document.getElementById('web-launch-btn'),
+
+    agentModal: document.getElementById('agent-modal'),
+    agentModalCloseBtn: document.getElementById('agent-modal-close-btn'),
+    agentSettingsForm: document.getElementById('agent-settings-form'),
+    agentOptionsGrid: document.getElementById('agent-options-grid'),
+    agentCliFields: document.getElementById('agent-cli-fields'),
+    agentProjectInput: document.getElementById('agent-project-input'),
+    agentPickFolderBtn: document.getElementById('agent-pick-folder-btn'),
+    agentSessionInput: document.getElementById('agent-session-input'),
+    agentSessionBar: document.getElementById('agent-session-bar'),
+    agentSessionDesc: document.getElementById('agent-session-desc'),
+    agentResetSessionBtn: document.getElementById('agent-reset-session-btn'),
+    agentModalError: document.getElementById('agent-modal-error'),
+    agentCancelBtn: document.getElementById('agent-cancel-btn'),
+    agentSaveBtn: document.getElementById('agent-save-btn'),
 
     recordBtn: document.getElementById('record-btn'),
     recordBtnLabel: document.getElementById('record-btn-label'),
@@ -440,14 +473,275 @@
 
   async function loadReviewsList() {
     try {
-      const list = await apiRequest('/api/reviews');
+      const list = await apiRequest('/api/reviews?all=1');
       if (Array.isArray(list)) {
-        store.reviews = list;
+        store.allReviews = list;
+        store.reviews = list.filter((r) => !r.kind || r.kind === 'document');
         renderReviewSwitcher();
         renderRecentReviews();
       }
     } catch (err) {
       showError(err.message);
+    }
+  }
+
+  async function loadAgentConfig() {
+    try {
+      const data = await apiRequest('/api/agent');
+      store.agentData = data;
+      renderAgentSummary();
+    } catch {
+      // keep fallback label if server is older
+    }
+  }
+
+  function formatShortPath(p) {
+    if (!p) return '';
+    const parts = String(p).split('/').filter(Boolean);
+    if (parts.length <= 2) return p;
+    return `…/${parts.slice(-2).join('/')}`;
+  }
+
+  function renderAgentSummary() {
+    const data = store.agentData;
+    if (!data) return;
+    const cfg = data.configured || { agent: 'auto' };
+    const agent = cfg.agent || 'auto';
+    const clients = data.clients || { codex: 'Codex', claude: 'Claude Code', gemini: 'Gemini CLI' };
+    const isCli = Boolean(clients[agent]);
+    const session = data.session || {};
+    const turns = Number(session.turns) || 0;
+
+    let shortLabel = '自动适配';
+    if (isCli) shortLabel = clients[agent];
+    else if (agent === 't3') shortLabel = 'T3 Code';
+    else if (agent === 'manual') shortLabel = '手动复制';
+
+    const connected = isCli || agent === 't3' || (agent === 'auto' && data.has_t3);
+    el.agentPillLabel.textContent = shortLabel;
+    el.agentPillDot.classList.toggle('is-active', connected);
+    el.agentPillBtn.classList.toggle('is-connected', connected);
+
+    el.hubAgentDot.classList.toggle('is-active', connected);
+    el.hubAgentName.textContent = isCli
+      ? `${clients[agent]} · 连续会话`
+      : agent === 't3'
+        ? 'T3 Code · 原会话'
+        : agent === 'manual'
+          ? '手动复制指令'
+          : '自动适配';
+
+    if (isCli) {
+      el.hubAgentSub.textContent = cfg.project
+        ? `工作目录：${formatShortPath(cfg.project)}`
+        : '请配置项目目录';
+      el.hubSessionBadge.hidden = false;
+      el.hubSessionBadge.textContent = turns > 0
+        ? `已延续 ${turns} 轮`
+        : cfg.session_id
+          ? '指定会话就绪'
+          : '新会话就绪';
+      el.hubNewSessionBtn.hidden = turns === 0;
+    } else {
+      el.hubAgentSub.textContent = agent === 'manual'
+        ? '每次提交生成简短指令，可粘贴到任意 AI 对话'
+        : '优先回传当前 T3 会话，或点击右侧绑定本机 Claude Code / Codex / Gemini';
+      el.hubSessionBadge.hidden = true;
+      el.hubNewSessionBtn.hidden = true;
+    }
+  }
+
+  function setAgentModalError(msg) {
+    if (!msg) {
+      el.agentModalError.textContent = '';
+      el.agentModalError.hidden = true;
+      return;
+    }
+    el.agentModalError.textContent = msg;
+    el.agentModalError.hidden = false;
+  }
+
+  function renderAgentModalOptions() {
+    const data = store.agentData || {
+      configured: { agent: 'auto' },
+      installed: {},
+      clients: { codex: 'Codex', claude: 'Claude Code', gemini: 'Gemini CLI' },
+      has_t3: false,
+    };
+    const installed = data.installed || {};
+    const options = [
+      { id: 'claude', name: 'Claude Code', desc: '同一项目自动用 --resume 延续对话', cli: true },
+      { id: 'codex', name: 'Codex CLI', desc: '同一项目自动 resume --last 或队列续发', cli: true },
+      { id: 'gemini', name: 'Gemini CLI', desc: '同一项目自动 --resume latest 续接', cli: true },
+      { id: 'auto', name: '自动适配', desc: 'T3 会话内自动回传，其他环境复制指令', cli: false },
+      { id: 'manual', name: '手动复制', desc: '不唤起终端，生成安全指令手动粘贴', cli: false },
+    ];
+    if (data.has_t3) {
+      options.splice(3, 0, { id: 't3', name: 'T3 Code', desc: '固定回传启动时的 T3 原对话', cli: false });
+    }
+
+    el.agentOptionsGrid.innerHTML = '';
+    for (const opt of options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agent-option-card';
+      btn.dataset.agentId = opt.id;
+      const isAvail = !opt.cli || Boolean(installed[opt.id]);
+      if (!isAvail) btn.classList.add('is-unavailable');
+      if (store.selectedAgentDraft === opt.id) btn.classList.add('is-selected');
+
+      const top = document.createElement('div');
+      top.className = 'agent-option-top';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'agent-option-name';
+      nameSpan.textContent = opt.name;
+      top.appendChild(nameSpan);
+
+      if (opt.cli) {
+        const pill = document.createElement('span');
+        pill.className = `agent-avail-pill ${isAvail ? 'is-ok' : 'is-missing'}`;
+        pill.textContent = isAvail ? '已安装' : '未安装';
+        top.appendChild(pill);
+      }
+
+      const desc = document.createElement('span');
+      desc.className = 'agent-option-desc';
+      desc.textContent = opt.desc;
+
+      btn.append(top, desc);
+      btn.addEventListener('click', () => {
+        store.selectedAgentDraft = opt.id;
+        setAgentModalError('');
+        renderAgentModalOptions();
+      });
+      el.agentOptionsGrid.appendChild(btn);
+    }
+
+    const isCliSelected = ['claude', 'codex', 'gemini'].includes(store.selectedAgentDraft);
+    el.agentCliFields.hidden = !isCliSelected;
+    el.agentPickFolderBtn.hidden = !data.can_pick_folder;
+
+    const cfg = data.configured || {};
+    const session = data.session || {};
+    const sameAgent = isCliSelected && cfg.agent === store.selectedAgentDraft;
+    if (sameAgent && session.session_id) {
+      const turns = Number(session.turns) || 0;
+      el.agentSessionBar.hidden = false;
+      el.agentSessionDesc.textContent = turns > 0
+        ? `已延续 ${turns} 轮 · ID ${String(session.session_id).slice(0, 8)}…`
+        : `待开始新对话 · ID ${String(session.session_id).slice(0, 8)}…`;
+      el.agentResetSessionBtn.disabled = turns === 0;
+    } else {
+      el.agentSessionBar.hidden = true;
+    }
+  }
+
+  async function openAgentModal() {
+    await loadAgentConfig();
+    const cfg = (store.agentData && store.agentData.configured) || { agent: 'auto' };
+    store.selectedAgentDraft = cfg.agent || 'auto';
+    el.agentProjectInput.value = cfg.project || '';
+    el.agentSessionInput.value = cfg.session_id || '';
+    setAgentModalError('');
+    renderAgentModalOptions();
+    el.agentModal.hidden = false;
+  }
+
+  function closeAgentModal() {
+    el.agentModal.hidden = true;
+    setAgentModalError('');
+  }
+
+  async function handlePickFolder() {
+    setAgentModalError('');
+    el.agentPickFolderBtn.disabled = true;
+    try {
+      const res = await apiRequest('/api/agent/pick-folder', { method: 'POST', json: {} });
+      if (res && res.path) el.agentProjectInput.value = res.path;
+    } catch (err) {
+      setAgentModalError(err.message);
+    } finally {
+      el.agentPickFolderBtn.disabled = false;
+    }
+  }
+
+  async function handleResetSession() {
+    setAgentModalError('');
+    try {
+      const data = await apiRequest('/api/agent', {
+        method: 'POST',
+        json: { reset_session: true },
+      });
+      store.agentData = data;
+      renderAgentSummary();
+      if (!el.agentModal.hidden) renderAgentModalOptions();
+      showToast('已重置连续会话，下次提交将开启新对话');
+    } catch (err) {
+      if (!el.agentModal.hidden) setAgentModalError(err.message);
+      else showError(err.message);
+    }
+  }
+
+  async function handleSaveAgentConfig(e) {
+    e.preventDefault();
+    setAgentModalError('');
+    const agent = store.selectedAgentDraft;
+    const isCli = ['claude', 'codex', 'gemini'].includes(agent);
+    const project = el.agentProjectInput.value.trim();
+    const sessionId = el.agentSessionInput.value.trim();
+
+    if (isCli && !project) {
+      setAgentModalError('请先填写或选择一个可信项目目录');
+      el.agentProjectInput.focus();
+      return;
+    }
+
+    el.agentSaveBtn.disabled = true;
+    try {
+      const data = await apiRequest('/api/agent', {
+        method: 'POST',
+        json: {
+          agent,
+          project: isCli ? project : null,
+          session_id: isCli && sessionId ? sessionId : null,
+          continue_existing: true,
+        },
+      });
+      store.agentData = data;
+      renderAgentSummary();
+      closeAgentModal();
+      showToast('已更新默认接收 Agent');
+    } catch (err) {
+      setAgentModalError(err.message);
+    } finally {
+      el.agentSaveBtn.disabled = false;
+    }
+  }
+
+  async function handleWebLaunch(e) {
+    e.preventDefault();
+    const raw = (el.webUrlInput.value || '').trim();
+    if (!raw) {
+      el.webUrlInput.focus();
+      return;
+    }
+    const url = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+    clearError();
+    el.webLaunchBtn.disabled = true;
+    el.webLaunchBtn.textContent = '启动中…';
+    try {
+      const res = await apiRequest('/api/web/open', {
+        method: 'POST',
+        json: { url },
+      });
+      el.webUrlInput.value = '';
+      showToast(`已打开交互批注窗口${res.agent ? `（接收：${res.agent}）` : ''}`);
+      loadReviewsList();
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      el.webLaunchBtn.disabled = false;
+      el.webLaunchBtn.textContent = '启动';
     }
   }
 
@@ -458,6 +752,8 @@
       store.lastStateSignature = '';
       closeComposer();
       render();
+      loadReviewsList();
+      loadAgentConfig();
       return;
     }
     clearError();
@@ -1002,24 +1298,55 @@
   }
 
   function renderRecentReviews() {
-    if (store.reviews.length === 0) {
+    const items = store.allReviews.length > 0 ? store.allReviews : store.reviews;
+    if (items.length === 0) {
       el.recentReviewsSection.hidden = true;
       return;
     }
     el.recentReviewsSection.hidden = false;
-    el.recentReviewsCount.textContent = String(store.reviews.length);
+    el.recentReviewsCount.textContent = String(items.length);
     el.recentReviewsList.innerHTML = '';
 
-    for (const item of store.reviews) {
+    const kindLabels = { document: '文档', web: '网页', desktop: '桌面' };
+    for (const item of items) {
+      const kind = item.kind || 'document';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'recent-review-item';
+
+      const left = document.createElement('div');
+      left.className = 'recent-review-left';
+
+      const kindPill = document.createElement('span');
+      kindPill.className = `recent-kind-pill is-${kind}`;
+      kindPill.textContent = kindLabels[kind] || '文档';
+
       const nameSpan = document.createElement('span');
       nameSpan.className = 'recent-review-name';
       nameSpan.textContent = item.name;
-      btn.append(nameSpan);
+      left.append(kindPill, nameSpan);
+
+      const meta = document.createElement('div');
+      meta.className = 'recent-review-meta';
+      if (item.agent) {
+        const agentTag = document.createElement('span');
+        agentTag.className = 'recent-agent-tag';
+        agentTag.textContent = item.agent;
+        meta.appendChild(agentTag);
+      }
+      if (Number(item.count) > 0) {
+        const countTag = document.createElement('span');
+        countTag.textContent = `${item.count} 条`;
+        meta.appendChild(countTag);
+      }
+
+      btn.append(left, meta);
       btn.addEventListener('click', () => {
-        window.location.hash = `#${encodeURIComponent(item.id)}`;
+        if (kind === 'document' || Number(item.count) > 0) {
+          window.location.hash = `#${encodeURIComponent(item.id)}`;
+        } else {
+          showToast('该会话暂无批注截图');
+        }
       });
       el.recentReviewsList.appendChild(btn);
     }
@@ -1747,12 +2074,39 @@
     });
     el.recordingSaveBtn.addEventListener('click', savePendingRecording);
 
+    // Unified Hub & Agent settings modal
+    el.agentPillBtn.addEventListener('click', openAgentModal);
+    el.hubAgentConfigBtn.addEventListener('click', openAgentModal);
+    el.hubNewSessionBtn.addEventListener('click', handleResetSession);
+    el.agentModalCloseBtn.addEventListener('click', closeAgentModal);
+    el.agentCancelBtn.addEventListener('click', closeAgentModal);
+    el.agentModal.addEventListener('click', (e) => {
+      if (e.target === el.agentModal) closeAgentModal();
+    });
+    el.agentPickFolderBtn.addEventListener('click', handlePickFolder);
+    el.agentResetSessionBtn.addEventListener('click', handleResetSession);
+    el.agentSettingsForm.addEventListener('submit', handleSaveAgentConfig);
+    el.webLaunchForm.addEventListener('submit', handleWebLaunch);
+    el.copyPresentCmdBtn.addEventListener('click', async () => {
+      const cmd = 'agentreview present ';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        showToast('已复制命令前缀：agentreview present');
+      } catch {
+        showToast('请运行 agentreview present <文件路径>');
+      }
+    });
+
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (e.key === 'Escape' && !el.agentModal.hidden) closeAgentModal();
+        return;
+      }
       if (e.key === 'Escape') {
         if (!el.moreMenu.hidden) closeMoreMenu();
+        else if (!el.agentModal.hidden) closeAgentModal();
         else if (!el.recordingModal.hidden) closeRecordingModal();
         else if (store.draftBox) closeComposer();
         return;
@@ -1770,7 +2124,7 @@
   async function init() {
     bindEvents();
     const initialId = getHashReviewId();
-    await loadReviewsList();
+    await Promise.all([loadReviewsList(), loadAgentConfig()]);
     if (initialId) await loadReviewById(initialId);
     else render();
   }

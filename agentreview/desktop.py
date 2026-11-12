@@ -145,6 +145,9 @@ if __name__ == "__main__":
                 )
             else:
                 print("{}")
+        elif data.get("reset_session"):
+            sess = agents.reset_session()
+            print(json.dumps({"reset": True, "session": sess}))
         else:
             ensure_server()
             print(

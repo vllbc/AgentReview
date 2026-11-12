@@ -41,16 +41,97 @@ static NSRect region(NSPoint a, NSPoint b, CGFloat top) {
 }
 @end
 
+@interface ComposePanel : NSPanel
+@end
+@implementation ComposePanel
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+- (void)cancelOperation:(id)sender {
+    [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+}
+@end
+
+static NSImage *statusIcon(void) {
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(17, 17)
+                                  flipped:NO
+                           drawingHandler:^BOOL(NSRect r) {
+                             [NSColor.blackColor setStroke];
+                             [NSColor.blackColor setFill];
+                             NSBezierPath *doc =
+                                 [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(2.5, 2.0, 12.0, 13.0)
+                                                                 xRadius:2.4
+                                                                 yRadius:2.4];
+                             doc.lineWidth = 1.45;
+                             [doc stroke];
+                             NSBezierPath *lines = [NSBezierPath bezierPath];
+                             lines.lineWidth = 1.3;
+                             lines.lineCapStyle = NSLineCapStyleRound;
+                             [lines moveToPoint:NSMakePoint(5.4, 11.1)];
+                             [lines lineToPoint:NSMakePoint(11.6, 11.1)];
+                             [lines moveToPoint:NSMakePoint(5.4, 8.2)];
+                             [lines lineToPoint:NSMakePoint(9.2, 8.2)];
+                             [lines stroke];
+                             NSBezierPath *dot =
+                                 [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(9.4, 4.1, 3.2, 3.2)];
+                             [dot fill];
+                             return YES;
+                           }];
+    img.template = YES;
+    return img;
+}
+
 @interface Shade : NSView
 @property NSRect hole;
 @end
 @implementation Shade
 - (void)drawRect:(NSRect)dirty {
-    [[NSColor colorWithWhite:0 alpha:0.28] setFill];
+    [[NSColor colorWithWhite:0 alpha:0.30] setFill];
     NSRectFill(self.bounds);
-    NSRectFillUsingOperation(self.hole, NSCompositingOperationClear);
-    [NSColor.systemBlueColor setStroke];
-    [NSBezierPath strokeRect:self.hole];
+    if (!NSIsEmptyRect(self.hole)) {
+        NSRectFillUsingOperation(self.hole, NSCompositingOperationClear);
+        NSBezierPath *outer = [NSBezierPath bezierPathWithRect:NSInsetRect(self.hole, -1, -1)];
+        outer.lineWidth = 2.0;
+        [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0] setStroke];
+        [outer stroke];
+        NSBezierPath *inner = [NSBezierPath bezierPathWithRect:NSInsetRect(self.hole, 0.5, 0.5)];
+        inner.lineWidth = 1.0;
+        [[NSColor colorWithWhite:1 alpha:0.65] setStroke];
+        [inner stroke];
+
+        NSString *dim =
+            [NSString stringWithFormat:@"%d × %d", (int)round(self.hole.size.width),
+                                       (int)round(self.hole.size.height)];
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize sz = [dim sizeWithAttributes:attrs];
+        CGFloat bw = sz.width + 14;
+        CGFloat bh = 22;
+        CGFloat bx = MIN(MAX(8, self.hole.origin.x), self.bounds.size.width - bw - 8);
+        CGFloat by = NSMaxY(self.hole) + 8;
+        if (by + bh > self.bounds.size.height - 8)
+            by = MAX(8, self.hole.origin.y - bh - 8);
+        NSRect pill = NSMakeRect(bx, by, bw, bh);
+        [[NSColor colorWithWhite:0.08 alpha:0.86] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6 yRadius:6] fill];
+        [dim drawAtPoint:NSMakePoint(bx + 7, by + 4) withAttributes:attrs];
+    } else {
+        NSString *hint = @"拖拽框选要修改的区域  ·  Esc 或右键取消";
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize sz = [hint sizeWithAttributes:attrs];
+        CGFloat pw = sz.width + 26;
+        CGFloat ph = 30;
+        NSRect pill = NSMakeRect((self.bounds.size.width - pw) / 2.0,
+                                 self.bounds.size.height - ph - 48, pw, ph);
+        [[NSColor colorWithWhite:0.08 alpha:0.84] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:15 yRadius:15] fill];
+        [hint drawAtPoint:NSMakePoint(pill.origin.x + 13, pill.origin.y + 7) withAttributes:attrs];
+    }
 }
 @end
 
@@ -91,23 +172,23 @@ static void alert(NSString *title, NSString *message) {
                             GetApplicationEventTarget(), 0, &ref))
         exit(2);
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    self.item.button.title = @"AR";
+    self.item.button.image = statusIcon();
+    self.item.button.imagePosition = NSImageLeft;
+    self.item.button.title = @"";
     self.item.button.toolTip = @"AgentReview · ⌥⇧A";
     NSMenu *menu = [NSMenu new];
-    for (NSArray *pair in @[
-             @[ @"框选批注    ⌥⇧A", @"capture:" ], @[ @"从剪贴板批注", @"pasteShot:" ],
-             @[ @"授权文件定位…", @"access:" ], @[ @"退出 AgentReview", @"quit:" ]
-         ]) {
-        [menu addItemWithTitle:pair[0] action:NSSelectorFromString(pair[1]) keyEquivalent:@""].target =
-            self;
-    }
+    [menu addItemWithTitle:@"框选批注    ⌥⇧A" action:@selector(capture:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"从剪贴板批注" action:@selector(pasteShot:) keyEquivalent:@""].target = self;
+    [menu addItem:NSMenuItem.separatorItem];
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
     self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"];
-    self.settings = [menu insertItemWithTitle:@""
-                                       action:@selector(configure:)
-                                keyEquivalent:@""
-                                      atIndex:2];
+    self.settings = [menu addItemWithTitle:@"" action:@selector(configure:) keyEquivalent:@""];
     self.settings.target = self;
+    [menu addItemWithTitle:@"开启新对话" action:@selector(resetSession:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"打开 AgentReview 工作台…" action:@selector(openHub:) keyEquivalent:@""].target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"授权文件定位…" action:@selector(access:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@""].target = self;
     [self updateLabel];
     if (getenv("AR_MANUAL_ONLY"))
         self.settings.action = NULL;
@@ -139,6 +220,38 @@ static void alert(NSString *title, NSString *message) {
         self.busy = NO;
       });
     });
+}
+- (void)openHub:(id)sender {
+    const char *port = getenv("AGENTREVIEW_PORT");
+    NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%s", port ? port : "7823"];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:urlStr]];
+}
+- (void)resetSession:(id)sender {
+    if (self.busy || self.sending)
+        return;
+    self.busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"reset_session" : @YES}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (reply[@"reset"]) {
+            self.item.button.title = @" 新";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                             if (!self.sending)
+                                 self.item.button.title = @"";
+                           });
+        } else if (reply[@"error"]) {
+            alert(@"未能重置会话", reply[@"error"]);
+        }
+        self.busy = NO;
+      });
+    });
+}
+- (void)submitComposer:(id)sender {
+    [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+}
+- (void)cancelComposer:(id)sender {
+    [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
 }
 - (void)quit:(id)sender {
     if (!self.busy && !self.sending)
@@ -248,47 +361,147 @@ static void alert(NSString *title, NSString *message) {
     return result;
 }
 - (void)compose:(NSImage *)img info:(NSMutableDictionary *)info {
-    NSAlert *a = [NSAlert new];
-    a.messageText = @"这里怎么改？";
     BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
     if (self.target)
         info[@"target"] = self.target;
-    a.informativeText =
-        [[@[ info[@"application"] ?: @"", info[@"window"] ?: @"", info[@"document"] ?: @"" ]
-            componentsJoinedByString:@"\n"]
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 210)];
+
+    NSString *appName = info[@"application"] ?: @"";
+    NSString *winTitle = info[@"window"] ?: @"";
+    NSString *docPath = info[@"document"] ?: @"";
+    NSMutableArray *parts = [NSMutableArray array];
+    if (appName.length)
+        [parts addObject:appName];
+    if (winTitle.length)
+        [parts addObject:winTitle];
+    else if (docPath.length)
+        [parts addObject:docPath.lastPathComponent];
+    NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
+
+    CGFloat W = 440, H = 376;
+    ComposePanel *panel =
+        [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+                                        styleMask:NSWindowStyleMaskTitled |
+                                                  NSWindowStyleMaskFullSizeContentView
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.movableByWindowBackground = YES;
+    panel.level = NSFloatingWindowLevel;
+    panel.hasShadow = YES;
+
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.material = NSVisualEffectMaterialPopover;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+    panel.contentView = bg;
+
+    NSTextField *titleLabel = [NSTextField labelWithString:@"这里怎么改？"];
+    titleLabel.frame = NSMakeRect(20, H - 42, 220, 22);
+    titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    titleLabel.textColor = NSColor.labelColor;
+    [bg addSubview:titleLabel];
+
+    NSString *agentTag = linked ? (self.label.length ? self.label : @"T3") : @"手动复制";
+    NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@"  %@  ", agentTag]];
+    badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    badge.textColor = linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
+    badge.wantsLayer = YES;
+    badge.layer.cornerRadius = 9;
+    badge.layer.backgroundColor =
+        [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.18].CGColor;
+    [badge sizeToFit];
+    CGFloat bw = MAX(56, badge.frame.size.width + 6);
+    badge.alignment = NSTextAlignmentCenter;
+    badge.frame = NSMakeRect(W - bw - 20, H - 39, bw, 20);
+    [bg addSubview:badge];
+
+    NSTextField *subLabel = [NSTextField labelWithString:contextLine];
+    subLabel.frame = NSMakeRect(20, H - 62, W - 40, 17);
+    subLabel.font = [NSFont systemFontOfSize:11.5];
+    subLabel.textColor = NSColor.secondaryLabelColor;
+    subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [bg addSubview:subLabel];
+
+    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 108, W - 40, 196)];
+    previewFrame.wantsLayer = YES;
+    previewFrame.layer.cornerRadius = 10;
+    previewFrame.layer.borderWidth = 1.0;
+    previewFrame.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.5].CGColor;
+    previewFrame.layer.backgroundColor = [NSColor.blackColor colorWithAlphaComponent:0.06].CGColor;
+    previewFrame.layer.masksToBounds = YES;
     NSImageView *preview = [NSImageView imageViewWithImage:img];
-    preview.frame = NSMakeRect(0, 44, 360, 166);
+    preview.frame = NSMakeRect(8, 8, W - 56, 180);
     preview.imageScaling = NSImageScaleProportionallyUpOrDown;
-    [content addSubview:preview];
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
+    [previewFrame addSubview:preview];
+    [bg addSubview:previewFrame];
+
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 58, W - 40, 34)];
+    field.bezelStyle = NSTextFieldRoundedBezel;
+    field.font = [NSFont systemFontOfSize:13.5];
     field.stringValue = info[@"text"] ?: @"";
-    field.placeholderString = @"例如，把这里的标题缩短一半";
-    [content addSubview:field];
-    a.accessoryView = content;
-    a.window.initialFirstResponder = field;
-    [a.window makeFirstResponder:field];
-    [a addButtonWithTitle:linked ? [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"]
-                                 : @"复制给 AI"];
-    [a addButtonWithTitle:@"取消"].keyEquivalent = @"\e";
-    while ([a runModal] == NSAlertFirstButtonReturn) {
+    field.placeholderString = @"写下你的修改要求，例如：把这里的标题缩短一半";
+    field.target = self;
+    field.action = @selector(submitComposer:);
+    [bg addSubview:field];
+
+    NSTextField *hint = [NSTextField labelWithString:@"⏎ 发送 · Esc 取消"];
+    hint.frame = NSMakeRect(20, 21, 140, 16);
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.textColor = NSColor.tertiaryLabelColor;
+    [bg addSubview:hint];
+
+    NSString *sendTitle = linked
+                              ? [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"]
+                              : @"复制给 AI";
+    NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
+                                           target:self
+                                           action:@selector(submitComposer:)];
+    sendBtn.bezelStyle = NSBezelStyleRounded;
+    sendBtn.keyEquivalent = @"\r";
+    sendBtn.controlSize = NSControlSizeRegular;
+    [sendBtn sizeToFit];
+    CGFloat sw = MAX(104, sendBtn.frame.size.width + 16);
+    sendBtn.frame = NSMakeRect(W - sw - 20, 15, sw, 28);
+    [bg addSubview:sendBtn];
+
+    NSButton *cancelBtn = [NSButton buttonWithTitle:@"取消"
+                                             target:self
+                                             action:@selector(cancelComposer:)];
+    cancelBtn.bezelStyle = NSBezelStyleRounded;
+    cancelBtn.keyEquivalent = @"\e";
+    cancelBtn.frame = NSMakeRect(W - sw - 96, 15, 68, 28);
+    [bg addSubview:cancelBtn];
+
+    panel.initialFirstResponder = field;
+    [panel center];
+    [panel makeKeyAndOrderFront:nil];
+    [panel makeFirstResponder:field];
+
+    while (YES) {
+        NSModalResponse code = [NSApp runModalForWindow:panel];
+        if (code != NSAlertFirstButtonReturn) {
+            [panel orderOut:nil];
+            return;
+        }
         NSString *text = [field.stringValue
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!text.length || text.length > 4000) {
             NSBeep();
+            [panel makeFirstResponder:field];
             continue;
         }
+        [panel orderOut:nil];
         info[@"text"] = text;
         info[@"png"] = [pngFor(img) base64EncodedStringWithOptions:0];
         self.sending = YES;
-        self.item.button.title = @"AR …";
+        self.item.button.title = @" …";
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           NSDictionary *reply = [self bridge:info];
           dispatch_async(dispatch_get_main_queue(), ^{
             self.sending = NO;
             self.busy = YES;
-            self.item.button.title = @"AR";
+            self.item.button.title = @"";
             if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
                 ![reply[@"delivery"] isEqual:@"launched"]) {
                 [NSPasteboard.generalPasteboard clearContents];
@@ -300,11 +513,11 @@ static void alert(NSString *title, NSString *message) {
                 alert(@"未能提交，保留批注", reply[@"error"] ?: @"请检查本地服务。");
                 [self compose:img info:info];
             } else {
-                self.item.button.title = @"AR ✓";
+                self.item.button.title = @" ✓";
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                                dispatch_get_main_queue(), ^{
                                  if (!self.sending)
-                                     self.item.button.title = @"AR";
+                                     self.item.button.title = @"";
                                });
             }
             self.busy = NO;

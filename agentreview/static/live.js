@@ -6,23 +6,35 @@
     "all:initial!important;position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483647!important";
   const root = host.attachShadow({ mode: "closed" });
   root.innerHTML = `<style>
-  * {box-sizing:border-box;font:14px/1.5 system-ui;color:#172035}
+  * {box-sizing:border-box;font:13px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",system-ui,sans-serif;color:#111827}
   [hidden]{display:none!important}
-  #bar,form {position:fixed;pointer-events:auto;background:white;border:1px solid #cfd6e2;box-shadow:0 5px 24px #10203c30;border-radius:15px;padding:6px;display:flex;gap:4px;align-items:center}
-  #bar{bottom:18px;right:18px;max-width:95vw;flex-wrap:wrap}
-  button{cursor:pointer;background:transparent;border:none;border-radius:10px;padding:7px 11px;font-weight:600}
-  button:hover{background:#edf2fa}button.on,#send,#save{background:#185dea;color:white}
-  #record.on{background:#c22e43}#status{font-size:12px;margin:0 7px;max-width:270px}
-  #laser{position:fixed;width:14px;height:14px;border:2px solid white;border-radius:50%;background:#fc344d;box-shadow:0 0 0 5px #fc344d44;pointer-events:none}
+  #bar {position:fixed;bottom:18px;right:18px;max-width:95vw;pointer-events:auto;background:#18181b;border:1px solid rgba(255,255,255,0.14);box-shadow:0 12px 32px rgba(0,0,0,0.28),0 2px 6px rgba(0,0,0,0.16);border-radius:999px;padding:5px 7px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+  #bar button{cursor:pointer;background:transparent;border:none;border-radius:999px;padding:6px 11px;font-weight:600;font-size:12.5px;color:#e4e4e7;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+  #bar button:hover{background:rgba(255,255,255,0.11);color:#ffffff}
+  #bar button.on,#send{background:#2563eb;color:#ffffff}
+  #bar button.on:hover,#send:hover{background:#1d4ed8}
+  #bar #move{padding:6px 8px;color:#a1a1aa}
+  #bar #record.on{background:#dc2626;color:#ffffff}
+  #bar #record.on:hover{background:#b91c1c}
+  #status{font-size:12px;font-weight:600;color:#d4d4d8;margin:0 8px 0 4px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #laser{position:fixed;width:14px;height:14px;border:2px solid #ffffff;border-radius:50%;background:#ef4444;box-shadow:0 0 0 5px rgba(239,68,68,0.28);pointer-events:none}
   #shield{position:fixed;inset:0;pointer-events:auto;cursor:crosshair;touch-action:none}
-  #rect{position:fixed;outline:2px solid #2874ff;background:#2874ff22;border-radius:3px}
-  #tag{position:absolute;background:#155de0;color:white;border-radius:5px;padding:2px 6px;font-size:12px;white-space:nowrap;max-width:210px;overflow:hidden;text-overflow:ellipsis}
-  form{width:min(310px,95vw);padding:12px;display:block}
-  textarea{width:100%;padding:7px;border:1px solid #bdd1ef;border-radius:8px;resize:none}
-  footer{display:flex;justify-content:flex-end;margin-top:6px}
+  #rect{position:fixed;outline:2px solid #2563eb;outline-offset:-1px;background:rgba(37,99,235,0.12);border-radius:4px;box-shadow:0 0 0 1px rgba(255,255,255,0.65) inset}
+  #tag{position:absolute;left:0;background:#18181b;color:#ffffff;border-radius:6px;padding:2px 7px;font-size:11.5px;font-weight:600;white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 12px rgba(0,0,0,0.22)}
+  form{position:fixed;pointer-events:auto;width:min(324px,94vw);background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 16px 40px rgba(15,23,42,0.2),0 2px 8px rgba(15,23,42,0.08);border-radius:14px;padding:12px;display:block}
+  .fh{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:12px;font-weight:600;color:#111827}
+  .fh span{font-size:11px;font-weight:500;color:#6b7280}
+  textarea{width:100%;padding:8px 10px;border:1px solid #d1d5db;border-radius:9px;resize:none;font-size:13px;line-height:1.45;color:#111827;background:#ffffff;outline:none}
+  textarea:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.14)}
+  footer{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
+  footer button{cursor:pointer;border:none;border-radius:8px;padding:6px 12px;font-size:12.5px;font-weight:600}
+  #cancel{background:transparent;color:#525866}
+  #cancel:hover{background:#f3f4f6;color:#111827}
+  #save{background:#18181b;color:#ffffff}
+  #save:hover{background:#27272a}
   </style><div id="shield" hidden></div><div id="rect" hidden><span id="tag"></span></div>
   <div id="laser" hidden></div><div id="bar"><button id="move" title="移到另一侧">↔</button><span id="status">AgentReview</span><button id="pick" title="Alt + A">◎ 批注</button><button id="record">● 录制</button><button id="undo" hidden>撤回</button><button id="send" hidden>发送</button></div>
-  <form hidden><textarea rows="3" maxlength="4000" placeholder="这里想怎么改？"></textarea><footer><button type="button" id="cancel">取消</button><button id="save">添加</button></footer></form>`;
+  <form hidden><div class="fh">这里想怎么改？<span>⌘↵ 保存</span></div><textarea rows="3" maxlength="4000" placeholder="写下修改意见，支持直接描述效果…"></textarea><footer><button type="button" id="cancel">取消</button><button id="save">添加</button></footer></form>`;
   const $ = (id) => root.getElementById(id);
   const form = root.querySelector("form"),
     input = root.querySelector("textarea"),
@@ -292,10 +304,12 @@
       else if (Date.now() > messageUntil) {
         messageUntil = 0;
         $("status").textContent = recording
-          ? "录制中"
+          ? "录制中…"
           : s.waiting
             ? "已提交"
-            : "AgentReview";
+            : s.linked && s.agent
+              ? "AgentReview · " + s.agent
+              : "AgentReview";
       }
     },
   };

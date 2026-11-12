@@ -33,6 +33,11 @@
       </div>
 
       <div class="topbar-right">
+        <button type="button" id="agent-pill-btn" class="agent-pill" title="切换默认接收 Agent 与连续会话设置" aria-haspopup="dialog">
+          <span class="agent-pill-dot" id="agent-pill-dot" aria-hidden="true"></span>
+          <span class="agent-pill-label" id="agent-pill-label">自动适配</span>
+        </button>
+
         <div id="review-actions" class="review-actions" hidden>
           <button type="button" id="record-btn" class="btn btn-subtle btn-record" aria-pressed="false" title="录制演示与圈画，支持可选语音转文字">
             <span class="rec-dot" aria-hidden="true"></span>
@@ -90,25 +95,110 @@
       </button>
     </div>
 
-    <!-- Minimal Landing State -->
+    <!-- Unified Product Hub (Landing State) -->
     <main id="empty-state" class="empty-state">
       <div class="empty-container">
-        <div id="empty-guide" class="empty-guide">
-          <div class="empty-guide-icon" aria-hidden="true">
-            <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6">
-              <rect x="4.5" y="3.5" width="19" height="21" rx="3.5"/>
-              <path d="M9 10h10M9 14.5h6.5"/>
-              <circle cx="18.5" cy="18.5" r="2.6" fill="currentColor" stroke="none"/>
-            </svg>
+        <section id="empty-guide" class="hub-hero">
+          <div class="hub-hero-top">
+            <div class="hub-hero-title-group">
+              <span class="hub-eyebrow">统一视觉批注工作台</span>
+              <h1 class="hub-title">点哪里，AI 改哪里</h1>
+              <p class="hub-subtitle">文档、动态网页与桌面应用共用同一套批注流，在同一项目下自动延续同一个 AI 对话。</p>
+            </div>
           </div>
-          <h1 class="empty-guide-title">让 AI 打开文件即可开始审阅</h1>
-          <p class="empty-guide-desc">在对话中把 PPT、PDF、Word、HTML 报告或长图交给 AI，直接圈选或录制提出修改意见</p>
-          <code class="empty-guide-cmd">agentreview present &lt;文件路径&gt;</code>
-        </div>
+
+          <div class="hub-agent-strip" id="hub-agent-strip">
+            <div class="hub-agent-meta">
+              <span class="agent-pill-dot is-lg" id="hub-agent-dot" aria-hidden="true"></span>
+              <div class="hub-agent-info">
+                <div class="hub-agent-primary">
+                  <span id="hub-agent-name">自动适配</span>
+                  <span id="hub-session-badge" class="hub-session-badge" hidden>连续对话</span>
+                </div>
+                <div id="hub-agent-sub" class="hub-agent-sub">当前 T3 会话优先，或配置本机 Claude Code / Codex / Gemini</div>
+              </div>
+            </div>
+            <div class="hub-agent-actions">
+              <button type="button" id="hub-new-session-btn" class="btn btn-ghost btn-sm" hidden>开启新对话</button>
+              <button type="button" id="hub-agent-config-btn" class="btn btn-subtle btn-sm">配置 Agent</button>
+            </div>
+          </div>
+
+          <div class="hub-modes-grid">
+            <article class="hub-mode-card">
+              <div class="hub-mode-head">
+                <span class="hub-mode-icon is-doc" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                    <rect x="4" y="2.5" width="12" height="15" rx="2"/>
+                    <path d="M7 7h6M7 10.5h6M7 14h3.5"/>
+                  </svg>
+                </span>
+                <div>
+                  <h2 class="hub-mode-title">文档与设计稿</h2>
+                  <span class="hub-mode-tag">PPT · PDF · Word · HTML · 长图</span>
+                </div>
+              </div>
+              <p class="hub-mode-desc">自动识别排版元素并支持自由框选、录制演示，AI 改完自动刷新预览。</p>
+              <button type="button" id="copy-present-cmd-btn" class="hub-cmd-btn" title="点击复制命令">
+                <code>agentreview present &lt;文件&gt;</code>
+                <span class="hub-cmd-copy">复制</span>
+              </button>
+            </article>
+
+            <article class="hub-mode-card">
+              <div class="hub-mode-head">
+                <span class="hub-mode-icon is-web" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                    <circle cx="10" cy="10" r="7.2"/>
+                    <path d="M2.8 10h14.4M10 2.8c2 2.1 2.9 4.5 2.9 7.2s-.9 5.1-2.9 7.2c-2-2.1-2.9-4.5-2.9-7.2s.9-5.1 2.9-7.2z"/>
+                  </svg>
+                </span>
+                <div>
+                  <h2 class="hub-mode-title">动态 Web 应用</h2>
+                  <span class="hub-mode-tag">真实 DOM 选区 · 交互录制</span>
+                </div>
+              </div>
+              <p class="hub-mode-desc">在可登录、可交互的本地或测试网站上悬浮点选组件，一键带选择器发给 AI。</p>
+              <form id="web-launch-form" class="hub-web-form">
+                <input
+                  type="url"
+                  id="web-url-input"
+                  class="hub-web-input"
+                  placeholder="http://localhost:3000"
+                  aria-label="要批注的网页地址"
+                  autocomplete="off"
+                >
+                <button type="submit" id="web-launch-btn" class="btn btn-primary btn-sm">启动</button>
+              </form>
+            </article>
+
+            <article class="hub-mode-card">
+              <div class="hub-mode-head">
+                <span class="hub-mode-icon is-desktop" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                    <rect x="2.5" y="3.5" width="15" height="10.5" rx="2"/>
+                    <path d="M7 17h6M10 14v3"/>
+                  </svg>
+                </span>
+                <div>
+                  <h2 class="hub-mode-title">桌面全局批注</h2>
+                  <span class="hub-mode-tag">任意 macOS 窗口</span>
+                </div>
+              </div>
+              <p class="hub-mode-desc">在任意桌面软件中按下快捷键框选画面，自动识别窗口与文件上下文。</p>
+              <div class="hub-shortcut-row">
+                <span class="hub-kbd-group" aria-label="快捷键 Option Shift A">
+                  <kbd>⌥</kbd><kbd>⇧</kbd><kbd>A</kbd>
+                </span>
+                <span class="hub-shortcut-hint">菜单栏常驻 · 随时触发</span>
+              </div>
+            </article>
+          </div>
+        </section>
 
         <section id="recent-reviews-section" class="recent-reviews" hidden>
           <div class="section-header">
-            <h2 class="section-title">最近打开</h2>
+            <h2 class="section-title">最近审阅记录</h2>
             <span id="recent-reviews-count" class="count-pill">0</span>
           </div>
           <div id="recent-reviews-list" class="recent-reviews-list"></div>
@@ -255,6 +345,70 @@
           <button type="button" id="recording-download-btn" class="btn btn-subtle">下载视频</button>
           <button type="button" id="recording-save-btn" class="btn btn-primary">加入待发列表</button>
         </div>
+      </div>
+    </div>
+
+    <!-- Agent Binding & Continuous Session Modal -->
+    <div id="agent-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+      <div class="modal-card modal-card-agent">
+        <div class="modal-header">
+          <div>
+            <h3 id="agent-modal-title" class="modal-title">默认接收 Agent 与连续会话</h3>
+            <p class="modal-subtitle">文档、网页和桌面三端共用此配置，同一项目下自动延续之前的 AI 对话</p>
+          </div>
+          <button type="button" id="agent-modal-close-btn" class="btn-icon" aria-label="关闭设置">
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+        <form id="agent-settings-form" class="agent-modal-body">
+          <div id="agent-options-grid" class="agent-options-grid" role="radiogroup" aria-label="选择接收 Agent"></div>
+
+          <div id="agent-cli-fields" class="agent-cli-fields" hidden>
+            <div class="form-field">
+              <label for="agent-project-input" class="form-label">可信项目目录</label>
+              <div class="input-with-btn">
+                <input
+                  type="text"
+                  id="agent-project-input"
+                  class="text-input"
+                  placeholder="/Users/you/project"
+                  autocomplete="off"
+                >
+                <button type="button" id="agent-pick-folder-btn" class="btn btn-subtle btn-sm">选择目录…</button>
+              </div>
+              <span class="form-hint">Agent 仅在此项目目录内工作，三端提交自动延续同一会话。</span>
+            </div>
+
+            <div class="form-field">
+              <label for="agent-session-input" class="form-label">指定已有会话 ID <span class="form-label-opt">（可选）</span></label>
+              <input
+                type="text"
+                id="agent-session-input"
+                class="text-input"
+                placeholder="留空则按项目自动延续同一个对话"
+                autocomplete="off"
+              >
+              <span class="form-hint">如已有进行中的 Claude Session ID 或 Codex Thread ID，可填入直接续接。</span>
+            </div>
+
+            <div id="agent-session-bar" class="agent-session-bar" hidden>
+              <div class="agent-session-info">
+                <span class="agent-session-title">当前连续会话</span>
+                <span id="agent-session-desc" class="agent-session-desc">尚未开始</span>
+              </div>
+              <button type="button" id="agent-reset-session-btn" class="btn btn-subtle btn-xs">开启新对话</button>
+            </div>
+          </div>
+
+          <div id="agent-modal-error" class="composer-error" role="alert" hidden></div>
+
+          <div class="modal-footer modal-footer-inline">
+            <button type="button" id="agent-cancel-btn" class="btn btn-ghost">取消</button>
+            <button type="submit" id="agent-save-btn" class="btn btn-primary">保存设置</button>
+          </div>
+        </form>
       </div>
     </div>
 

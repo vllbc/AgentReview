@@ -83,14 +83,31 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
     s = client.post(api + "/submit", json={"version": 1, "notify": True}).json()
     assert s["delivery"] == "launched"
 
-    def verify(rid, cmd):
+    def verify(rid, cmd, turn, claude_sid=None):
         lines = (project.parent / "received").read_text().splitlines()
         assert Path(lines[0]) == project.resolve()
-        assert lines[1:-1] == (["--prompt-interactive"] if name == "gemini" else [])
+        flags = lines[1:-1]
+        if name == "claude":
+            if turn == 1:
+                assert len(flags) == 2 and flags[0] == "--session-id" and flags[1]
+            else:
+                assert flags == ["--resume", claude_sid]
+            returned_sid = flags[1]
+        elif name == "codex":
+            assert flags == ([] if turn == 1 else ["resume", "--last"])
+            returned_sid = None
+        else:
+            assert flags == (
+                ["--prompt-interactive"]
+                if turn == 1
+                else ["--resume", "latest", "--prompt-interactive"]
+            )
+            returned_sid = None
         assert rid in lines[-1] and cmd in lines[-1] and "private" not in lines[-1]
         assert not list(project.parent.glob("*.command"))
+        return returned_sid
 
-    verify(doc["id"], "revision")
+    sid = verify(doc["id"], "revision", turn=1)
     assert s["batch"] in (project.parent / "received").read_text()
     rev = client.post(
         api + "/revision",
@@ -101,11 +118,72 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
     result = desktop.send(
         {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
     )
-    verify(result["id"], "desktop-done")
+    verify(result["id"], "desktop-done", turn=2, claude_sid=sid)
     rid = live.create("https://example.com/private", target)
     live.annotate(rid, {"box": [0, 0, 1, 1]}, "private", img()[1])
     live.submit(rid, live.Submission(version=1, notify=True))
-    verify(rid, "web-done")
+    verify(rid, "web-done", turn=3, claude_sid=sid)
+
+    # Resetting the workspace session starts a brand-new conversation on next turn
+    cfg_obj = {"agent": name, "project": str(project.resolve())}
+    fresh = agents.reset_session(cfg_obj)
+    assert fresh["turns"] == 0 and (name != "claude" or fresh["session_id"] != sid)
+    result2 = desktop.send(
+        {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+    )
+    new_sid = verify(result2["id"], "desktop-done", turn=1)
+    if name == "claude":
+        assert new_sid and new_sid != sid
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable fixture")
+def test_codex_queue_explicit_session(project, monkeypatch):
+    cfg = agents.configure("codex", project, session_id="thr_demo_99")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    target = agents.resolve(cfg=cfg)
+    result = desktop.send(
+        {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+    )
+    assert result["delivery"] == "sent"
+    lines = (project.parent / "received").read_text().splitlines()
+    assert Path(lines[0]) == project.resolve()
+    assert lines[1:5] == ["queue", "--thread", "thr_demo_99", "--message"]
+    assert result["id"] in lines[5] and "private" not in lines[5]
+    assert agents.get_session(cfg)["turns"] == 1
+
+
+def test_agent_http_api_and_unified_listing(client, project):  # noqa: F811
+    res = client.get("/api/agent").raise_for_status().json()
+    assert res["configured"]["agent"] == "auto"
+    assert set(res["installed"]) == set(agents.CLIENTS)
+
+    saved = (
+        client.post(
+            "/api/agent",
+            json={"agent": "claude", "project": str(project)},
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert saved["configured"]["agent"] == "claude"
+    assert saved["configured"]["project"] == str(project.resolve())
+    first_sid = saved["session"]["session_id"]
+    assert saved["session"]["turns"] == 0
+
+    reset = (
+        client.post("/api/agent", json={"reset_session": True})
+        .raise_for_status()
+        .json()
+    )
+    assert reset["session"]["session_id"] != first_sid
+
+    doc = client.post("/api/reviews", files={"file": img()}).raise_for_status().json()
+    web_id = live.create("https://example.com/app", None)
+    plain = client.get("/api/reviews").raise_for_status().json()
+    assert [r["id"] for r in plain] == [doc["id"]]
+    unified = client.get("/api/reviews?all=1").raise_for_status().json()
+    kinds = {r["id"]: r["kind"] for r in unified}
+    assert kinds == {doc["id"]: "document", web_id: "web"}
 
 
 def test_choose_cancel_and_bind(project, monkeypatch):

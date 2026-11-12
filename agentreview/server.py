@@ -2,6 +2,8 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager, suppress
@@ -174,14 +176,97 @@ def recompute_status(s):
 
 
 @app.get(R)
-def listing():
+def listing(all: bool = False):
     with db() as con:
-        return [
-            {k: s[k] for k in ("id", "name", "version")}
-            for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC")
-            for s in [json.loads(row[0])]
-            if not s.get("web") and not s.get("desktop")
-        ]
+        items = []
+        for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC"):
+            s = json.loads(row[0])
+            if not all and (s.get("web") or s.get("desktop")):
+                continue
+            item = {k: s[k] for k in ("id", "name", "version")}
+            if all:
+                item.update(
+                    kind="desktop"
+                    if s.get("desktop")
+                    else ("web" if s.get("web") else "document"),
+                    status=s.get("status", "draft"),
+                    agent=s.get("agent"),
+                    linked=bool(s.get("linked")),
+                    count=len(s.get("comments", [])) + len(s.get("recordings", [])),
+                )
+            items.append(item)
+        return items
+
+
+class AgentConfigRequest(BaseModel):
+    agent: str | None = None
+    project: str | None = None
+    session_id: str | None = None
+    continue_existing: bool = True
+    reset_session: bool = False
+
+
+class WebOpenRequest(BaseModel):
+    url: str = Field(min_length=4, max_length=2000)
+    local: bool = False
+
+
+def _agent_payload():
+    try:
+        cfg = agents.settings()
+    except ValueError:
+        cfg = {"agent": "auto"}
+    return {
+        "configured": cfg,
+        "session": agents.get_session(cfg),
+        "installed": agents.available(),
+        "labels": agents.LABELS,
+        "clients": agents.CLIENTS,
+        "has_t3": bool(os.getenv("T3CODE_THREAD_ID")),
+        "can_pick_folder": sys.platform == "darwin",
+    }
+
+
+@app.get("/api/agent")
+def get_agent_config():
+    return _agent_payload()
+
+
+@app.post("/api/agent")
+def set_agent_config(req: AgentConfigRequest):
+    try:
+        if req.reset_session and not req.agent:
+            agents.reset_session()
+        elif req.agent:
+            agents.configure(
+                req.agent,
+                req.project,
+                continue_existing=req.continue_existing,
+                session_id=req.session_id,
+                reset=req.reset_session,
+            )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _agent_payload()
+
+
+@app.post("/api/agent/pick-folder")
+def pick_agent_folder():
+    try:
+        path = agents.pick_folder_gui()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"path": path}
+
+
+@app.post("/api/web/open")
+def open_web_review(req: WebOpenRequest):
+    from .cli import launch_web
+
+    try:
+        return launch_web(req.url.strip(), local=req.local)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.get(S)

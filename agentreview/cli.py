@@ -253,6 +253,8 @@ def main():
     init = cmd.add_parser("init", help="Choose the default agent")
     init.add_argument("--agent", choices=agents.LABELS)
     init.add_argument("--project")
+    init.add_argument("--session-id")
+    init.add_argument("--new-session", action="store_true")
     init.add_argument("--gui", action="store_true")
     init.add_argument("--show", action="store_true")
     desk = cmd.add_parser("desktop", help="macOS floating annotations")
@@ -300,12 +302,21 @@ def main():
     try:
         if a.cmd == "init":
             if a.show:
+                cfg = agents.settings()
                 result = {
-                    "configured": agents.settings(),
+                    "configured": cfg,
+                    "session": agents.get_session(cfg),
                     "installed": agents.available(),
                 }
+            elif a.new_session and not a.agent:
+                result = {"session": agents.reset_session()}
             elif a.agent:
-                result = agents.configure(a.agent, a.project)
+                result = agents.configure(
+                    a.agent,
+                    a.project,
+                    session_id=a.session_id,
+                    reset=a.new_session,
+                )
             else:
                 result = agents.choose(a.gui) or {"cancelled": True}
             print(json.dumps(result, ensure_ascii=False))
