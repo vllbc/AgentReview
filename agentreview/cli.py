@@ -260,6 +260,8 @@ def main():
     desk = cmd.add_parser("desktop", help="macOS floating annotations")
     desk.add_argument("--local", action="store_true")
     desk.add_argument("--check", action="store_true")
+    dmg = cmd.add_parser("build-dmg", help="Build drag-to-Applications macOS DMG")
+    dmg.add_argument("--output", help="Output .dmg path")
     finish = cmd.add_parser("desktop-done")
     finish.add_argument("id")
     finish.add_argument("batch")
@@ -325,6 +327,15 @@ def main():
             from .desktop import launch
 
             print(json.dumps(launch(a.local, a.check), ensure_ascii=False))
+            return
+        if a.cmd == "build-dmg":
+            from .desktop import build_dmg
+
+            print(
+                json.dumps(
+                    build_dmg(Path(a.output) if a.output else None), ensure_ascii=False
+                )
+            )
             return
         if a.cmd == "desktop-done":
             from .live import complete

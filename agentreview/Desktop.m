@@ -135,14 +135,46 @@ static NSImage *statusIcon(void) {
 }
 @end
 
-@interface Desk : NSObject <NSApplicationDelegate>
+@interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *item;
 @property(copy) NSString *target;
 @property(copy) NSString *label;
+@property(copy) NSString *pythonPath;
 @property(strong) NSMenuItem *settings;
+@property(strong) NSMenuItem *screenPermItem;
+@property(strong) NSMenuItem *accessPermItem;
+@property int lockFd;
 @property BOOL busy;
 @property BOOL sending;
 @end
+
+static NSString *resolvePythonPath(void) {
+    NSString *envPy = NSProcessInfo.processInfo.environment[@"AR_PYTHON"];
+    if (envPy.length && [NSFileManager.defaultManager isExecutableFileAtPath:envPy])
+        return envPy;
+    NSString *plistPy = [NSBundle.mainBundle objectForInfoDictionaryKey:@"ARPythonPath"];
+    if ([plistPy isKindOfClass:NSString.class] && plistPy.length &&
+        [NSFileManager.defaultManager isExecutableFileAtPath:plistPy])
+        return plistPy;
+    NSString *home = NSHomeDirectory();
+    for (NSString *cand in @[
+             [home stringByAppendingPathComponent:@".local/share/agentreview/.venv/bin/python"],
+             [home stringByAppendingPathComponent:@"agentreview/.venv/bin/python"],
+             @"/opt/homebrew/bin/python3",
+             @"/usr/local/bin/python3",
+         ]) {
+        if ([NSFileManager.defaultManager isExecutableFileAtPath:cand])
+            return cand;
+    }
+    return @"/usr/bin/python3";
+}
+
+static void openPrivacyPane(NSString *anchor) {
+    NSString *urlStr =
+        [NSString stringWithFormat:@"x-apple.systempreferences:com.apple.preference.security?%@",
+                                   anchor];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:urlStr]];
+}
 
 static OSStatus hotKey(EventHandlerCallRef call, EventRef event, void *data) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -165,6 +197,7 @@ static void alert(NSString *title, NSString *message) {
 
 @implementation Desk
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    self.pythonPath = resolvePythonPath();
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
     EventHotKeyRef ref;
     if (InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL) ||
@@ -177,28 +210,87 @@ static void alert(NSString *title, NSString *message) {
     self.item.button.title = @"";
     self.item.button.toolTip = @"AgentReview · ⌥⇧A";
     NSMenu *menu = [NSMenu new];
+    menu.delegate = self;
     [menu addItemWithTitle:@"框选批注    ⌥⇧A" action:@selector(capture:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"从剪贴板批注" action:@selector(pasteShot:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
-    self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"];
+    self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: @"自动适配";
     self.settings = [menu addItemWithTitle:@"" action:@selector(configure:) keyEquivalent:@""];
     self.settings.target = self;
     [menu addItemWithTitle:@"开启新对话" action:@selector(resetSession:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"打开 AgentReview 工作台…" action:@selector(openHub:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"授权文件定位…" action:@selector(access:) keyEquivalent:@""].target = self;
+    self.screenPermItem =
+        [menu addItemWithTitle:@"" action:@selector(openScreenSettings:) keyEquivalent:@""];
+    self.screenPermItem.target = self;
+    self.accessPermItem = [menu addItemWithTitle:@"" action:@selector(access:) keyEquivalent:@""];
+    self.accessPermItem.target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"重启 AgentReview" action:@selector(relaunch:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@""].target = self;
     [self updateLabel];
+    [self refreshPermissionMenu];
     if (getenv("AR_MANUAL_ONLY"))
         self.settings.action = NULL;
     self.item.menu = menu;
-    [@"ready" writeToFile:NSProcessInfo.processInfo.arguments[1]
-               atomically:YES
-                 encoding:NSUTF8StringEncoding
-                    error:nil];
-    if (getenv("AR_FIRST_RUN"))
+
+    NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+    if (args.count >= 2 && ![args[1] hasPrefix:@"-"]) {
+        [@"ready" writeToFile:args[1] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+
+    if (!NSProcessInfo.processInfo.environment[@"AR_LABEL"]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          NSDictionary *reply = [self bridge:@{@"bootstrap" : @YES}];
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (reply[@"label"]) {
+                self.target = reply[@"target"] ?: @"";
+                self.label = reply[@"label"];
+                [self updateLabel];
+                if ([reply[@"first_run"] boolValue])
+                    [self configure:nil];
+            }
+          });
+        });
+    } else if (getenv("AR_FIRST_RUN")) {
         [self performSelector:@selector(configure:) withObject:nil afterDelay:0.2];
+    }
+}
+- (void)menuWillOpen:(NSMenu *)menu {
+    [self refreshPermissionMenu];
+}
+- (void)refreshPermissionMenu {
+    BOOL hasScreen = CGPreflightScreenCaptureAccess();
+    BOOL hasAccess = AXIsProcessTrusted();
+    self.screenPermItem.title = hasScreen ? @"✓ 屏幕录制权限已开启" : @"⚠ 开启屏幕录制权限…";
+    self.accessPermItem.title = hasAccess ? @"✓ 窗口与文件定位已开启" : @"授权窗口与文件定位…";
+}
+- (void)openScreenSettings:(id)sender {
+    CGRequestScreenCaptureAccess();
+    openPrivacyPane(@"Privacy_ScreenCapture");
+}
+- (void)relaunch:(id)sender {
+    if (self.sending)
+        return;
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+    if (self.lockFd >= 0) {
+        flock(self.lockFd, LOCK_UN);
+        close(self.lockFd);
+        self.lockFd = -1;
+    }
+    if ([bundlePath hasSuffix:@".app"]) {
+        NSTask *t = [NSTask new];
+        t.launchPath = @"/bin/sh";
+        t.arguments = @[
+            @"-c",
+            @"sleep 0.4; /usr/bin/open -n \"$1\"",
+            @"_",
+            bundlePath,
+        ];
+        [t launchAndReturnError:nil];
+    }
+    [NSApp terminate:nil];
 }
 - (void)updateLabel {
     self.settings.title = [NSString stringWithFormat:@"接收批注 · %@…", self.label];
@@ -260,6 +352,7 @@ static void alert(NSString *title, NSString *message) {
 - (void)access:(id)sender {
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                       @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+    openPrivacyPane(@"Privacy_Accessibility");
 }
 - (void)pasteShot:(id)sender {
     if (self.busy || self.sending)
@@ -281,9 +374,21 @@ static void alert(NSString *title, NSString *message) {
     [NSApp activateIgnoringOtherApps:YES];
     if (!CGPreflightScreenCaptureAccess()) {
         CGRequestScreenCaptureAccess();
-        alert(@"需要屏幕录制权限",
-              @"在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 "
-              @"AgentReview，然后退出并重新启动。也可以用 ⇧⌃⌘4 截图后从 AR 菜单批注。");
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"需要开启屏幕录制权限";
+        a.informativeText =
+            @"点击「打开系统设置」后会直接跳转到「屏幕与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」即可开始框选批注。\n\n也可以先用 ⇧⌃⌘4 截图后从菜单栏选择「从剪贴板批注」。";
+        [a addButtonWithTitle:@"打开系统设置"];
+        [a addButtonWithTitle:@"已授权，立即重启"];
+        [a addButtonWithTitle:@"稍后"].keyEquivalent = @"\e";
+        NSModalResponse res = [a runModal];
+        if (res == NSAlertFirstButtonReturn) {
+            openPrivacyPane(@"Privacy_ScreenCapture");
+        } else if (res == NSAlertSecondButtonReturn) {
+            self.busy = NO;
+            [self relaunch:nil];
+            return;
+        }
     } else {
         NSRect r = [self selectRegion];
         if (r.size.width >= 4 && r.size.height >= 4) {
@@ -528,7 +633,7 @@ static void alert(NSString *title, NSString *message) {
 }
 - (NSDictionary *)bridge:(NSDictionary *)info {
     NSTask *task = [NSTask new];
-    task.launchPath = NSProcessInfo.processInfo.environment[@"AR_PYTHON"];
+    task.launchPath = self.pythonPath ?: resolvePythonPath();
     task.arguments = @[ @"-I", @"-m", @"agentreview.desktop" ];
     NSPipe *inPipe = [NSPipe pipe], *outPipe = [NSPipe pipe];
     task.standardInput = inPipe;
@@ -549,9 +654,8 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         __attribute__((objc_precise_lifetime)) Desk *desk = [Desk new];
-        if (argc != 2)
-            return 1;
-        if (!strcmp(argv[1], "--check")) {
+        desk.lockFd = -1;
+        if (argc >= 2 && !strcmp(argv[1], "--check")) {
             NSImage *sample = [NSImage imageWithSize:NSMakeSize(90, 40)
                                              flipped:NO
                                       drawingHandler:^BOOL(NSRect r) {
@@ -570,11 +674,17 @@ int main(int argc, const char **argv) {
         }
         // Carbon may register the same hotkey in multiple processes. Only one
         // destination may receive a capture, even across different T3 threads.
-        NSString *lock = [NSHomeDirectory()
-            stringByAppendingPathComponent:@"Library/Application Support/AgentReview/desktop.lock"];
+        NSString *appSupport =
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/AgentReview"];
+        [NSFileManager.defaultManager createDirectoryAtPath:appSupport
+                                withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:nil];
+        NSString *lock = [appSupport stringByAppendingPathComponent:@"desktop.lock"];
         int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0)
             return 3;
+        desk.lockFd = fd;
         NSApp.delegate = desk;
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp run];
