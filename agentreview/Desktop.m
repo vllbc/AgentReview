@@ -237,7 +237,8 @@ static void alert(NSString *title, NSString *message) {
 
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
     if (args.count >= 2 && ![args[1] hasPrefix:@"-"]) {
-        [@"ready" writeToFile:args[1] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *pidStr = [NSString stringWithFormat:@"%d", NSProcessInfo.processInfo.processIdentifier];
+        [pidStr writeToFile:args[1] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 
     if (!NSProcessInfo.processInfo.environment[@"AR_LABEL"]) {

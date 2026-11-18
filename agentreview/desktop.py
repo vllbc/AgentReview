@@ -127,11 +127,19 @@ def _build_icns(dest_icns: Path):
         )
 
 
+def default_app_bundle() -> Path:
+    apps = Path("/Applications")
+    if apps.is_dir() and os.access(apps, os.W_OK):
+        return apps / "AgentReview.app"
+    user_apps = Path.home() / "Applications"
+    user_apps.mkdir(parents=True, exist_ok=True)
+    return user_apps / "AgentReview.app"
+
+
 def build(app_dir: Path | None = None, *, force: bool = False):
     if sys.platform != "darwin":
         raise ValueError("桌面原型仅支持 macOS")
-    root = Path.home() / "Library/Application Support/AgentReview"
-    bundle = app_dir or (root / "AgentReview.app")
+    bundle = app_dir or default_app_bundle()
     app = bundle / "Contents"
     binary = app / "MacOS/AgentReview"
     icns = app / "Resources/AppIcon.icns"
@@ -162,7 +170,7 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                 }
             )
         )
-        with tempfile.TemporaryDirectory(dir=bundle.parent) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "AgentReview"
             subprocess.run(
                 [
@@ -178,10 +186,16 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                 ],
                 check=True,
             )
-            out.replace(binary)
+            shutil.copy2(out, binary)
+            binary.chmod(0o755)
         subprocess.run(
             ["/usr/bin/codesign", "--force", "-s", "-", str(bundle)], check=True
         )
+        lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        if Path(lsreg).is_file():
+            subprocess.run(
+                [lsreg, "-f", str(bundle)], check=False, capture_output=True
+            )
     return binary
 
 
@@ -291,10 +305,32 @@ def build_dmg(output: Path | None = None) -> dict:
     }
 
 
+def _lock_held() -> bool:
+    import fcntl
+
+    lock_path = (
+        Path.home() / "Library/Application Support/AgentReview/desktop.lock"
+    )
+    if not lock_path.exists():
+        return False
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def launch(local=False, check=False):
     binary = build()
+    bundle = binary.parents[2]
     if check:
         return json.loads(subprocess.check_output([binary, "--check"]))
+    if _lock_held():
+        raise ValueError("桌面批注已运行。切换会话前请从菜单栏退出 AgentReview。")
     env = dict(os.environ, AR_PYTHON=sys.executable)
     for key in ("AR_FIRST_RUN", "AR_MANUAL_ONLY"):
         env.pop(key, None)
@@ -311,29 +347,37 @@ def launch(local=False, check=False):
     ensure_server()
     with tempfile.TemporaryDirectory() as tmp:
         ready = Path(tmp) / "ready"
-        worker = subprocess.Popen(
-            [binary, ready],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # Launch via LaunchServices (`open`) so macOS TCC attributes Screen Recording
+        # and Accessibility permissions to AgentReview.app itself, not the parent terminal/T3.
+        cmd = ["/usr/bin/open", "-n", "-g", str(bundle)]
+        for k in (
+            "AR_PYTHON",
+            "AR_TARGET",
+            "AR_LABEL",
+            "AR_FIRST_RUN",
+            "AR_MANUAL_ONLY",
+            "AGENTREVIEW_HOME",
+            "AGENTREVIEW_PORT",
+            "T3CODE_THREAD_ID",
+        ):
+            if k in env:
+                cmd.extend(["--env", f"{k}={env[k]}"])
+        cmd.extend(["--args", str(ready)])
+        subprocess.run(cmd, check=True)
         for _ in range(100):
-            if worker.poll() is not None:
-                break
             if ready.exists():
+                raw = ready.read_text(encoding="utf-8").strip()
+                pid = int(raw) if raw.isdigit() else 0
                 return {
-                    "pid": worker.pid,
+                    "pid": pid,
+                    "app": str(bundle),
                     "agent": agents.label(tid),
                     "linked": bool(tid),
                     "shortcut": "⌥⇧A",
                 }
             time.sleep(0.05)
-        if worker.poll() is None:
-            worker.terminate()
-        if worker.returncode == 3:
-            raise ValueError("桌面批注已运行或无法加锁。切换会话前请从菜单栏 AR 退出。")
+        if _lock_held():
+            raise ValueError("桌面批注已运行。切换会话前请从菜单栏退出 AgentReview。")
         raise ValueError("桌面批注启动失败，检查是否已运行或 ⌥⇧A 被占用")
 
 
