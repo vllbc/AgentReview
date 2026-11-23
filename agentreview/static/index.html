@@ -101,9 +101,9 @@
         <section id="empty-guide" class="hub-hero">
           <div class="hub-hero-top">
             <div class="hub-hero-title-group">
-              <span class="hub-eyebrow">统一视觉批注工作台</span>
-              <h1 class="hub-title">点哪里，AI 改哪里</h1>
-              <p class="hub-subtitle">文档、动态网页与桌面应用共用同一套批注流，在同一项目下自动延续同一个 AI 对话。</p>
+              <span class="hub-eyebrow">macOS 全局视觉批注 · 自动吸附悬浮条</span>
+              <h1 class="hub-title">任何窗口，指给 AI 改</h1>
+              <p class="hub-subtitle">在 Brave、Chrome、Safari、Keynote、Word、PDF 或任意软件中，悬停点选元素、拖拽框选或录屏，统一发给当前连续 AI 对话。</p>
             </div>
           </div>
 
@@ -124,75 +124,69 @@
             </div>
           </div>
 
-          <div class="hub-modes-grid">
+          <div class="hub-modes-grid hub-modes-two">
             <article class="hub-mode-card">
               <div class="hub-mode-head">
                 <span class="hub-mode-icon is-doc" aria-hidden="true">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-                    <rect x="4" y="2.5" width="12" height="15" rx="2"/>
-                    <path d="M7 7h6M7 10.5h6M7 14h3.5"/>
+                    <rect x="3" y="3" width="14" height="14" rx="3"/>
+                    <path d="M7.5 10h5M10 7.5v5"/>
                   </svg>
                 </span>
                 <div>
-                  <h2 class="hub-mode-title">文档与设计稿</h2>
-                  <span class="hub-mode-tag">PPT · PDF · Word · HTML · 长图</span>
+                  <h2 class="hub-mode-title">点选元素 · 自由框选</h2>
+                  <span class="hub-mode-tag">自动识别元素、网址与文件路径 · 支持攒批发送</span>
                 </div>
               </div>
-              <p class="hub-mode-desc">自动识别排版元素并支持自由框选、录制演示，AI 改完自动刷新预览。</p>
-              <button type="button" id="copy-present-cmd-btn" class="hub-cmd-btn" title="点击复制命令">
-                <code>agentreview present &lt;文件&gt;</code>
-                <span class="hub-cmd-copy">复制</span>
-              </button>
-            </article>
-
-            <article class="hub-mode-card">
-              <div class="hub-mode-head">
-                <span class="hub-mode-icon is-web" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-                    <circle cx="10" cy="10" r="7.2"/>
-                    <path d="M2.8 10h14.4M10 2.8c2 2.1 2.9 4.5 2.9 7.2s-.9 5.1-2.9 7.2c-2-2.1-2.9-4.5-2.9-7.2s.9-5.1 2.9-7.2z"/>
-                  </svg>
+              <p class="hub-mode-desc">悬停自动高亮按钮、标题与区块，按住拖拽即自由框选；支持加入队列，一次发送多处修改意见。</p>
+              <div class="hub-shortcut-row">
+                <span class="hub-kbd-group" aria-label="快捷键 Option Shift A">
+                  <kbd>⌥</kbd><kbd>⇧</kbd><kbd>A</kbd>
                 </span>
-                <div>
-                  <h2 class="hub-mode-title">动态 Web 应用</h2>
-                  <span class="hub-mode-tag">真实 DOM 选区 · 交互录制</span>
-                </div>
+                <span class="hub-shortcut-hint">或点击窗口右下角悬浮条「◎ 批注」</span>
               </div>
-              <p class="hub-mode-desc">在可登录、可交互的本地或测试网站上悬浮点选组件，一键带选择器发给 AI。</p>
-              <form id="web-launch-form" class="hub-web-form">
-                <input
-                  type="url"
-                  id="web-url-input"
-                  class="hub-web-input"
-                  placeholder="http://localhost:3000"
-                  aria-label="要批注的网页地址"
-                  autocomplete="off"
-                >
-                <button type="submit" id="web-launch-btn" class="btn btn-primary btn-sm">启动</button>
-              </form>
             </article>
 
             <article class="hub-mode-card">
               <div class="hub-mode-head">
                 <span class="hub-mode-icon is-desktop" aria-hidden="true">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-                    <rect x="2.5" y="3.5" width="15" height="10.5" rx="2"/>
-                    <path d="M7 17h6M10 14v3"/>
+                    <circle cx="10" cy="10" r="6.8"/>
+                    <circle cx="10" cy="10" r="2.8" fill="currentColor" stroke="none"/>
                   </svg>
                 </span>
                 <div>
-                  <h2 class="hub-mode-title">桌面全局批注</h2>
-                  <span class="hub-mode-tag">任意 macOS 窗口</span>
+                  <h2 class="hub-mode-title">选区录屏演示</h2>
+                  <span class="hub-mode-tag">记录真实交互与点击 · 自动抽帧</span>
                 </div>
               </div>
-              <p class="hub-mode-desc">在任意桌面软件中按下快捷键框选画面，自动识别窗口与文件上下文。</p>
+              <p class="hub-mode-desc">框选屏幕任意区域录制交互问题或动画异常，停止后自动压缩并抽取关键帧发给 AI 定位。</p>
               <div class="hub-shortcut-row">
-                <span class="hub-kbd-group" aria-label="快捷键 Option Shift A">
-                  <kbd>⌥</kbd><kbd>⇧</kbd><kbd>A</kbd>
+                <span class="hub-kbd-group" aria-label="快捷键 Option Shift R">
+                  <kbd>⌥</kbd><kbd>⇧</kbd><kbd>R</kbd>
                 </span>
-                <span class="hub-shortcut-hint">菜单栏常驻 · 随时触发</span>
+                <span class="hub-shortcut-hint">或点击窗口悬浮条「● 录制」</span>
               </div>
             </article>
+          </div>
+
+          <div class="hub-secondary-bar">
+            <span class="hub-secondary-label">命令行 / 独立打开</span>
+            <form id="web-launch-form" class="hub-web-form hub-web-inline">
+              <input
+                type="url"
+                id="web-url-input"
+                class="hub-web-input"
+                placeholder="独立窗口打开网址（如 http://localhost:3000）"
+                aria-label="要批注的网页地址"
+                autocomplete="off"
+              >
+              <button type="submit" id="web-launch-btn" class="btn btn-subtle btn-sm">打开</button>
+            </form>
+            <button type="button" id="copy-present-cmd-btn" class="hub-cmd-btn hub-cmd-compact" title="点击复制命令">
+              <code>agentreview present &lt;文件&gt;</code>
+              <span class="hub-cmd-copy">复制</span>
+            </button>
           </div>
         </section>
 

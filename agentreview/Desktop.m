@@ -1,36 +1,275 @@
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#import <signal.h>
 #import <sys/file.h>
 
-static id attribute(AXUIElementRef element, CFStringRef key) {
+static id axAttr(AXUIElementRef element, CFStringRef key) {
     CFTypeRef value = NULL;
-    if (element)
-        AXUIElementCopyAttributeValue(element, key, &value);
-    return CFBridgingRelease(value);
+    if (element && AXUIElementCopyAttributeValue(element, key, &value) == kAXErrorSuccess)
+        return CFBridgingRelease(value);
+    return nil;
 }
 
-static NSMutableDictionary *context(void) {
-    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    NSMutableDictionary *info = [@{@"application" : front.localizedName ?: @""} mutableCopy];
+static BOOL axRect(AXUIElementRef element, NSRect *outRect) {
+    if (!element || !outRect)
+        return NO;
+    id posObj = axAttr(element, kAXPositionAttribute);
+    id sizeObj = axAttr(element, kAXSizeAttribute);
+    if (!posObj || !sizeObj)
+        return NO;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    if (!AXValueGetValue((__bridge AXValueRef)posObj, kAXValueTypeCGPoint, &pt) ||
+        !AXValueGetValue((__bridge AXValueRef)sizeObj, kAXValueTypeCGSize, &sz))
+        return NO;
+    if (sz.width <= 0 || sz.height <= 0)
+        return NO;
+    *outRect = NSMakeRect(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+static NSString *sanitizeURLString(id raw) {
+    NSString *str = nil;
+    if ([raw isKindOfClass:NSURL.class])
+        str = [(NSURL *)raw absoluteString];
+    else if ([raw isKindOfClass:NSString.class])
+        str = (NSString *)raw;
+    if (!str.length)
+        return nil;
+    NSURLComponents *c = [NSURLComponents componentsWithString:str];
+    if (!c || (![c.scheme isEqualToString:@"http"] && ![c.scheme isEqualToString:@"https"]))
+        return nil;
+    c.user = nil;
+    c.password = nil;
+    c.query = nil;
+    c.fragment = nil;
+    return c.string;
+}
+
+static NSString *axFindURL(AXUIElementRef start) {
+    id cur = (__bridge id)start;
+    for (int hop = 0; hop < 18 && cur; hop++) {
+        AXUIElementRef el = (__bridge AXUIElementRef)cur;
+        NSString *u = sanitizeURLString(axAttr(el, CFSTR("AXURL")));
+        if (u.length)
+            return u;
+        NSString *doc = sanitizeURLString(axAttr(el, kAXDocumentAttribute));
+        if (doc.length)
+            return doc;
+        cur = axAttr(el, kAXParentAttribute);
+    }
+    return nil;
+}
+
+static BOOL isWebCapableBundle(NSString *bid) {
+    if (!bid.length)
+        return NO;
+    for (NSString *prefix in @[
+             @"com.brave.", @"com.google.Chrome", @"company.thebrowser.", @"com.microsoft.edgemac",
+             @"com.apple.Safari", @"org.mozilla.firefox", @"com.microsoft.VSCode",
+             @"com.todesktop.", @"com.figma.", @"app.zen-browser.", @"com.vivaldi."
+         ]) {
+        if ([bid hasPrefix:prefix])
+            return YES;
+    }
+    return NO;
+}
+
+static BOOL isSupportedDockBundle(NSString *bid) {
+    if (!bid.length || [bid isEqualToString:@"local.agentreview.desktop"])
+        return NO;
+    if (isWebCapableBundle(bid))
+        return YES;
+    for (NSString *prefix in @[
+             @"com.apple.iWork.", @"com.apple.Preview", @"com.apple.dt.Xcode",
+             @"com.microsoft.Powerpoint", @"com.microsoft.Word", @"com.microsoft.Excel",
+             @"com.bohemiancoding.sketch", @"com.adobe.Acrobat", @"com.electron.",
+             @"com.kingsoft.wpsoffice"
+         ]) {
+        if ([bid hasPrefix:prefix])
+            return YES;
+    }
+    return NO;
+}
+
+static NSString *friendlyRole(NSString *role) {
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      map = @{
+          @"AXButton" : @"按钮",
+          @"AXLink" : @"链接",
+          @"AXHeading" : @"标题",
+          @"AXStaticText" : @"文字",
+          @"AXTextField" : @"输入框",
+          @"AXTextArea" : @"文本区",
+          @"AXSecureTextField" : @"密码框",
+          @"AXImage" : @"图片",
+          @"AXCheckBox" : @"复选框",
+          @"AXRadioButton" : @"单选框",
+          @"AXPopUpButton" : @"下拉框",
+          @"AXComboBox" : @"组合框",
+          @"AXTabButton" : @"标签页",
+          @"AXCell" : @"单元格",
+          @"AXRow" : @"表格行",
+          @"AXTable" : @"表格",
+          @"AXList" : @"列表",
+          @"AXGroup" : @"区块",
+          @"AXToolbar" : @"工具栏",
+          @"AXMenuButton" : @"菜单按钮",
+      };
+    });
+    return map[role] ?: (role.length > 2 && [role hasPrefix:@"AX"] ? [role substringFromIndex:2]
+                                                                  : (role ?: @"元素"));
+}
+
+static BOOL isSensitiveRole(NSString *role) {
+    return [role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXTextArea"] ||
+           [role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXComboBox"];
+}
+
+static NSMutableDictionary *contextForApp(NSRunningApplication *targetApp) {
+    NSRunningApplication *front = targetApp ?: NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSMutableDictionary *info =
+        [@{@"application" : front.localizedName ?: @""} mutableCopy];
+    if (front.bundleIdentifier.length)
+        info[@"bundle_id"] = front.bundleIdentifier;
     if (AXIsProcessTrusted() && front) {
         AXUIElementRef app = AXUIElementCreateApplication(front.processIdentifier);
-        id win = attribute(app, kAXFocusedWindowAttribute);
+        id win = axAttr(app, kAXFocusedWindowAttribute);
+        if (win) {
+            AXUIElementRef winEl = (__bridge AXUIElementRef)win;
+            NSString *title = axAttr(winEl, kAXTitleAttribute);
+            NSString *doc = axAttr(winEl, kAXDocumentAttribute);
+            if ([title isKindOfClass:NSString.class] && title.length)
+                info[@"window"] = title;
+            if ([doc isKindOfClass:NSString.class]) {
+                if ([doc hasPrefix:@"file:///"]) {
+                    NSString *p = [NSURL URLWithString:doc].path;
+                    if (p.isAbsolutePath)
+                        info[@"document"] = p;
+                } else {
+                    NSString *u = sanitizeURLString(doc);
+                    if (u.length)
+                        info[@"url"] = u;
+                    else if (doc.isAbsolutePath)
+                        info[@"document"] = doc;
+                }
+            }
+            if (!info[@"url"]) {
+                NSString *u = axFindURL(winEl);
+                if (u.length)
+                    info[@"url"] = u;
+            }
+        }
         CFRelease(app);
-        NSString *title = attribute((__bridge AXUIElementRef)win, kAXTitleAttribute);
-        NSString *doc = attribute((__bridge AXUIElementRef)win, kAXDocumentAttribute);
-        if (title.length)
-            info[@"window"] = title;
-        if ([doc hasPrefix:@"file:///"])
-            doc = [NSURL URLWithString:doc].path;
-        if (doc.isAbsolutePath)
-            info[@"document"] = doc;
     }
     return info;
+}
+
+static NSDictionary *inspectElementAt(AXUIElementRef appRef, NSPoint quartzPt, NSRect winQuartz) {
+    if (!appRef)
+        return nil;
+    AXUIElementRef hit = NULL;
+    if (AXUIElementCopyElementAtPosition(appRef, (float)quartzPt.x, (float)quartzPt.y, &hit) !=
+            kAXErrorSuccess ||
+        !hit)
+        return nil;
+    id hitObj = CFBridgingRelease(hit);
+    AXUIElementRef el = (__bridge AXUIElementRef)hitObj;
+
+    NSRect r = NSZeroRect;
+    // Walk up briefly if the leaf has no valid geometry
+    id cur = hitObj;
+    for (int i = 0; i < 4 && cur; i++) {
+        el = (__bridge AXUIElementRef)cur;
+        if (axRect(el, &r) && r.size.width >= 6 && r.size.height >= 6)
+            break;
+        r = NSZeroRect;
+        cur = axAttr(el, kAXParentAttribute);
+    }
+    if (NSIsEmptyRect(r))
+        return nil;
+
+    // Avoid snapping to the entire window/webarea canvas
+    if (!NSIsEmptyRect(winQuartz)) {
+        CGFloat winArea = winQuartz.size.width * winQuartz.size.height;
+        CGFloat elArea = r.size.width * r.size.height;
+        if (winArea > 0 && elArea > winArea * 0.82)
+            return nil;
+    }
+
+    NSString *role = axAttr(el, kAXRoleAttribute);
+    if (![role isKindOfClass:NSString.class])
+        role = @"";
+    if ([role isEqualToString:@"AXWindow"] || [role isEqualToString:@"AXScrollArea"] ||
+        [role isEqualToString:@"AXWebArea"])
+        return nil;
+
+    NSString *subrole = axAttr(el, kAXSubroleAttribute);
+    NSString *title = axAttr(el, kAXTitleAttribute);
+    NSString *desc = axAttr(el, kAXDescriptionAttribute);
+    id rawVal = isSensitiveRole(role) ? nil : axAttr(el, kAXValueAttribute);
+    NSString *valStr = [rawVal isKindOfClass:NSString.class] ? (NSString *)rawVal : nil;
+    NSString *domId = axAttr(el, CFSTR("AXDOMIdentifier"));
+    NSArray *domClasses = axAttr(el, CFSTR("AXDOMClassList"));
+    NSString *url = axFindURL(el);
+
+    NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+    if (role.length)
+        meta[@"role"] = role;
+    if ([subrole isKindOfClass:NSString.class] && subrole.length)
+        meta[@"subrole"] = subrole;
+    if ([title isKindOfClass:NSString.class] && title.length)
+        meta[@"title"] = title.length > 140 ? [title substringToIndex:140] : title;
+    if ([desc isKindOfClass:NSString.class] && desc.length)
+        meta[@"description"] = desc.length > 140 ? [desc substringToIndex:140] : desc;
+    if (valStr.length) {
+        NSString *trimmed =
+            [valStr stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length)
+            meta[@"text"] = trimmed.length > 180 ? [trimmed substringToIndex:180] : trimmed;
+    }
+    if ([domId isKindOfClass:NSString.class] && domId.length)
+        meta[@"dom_id"] = domId;
+    if ([domClasses isKindOfClass:NSArray.class] && domClasses.count) {
+        NSMutableArray *clean = [NSMutableArray array];
+        for (id c in domClasses) {
+            if ([c isKindOfClass:NSString.class] && [c length] && clean.count < 8)
+                [clean addObject:c];
+        }
+        if (clean.count)
+            meta[@"dom_classes"] = clean;
+    }
+
+    NSString *shortText = meta[@"title"] ?: meta[@"text"] ?: meta[@"description"] ?: @"";
+    if (shortText.length > 22)
+        shortText = [[shortText substringToIndex:22] stringByAppendingString:@"…"];
+    NSString *label = friendlyRole(role);
+    if (meta[@"dom_id"])
+        label = [NSString stringWithFormat:@"%@ #%@", label, meta[@"dom_id"]];
+    else if (shortText.length)
+        label = [NSString stringWithFormat:@"%@ · %@", label, shortText];
+
+    NSMutableDictionary *out = [@{
+        @"rect" : [NSValue valueWithRect:r],
+        @"label" : label,
+        @"meta" : meta,
+    } mutableCopy];
+    if (url.length)
+        out[@"url"] = url;
+    return out;
 }
 
 static NSRect region(NSPoint a, NSPoint b, CGFloat top) {
     return NSIntegralRect(
         NSMakeRect(MIN(a.x, b.x), top - MAX(a.y, b.y), fabs(a.x - b.x), fabs(a.y - b.y)));
+}
+
+static NSString *formatDurationSec(NSInteger sec) {
+    if (sec < 0)
+        sec = 0;
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(sec / 60), (long)(sec % 60)];
 }
 
 @interface SelectionPanel : NSPanel
@@ -49,6 +288,17 @@ static NSRect region(NSPoint a, NSPoint b, CGFloat top) {
 }
 - (void)cancelOperation:(id)sender {
     [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+}
+@end
+
+@interface DockPanel : NSPanel
+@end
+@implementation DockPanel
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeMainWindow {
+    return NO;
 }
 @end
 
@@ -83,12 +333,19 @@ static NSImage *statusIcon(void) {
 
 @interface Shade : NSView
 @property NSRect hole;
+@property NSRect hoverRect;
+@property(copy) NSString *hoverLabel;
+@property(copy) NSString *hintText;
 @end
 @implementation Shade
 - (void)drawRect:(NSRect)dirty {
-    [[NSColor colorWithWhite:0 alpha:0.30] setFill];
+    BOOL hasDrag = !NSIsEmptyRect(self.hole);
+    BOOL hasHover = !hasDrag && !NSIsEmptyRect(self.hoverRect);
+
+    [[NSColor colorWithWhite:0 alpha:(hasDrag ? 0.30 : 0.16)] setFill];
     NSRectFill(self.bounds);
-    if (!NSIsEmptyRect(self.hole)) {
+
+    if (hasDrag) {
         NSRectFillUsingOperation(self.hole, NSCompositingOperationClear);
         NSBezierPath *outer = [NSBezierPath bezierPathWithRect:NSInsetRect(self.hole, -1, -1)];
         outer.lineWidth = 2.0;
@@ -103,35 +360,66 @@ static NSImage *statusIcon(void) {
             [NSString stringWithFormat:@"%d × %d", (int)round(self.hole.size.width),
                                        (int)round(self.hole.size.height)];
         NSDictionary *attrs = @{
-            NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+            NSFontAttributeName :
+                [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
             NSForegroundColorAttributeName : NSColor.whiteColor,
         };
         NSSize sz = [dim sizeWithAttributes:attrs];
-        CGFloat bw = sz.width + 14;
-        CGFloat bh = 22;
+        CGFloat bw = sz.width + 14, bh = 22;
         CGFloat bx = MIN(MAX(8, self.hole.origin.x), self.bounds.size.width - bw - 8);
         CGFloat by = NSMaxY(self.hole) + 8;
         if (by + bh > self.bounds.size.height - 8)
             by = MAX(8, self.hole.origin.y - bh - 8);
         NSRect pill = NSMakeRect(bx, by, bw, bh);
-        [[NSColor colorWithWhite:0.08 alpha:0.86] setFill];
+        [[NSColor colorWithWhite:0.08 alpha:0.88] setFill];
         [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6 yRadius:6] fill];
         [dim drawAtPoint:NSMakePoint(bx + 7, by + 4) withAttributes:attrs];
-    } else {
-        NSString *hint = @"拖拽框选要修改的区域  ·  Esc 或右键取消";
-        NSDictionary *attrs = @{
-            NSFontAttributeName : [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName : NSColor.whiteColor,
-        };
-        NSSize sz = [hint sizeWithAttributes:attrs];
-        CGFloat pw = sz.width + 26;
-        CGFloat ph = 30;
-        NSRect pill = NSMakeRect((self.bounds.size.width - pw) / 2.0,
-                                 self.bounds.size.height - ph - 48, pw, ph);
-        [[NSColor colorWithWhite:0.08 alpha:0.84] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:15 yRadius:15] fill];
-        [hint drawAtPoint:NSMakePoint(pill.origin.x + 13, pill.origin.y + 7) withAttributes:attrs];
+        return;
     }
+
+    if (hasHover) {
+        NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationClear);
+        [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:0.13] setFill];
+        NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationSourceOver);
+        NSBezierPath *border =
+            [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.hoverRect, -1, -1)
+                                            xRadius:4
+                                            yRadius:4];
+        border.lineWidth = 2.0;
+        [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0] setStroke];
+        [border stroke];
+
+        if (self.hoverLabel.length) {
+            NSDictionary *attrs = @{
+                NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName : NSColor.whiteColor,
+            };
+            NSSize sz = [self.hoverLabel sizeWithAttributes:attrs];
+            CGFloat bw = MIN(sz.width + 16, 300), bh = 22;
+            CGFloat bx = MIN(MAX(8, self.hoverRect.origin.x), self.bounds.size.width - bw - 8);
+            CGFloat by = NSMaxY(self.hoverRect) + 6;
+            if (by + bh > self.bounds.size.height - 8)
+                by = MAX(8, self.hoverRect.origin.y - bh - 6);
+            NSRect pill = NSMakeRect(bx, by, bw, bh);
+            [[NSColor colorWithRed:0.094 green:0.094 blue:0.106 alpha:0.92] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6 yRadius:6] fill];
+            [self.hoverLabel drawInRect:NSMakeRect(bx + 8, by + 3, bw - 16, 16)
+                         withAttributes:attrs];
+        }
+    }
+
+    NSString *hint = self.hintText.length ? self.hintText : @"点击选元素 · 拖拽自由框选 · Esc 取消";
+    NSDictionary *attrs = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName : NSColor.whiteColor,
+    };
+    NSSize sz = [hint sizeWithAttributes:attrs];
+    CGFloat pw = sz.width + 26, ph = 30;
+    NSRect pill = NSMakeRect((self.bounds.size.width - pw) / 2.0,
+                             self.bounds.size.height - ph - 48, pw, ph);
+    [[NSColor colorWithWhite:0.08 alpha:0.86] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:15 yRadius:15] fill];
+    [hint drawAtPoint:NSMakePoint(pill.origin.x + 13, pill.origin.y + 7) withAttributes:attrs];
 }
 @end
 
@@ -141,9 +429,27 @@ static NSImage *statusIcon(void) {
 @property(copy) NSString *label;
 @property(copy) NSString *pythonPath;
 @property(strong) NSMenuItem *settings;
+@property(strong) NSMenuItem *dockToggleItem;
+@property(strong) NSMenuItem *queueSendItem;
+@property(strong) NSMenuItem *recordMenuItem;
 @property(strong) NSMenuItem *screenPermItem;
 @property(strong) NSMenuItem *accessPermItem;
+@property(strong) NSMutableArray<NSMutableDictionary *> *queue;
+@property(strong) NSRunningApplication *lastTargetApp;
+@property(copy) NSString *snoozedBundleId;
+@property(strong) DockPanel *dockPanel;
+@property(strong) NSButton *dockPickBtn;
+@property(strong) NSButton *dockRecBtn;
+@property(strong) NSButton *dockSendBtn;
+@property(strong) NSButton *dockCloseBtn;
+@property(strong) NSTimer *dockTimer;
+@property(strong) NSTask *recTask;
+@property(copy) NSString *recPath;
+@property(strong) NSMutableDictionary *recInfo;
+@property(strong) NSDate *recStartDate;
+@property(strong) NSTimer *recTimer;
 @property int lockFd;
+@property BOOL dockEnabled;
 @property BOOL busy;
 @property BOOL sending;
 @end
@@ -177,8 +483,14 @@ static void openPrivacyPane(NSString *anchor) {
 }
 
 static OSStatus hotKey(EventHandlerCallRef call, EventRef event, void *data) {
+    EventHotKeyID hkID = {0, 0};
+    GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hkID), NULL,
+                      &hkID);
     dispatch_async(dispatch_get_main_queue(), ^{
-      [NSApp.delegate performSelector:@selector(capture:) withObject:nil];
+      if (hkID.id == 2)
+          [NSApp.delegate performSelector:@selector(toggleRecord:) withObject:nil];
+      else
+          [NSApp.delegate performSelector:@selector(capture:) withObject:nil];
     });
     return noErr;
 }
@@ -195,49 +507,113 @@ static void alert(NSString *title, NSString *message) {
     [a runModal];
 }
 
+static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor *bg, NSColor *fg) {
+    NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 13;
+    b.layer.backgroundColor = bg.CGColor;
+    b.attributedTitle = [[NSAttributedString alloc]
+        initWithString:title
+            attributes:@{
+                NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName : fg,
+            }];
+    b.target = target;
+    b.action = action;
+    return b;
+}
+
 @implementation Desk
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = [NSMutableArray array];
+        _lockFd = -1;
+        id savedDock = [NSUserDefaults.standardUserDefaults objectForKey:@"ARDockEnabled"];
+        _dockEnabled = savedDock ? [savedDock boolValue] : YES;
+    }
+    return self;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     self.pythonPath = resolvePythonPath();
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
-    EventHotKeyRef ref;
+    EventHotKeyRef refA = NULL, refR = NULL;
     if (InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL) ||
         RegisterEventHotKey(kVK_ANSI_A, optionKey | shiftKey, (EventHotKeyID){'ARvw', 1},
-                            GetApplicationEventTarget(), 0, &ref))
+                            GetApplicationEventTarget(), 0, &refA))
         exit(2);
+    RegisterEventHotKey(kVK_ANSI_R, optionKey | shiftKey, (EventHotKeyID){'ARvw', 2},
+                        GetApplicationEventTarget(), 0, &refR);
+
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.button.image = statusIcon();
     self.item.button.imagePosition = NSImageLeft;
     self.item.button.title = @"";
-    self.item.button.toolTip = @"AgentReview · ⌥⇧A";
+    self.item.button.toolTip = @"AgentReview · ⌥⇧A 批注 · ⌥⇧R 录屏";
+
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
-    [menu addItemWithTitle:@"框选批注    ⌥⇧A" action:@selector(capture:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"从剪贴板批注" action:@selector(pasteShot:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"点选 / 框选批注    ⌥⇧A" action:@selector(capture:) keyEquivalent:@""].target =
+        self;
+    self.recordMenuItem =
+        [menu addItemWithTitle:@"选区录屏给 AI    ⌥⇧R" action:@selector(toggleRecord:) keyEquivalent:@""];
+    self.recordMenuItem.target = self;
+    self.queueSendItem =
+        [menu addItemWithTitle:@"发送待发队列 (0)" action:@selector(sendQueue:) keyEquivalent:@""];
+    self.queueSendItem.target = self;
+    self.queueSendItem.hidden = YES;
+    [menu addItemWithTitle:@"从剪贴板批注" action:@selector(pasteShot:) keyEquivalent:@""].target =
+        self;
     [menu addItem:NSMenuItem.separatorItem];
+
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
     self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: @"自动适配";
     self.settings = [menu addItemWithTitle:@"" action:@selector(configure:) keyEquivalent:@""];
     self.settings.target = self;
-    [menu addItemWithTitle:@"开启新对话" action:@selector(resetSession:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"打开 AgentReview 工作台…" action:@selector(openHub:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"开启新对话" action:@selector(resetSession:) keyEquivalent:@""].target =
+        self;
+    [menu addItemWithTitle:@"打开 AgentReview 工作台…" action:@selector(openHub:) keyEquivalent:@""]
+        .target = self;
+    self.dockToggleItem =
+        [menu addItemWithTitle:@"" action:@selector(toggleDockEnabled:) keyEquivalent:@""];
+    self.dockToggleItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
+
     self.screenPermItem =
         [menu addItemWithTitle:@"" action:@selector(openScreenSettings:) keyEquivalent:@""];
     self.screenPermItem.target = self;
     self.accessPermItem = [menu addItemWithTitle:@"" action:@selector(access:) keyEquivalent:@""];
     self.accessPermItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"重启 AgentReview" action:@selector(relaunch:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@""].target = self;
+
+    [menu addItemWithTitle:@"重启 AgentReview" action:@selector(relaunch:) keyEquivalent:@""].target =
+        self;
+    [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@""].target =
+        self;
     [self updateLabel];
     [self refreshPermissionMenu];
     if (getenv("AR_MANUAL_ONLY"))
         self.settings.action = NULL;
     self.item.menu = menu;
 
+    [self setupFloatingDock];
+    [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserver:self
+           selector:@selector(workspaceAppChanged:)
+               name:NSWorkspaceDidActivateApplicationNotification
+             object:nil];
+    self.dockTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
+                                                      target:self
+                                                    selector:@selector(syncFloatingDock)
+                                                    userInfo:nil
+                                                     repeats:YES];
+
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
     if (args.count >= 2 && ![args[1] hasPrefix:@"-"]) {
-        NSString *pidStr = [NSString stringWithFormat:@"%d", NSProcessInfo.processInfo.processIdentifier];
+        NSString *pidStr =
+            [NSString stringWithFormat:@"%d", NSProcessInfo.processInfo.processIdentifier];
         [pidStr writeToFile:args[1] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 
@@ -257,20 +633,242 @@ static void alert(NSString *title, NSString *message) {
     } else if (getenv("AR_FIRST_RUN")) {
         [self performSelector:@selector(configure:) withObject:nil afterDelay:0.2];
     }
+    [self syncFloatingDock];
 }
+
+- (void)setupFloatingDock {
+    self.dockPanel =
+        [[DockPanel alloc] initWithContentRect:NSMakeRect(0, 0, 224, 38)
+                                     styleMask:NSWindowStyleMaskBorderless |
+                                               NSWindowStyleMaskNonactivatingPanel
+                                       backing:NSBackingStoreBuffered
+                                         defer:NO];
+    self.dockPanel.level = NSFloatingWindowLevel;
+    self.dockPanel.collectionBehavior =
+        NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    self.dockPanel.opaque = NO;
+    self.dockPanel.backgroundColor = NSColor.clearColor;
+    self.dockPanel.hasShadow = YES;
+    self.dockPanel.ignoresMouseEvents = NO;
+
+    NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 224, 38)];
+    pill.wantsLayer = YES;
+    pill.layer.cornerRadius = 19;
+    pill.layer.backgroundColor = [NSColor colorWithRed:0.094 green:0.094 blue:0.106 alpha:0.93].CGColor;
+    pill.layer.borderWidth = 1.0;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.dockPanel.contentView = pill;
+
+    self.dockPickBtn = makeDockButton(@"◎ 批注", self, @selector(capture:),
+                                      [NSColor colorWithWhite:1 alpha:0.10], NSColor.whiteColor);
+    self.dockRecBtn = makeDockButton(@"● 录制", self, @selector(toggleRecord:),
+                                     NSColor.clearColor, [NSColor colorWithWhite:0.9 alpha:1.0]);
+    self.dockSendBtn = makeDockButton(
+        @"发送", self, @selector(sendQueue:),
+        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0], NSColor.whiteColor);
+    self.dockCloseBtn = makeDockButton(@"×", self, @selector(snoozeDock:), NSColor.clearColor,
+                                       [NSColor colorWithWhite:0.65 alpha:1.0]);
+
+    [pill addSubview:self.dockPickBtn];
+    [pill addSubview:self.dockRecBtn];
+    [pill addSubview:self.dockSendBtn];
+    [pill addSubview:self.dockCloseBtn];
+    [self layoutFloatingDock];
+}
+
+- (void)layoutFloatingDock {
+    if (!self.dockPanel)
+        return;
+    BOOL recording = self.recTask != nil;
+    NSUInteger qCount = self.queue.count;
+
+    CGFloat x = 6;
+    if (!recording) {
+        self.dockPickBtn.hidden = NO;
+        self.dockPickBtn.frame = NSMakeRect(x, 6, 72, 26);
+        x += 76;
+    } else {
+        self.dockPickBtn.hidden = YES;
+    }
+
+    if (recording) {
+        NSInteger elapsed = self.recStartDate ? (NSInteger)[[NSDate date] timeIntervalSinceDate:self.recStartDate] : 0;
+        NSString *lbl = [NSString stringWithFormat:@"■ 停止 %@", formatDurationSec(elapsed)];
+        self.dockRecBtn.layer.backgroundColor =
+            [NSColor colorWithRed:0.86 green:0.15 blue:0.15 alpha:1.0].CGColor;
+        self.dockRecBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:lbl
+                attributes:@{
+                    NSFontAttributeName :
+                        [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName : NSColor.whiteColor,
+                }];
+        self.dockRecBtn.frame = NSMakeRect(x, 6, 98, 26);
+        x += 102;
+    } else {
+        self.dockRecBtn.layer.backgroundColor = NSColor.clearColor.CGColor;
+        self.dockRecBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"● 录制"
+                attributes:@{
+                    NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName : [NSColor colorWithWhite:0.92 alpha:1.0],
+                }];
+        self.dockRecBtn.frame = NSMakeRect(x, 6, 66, 26);
+        x += 70;
+    }
+
+    if (qCount > 0 && !recording) {
+        self.dockSendBtn.hidden = NO;
+        NSString *st = [NSString stringWithFormat:@"发送 (%lu)", (unsigned long)qCount];
+        self.dockSendBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:st
+                attributes:@{
+                    NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName : NSColor.whiteColor,
+                }];
+        self.dockSendBtn.frame = NSMakeRect(x, 6, 74, 26);
+        x += 78;
+    } else {
+        self.dockSendBtn.hidden = YES;
+    }
+
+    self.dockCloseBtn.frame = NSMakeRect(x, 6, 24, 26);
+    x += 30;
+
+    NSRect frame = self.dockPanel.frame;
+    CGFloat rightEdge = NSMaxX(frame);
+    frame.size.width = x;
+    frame.size.height = 38;
+    if (rightEdge > 0)
+        frame.origin.x = rightEdge - x;
+    [self.dockPanel setFrame:frame display:YES];
+    self.dockPanel.contentView.frame = NSMakeRect(0, 0, x, 38);
+}
+
+- (void)workspaceAppChanged:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (app && ![app.bundleIdentifier isEqualToString:@"local.agentreview.desktop"]) {
+        self.lastTargetApp = app;
+        if (![app.bundleIdentifier isEqualToString:self.snoozedBundleId])
+            self.snoozedBundleId = nil;
+    }
+    [self syncFloatingDock];
+}
+
+- (void)syncFloatingDock {
+    if (!self.dockPanel)
+        return;
+    [self layoutFloatingDock];
+    if (self.busy) {
+        [self.dockPanel orderOut:nil];
+        return;
+    }
+
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front && ![front.bundleIdentifier isEqualToString:@"local.agentreview.desktop"])
+        self.lastTargetApp = front;
+    NSRunningApplication *target = self.lastTargetApp ?: front;
+
+    BOOL mustShow = (self.recTask != nil) || (self.queue.count > 0);
+    BOOL autoShow = self.dockEnabled && target && isSupportedDockBundle(target.bundleIdentifier) &&
+                    ![target.bundleIdentifier isEqualToString:self.snoozedBundleId];
+    if (!mustShow && !autoShow) {
+        [self.dockPanel orderOut:nil];
+        return;
+    }
+
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect vis = screen.visibleFrame;
+    CGFloat w = self.dockPanel.frame.size.width;
+    CGFloat h = self.dockPanel.frame.size.height;
+    NSPoint origin = NSMakePoint(NSMaxX(vis) - w - 18, vis.origin.y + 18);
+
+    // Anchor cleanly to the focused window's bottom-right corner when AX is trusted
+    if (AXIsProcessTrusted() && target) {
+        AXUIElementRef appEl = AXUIElementCreateApplication(target.processIdentifier);
+        id win = axAttr(appEl, kAXFocusedWindowAttribute);
+        CFRelease(appEl);
+        NSRect winQ = NSZeroRect;
+        if (win && axRect((__bridge AXUIElementRef)win, &winQ) && winQ.size.width > 300 &&
+            winQ.size.height > 200) {
+            CGFloat primaryTop = NSMaxY(NSScreen.screens.firstObject.frame);
+            NSRect winAppKit =
+                NSMakeRect(winQ.origin.x, primaryTop - NSMaxY(winQ), winQ.size.width, winQ.size.height);
+            origin = NSMakePoint(NSMaxX(winAppKit) - w - 16, winAppKit.origin.y + 16);
+            // Clamp to the screen containing this window
+            for (NSScreen *s in NSScreen.screens) {
+                if (NSIntersectsRect(s.frame, winAppKit)) {
+                    vis = s.visibleFrame;
+                    break;
+                }
+            }
+        }
+    }
+
+    origin.x = MAX(vis.origin.x + 12, MIN(origin.x, NSMaxX(vis) - w - 12));
+    origin.y = MAX(vis.origin.y + 12, MIN(origin.y, NSMaxY(vis) - h - 12));
+    [self.dockPanel setFrameOrigin:origin];
+    if (!self.dockPanel.isVisible)
+        [self.dockPanel orderFrontRegardless];
+}
+
+- (void)snoozeDock:(id)sender {
+    if (self.recTask) {
+        [self stopRecording];
+        return;
+    }
+    self.snoozedBundleId = self.lastTargetApp.bundleIdentifier;
+    [self.dockPanel orderOut:nil];
+}
+
+- (void)toggleDockEnabled:(id)sender {
+    self.dockEnabled = !self.dockEnabled;
+    self.snoozedBundleId = nil;
+    [NSUserDefaults.standardUserDefaults setBool:self.dockEnabled forKey:@"ARDockEnabled"];
+    [self refreshPermissionMenu];
+    [self syncFloatingDock];
+}
+
 - (void)menuWillOpen:(NSMenu *)menu {
     [self refreshPermissionMenu];
 }
+
 - (void)refreshPermissionMenu {
     BOOL hasScreen = CGPreflightScreenCaptureAccess();
     BOOL hasAccess = AXIsProcessTrusted();
     self.screenPermItem.title = hasScreen ? @"✓ 屏幕录制权限已开启" : @"⚠ 开启屏幕录制权限…";
-    self.accessPermItem.title = hasAccess ? @"✓ 窗口与文件定位已开启" : @"授权窗口与文件定位…";
+    self.accessPermItem.title = hasAccess ? @"✓ 元素识别与路径定位已开启" : @"⚠ 开启元素识别权限（辅助功能）…";
+    self.dockToggleItem.title =
+        self.dockEnabled ? @"✓ 自动显示窗口悬浮条" : @"显示窗口悬浮条";
+    self.recordMenuItem.title =
+        self.recTask ? @"■ 停止当前录屏    ⌥⇧R" : @"选区录屏给 AI    ⌥⇧R";
+    if (self.queue.count > 0) {
+        self.queueSendItem.hidden = NO;
+        self.queueSendItem.title = [NSString
+            stringWithFormat:@"立即发送待发队列 (%lu 条)", (unsigned long)self.queue.count];
+    } else {
+        self.queueSendItem.hidden = YES;
+    }
 }
+
+- (void)updateBadgeTitle {
+    if (self.sending) {
+        self.item.button.title = @" …";
+    } else if (self.recTask) {
+        NSInteger elapsed = self.recStartDate ? (NSInteger)[[NSDate date] timeIntervalSinceDate:self.recStartDate] : 0;
+        self.item.button.title = [NSString stringWithFormat:@" ● %@", formatDurationSec(elapsed)];
+    } else if (self.queue.count > 0) {
+        self.item.button.title = [NSString stringWithFormat:@" %lu", (unsigned long)self.queue.count];
+    } else {
+        self.item.button.title = @"";
+    }
+}
+
 - (void)openScreenSettings:(id)sender {
     CGRequestScreenCaptureAccess();
     openPrivacyPane(@"Privacy_ScreenCapture");
 }
+
 - (void)relaunch:(id)sender {
     if (self.sending)
         return;
@@ -283,20 +881,17 @@ static void alert(NSString *title, NSString *message) {
     if ([bundlePath hasSuffix:@".app"]) {
         NSTask *t = [NSTask new];
         t.launchPath = @"/bin/sh";
-        t.arguments = @[
-            @"-c",
-            @"sleep 0.4; /usr/bin/open -n \"$1\"",
-            @"_",
-            bundlePath,
-        ];
+        t.arguments = @[ @"-c", @"sleep 0.4; /usr/bin/open -n \"$1\"", @"_", bundlePath ];
         [t launchAndReturnError:nil];
     }
     [NSApp terminate:nil];
 }
+
 - (void)updateLabel {
     self.settings.title = [NSString stringWithFormat:@"接收批注 · %@…", self.label];
     self.item.button.toolTip = [NSString stringWithFormat:@"AgentReview · %@ · ⌥⇧A", self.label];
 }
+
 - (void)configure:(id)sender {
     if (self.busy || self.sending || getenv("AR_MANUAL_ONLY"))
         return;
@@ -311,14 +906,17 @@ static void alert(NSString *title, NSString *message) {
         } else if (!reply || reply[@"error"])
             alert(@"未更新接收者", reply[@"error"] ?: @"请运行 agentreview init");
         self.busy = NO;
+        [self syncFloatingDock];
       });
     });
 }
+
 - (void)openHub:(id)sender {
     const char *port = getenv("AGENTREVIEW_PORT");
     NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%s", port ? port : "7823"];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:urlStr]];
 }
+
 - (void)resetSession:(id)sender {
     if (self.busy || self.sending)
         return;
@@ -330,8 +928,7 @@ static void alert(NSString *title, NSString *message) {
             self.item.button.title = @" 新";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
-                             if (!self.sending)
-                                 self.item.button.title = @"";
+                             [self updateBadgeTitle];
                            });
         } else if (reply[@"error"]) {
             alert(@"未能重置会话", reply[@"error"]);
@@ -340,62 +937,85 @@ static void alert(NSString *title, NSString *message) {
       });
     });
 }
+
 - (void)submitComposer:(id)sender {
     [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
 }
 - (void)cancelComposer:(id)sender {
     [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
 }
-- (void)quit:(id)sender {
-    if (!self.busy && !self.sending)
-        [NSApp terminate:nil];
+- (void)queueComposer:(id)sender {
+    [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
 }
+
+- (void)quit:(id)sender {
+    if (!self.busy && !self.sending) {
+        if (self.recTask)
+            [self stopRecording];
+        [NSApp terminate:nil];
+    }
+}
+
 - (void)access:(id)sender {
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                       @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
     openPrivacyPane(@"Privacy_Accessibility");
 }
+
+- (BOOL)ensureScreenPermission {
+    if (CGPreflightScreenCaptureAccess())
+        return YES;
+    CGRequestScreenCaptureAccess();
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"需要开启屏幕录制权限";
+    a.informativeText =
+        @"点击「打开系统设置」后会直接跳转到「录屏与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」即可开始批注或录屏。\n\n也可以先用 ⇧⌃⌘4 截图后从菜单栏选择「从剪贴板批注」。";
+    [a addButtonWithTitle:@"打开系统设置"];
+    [a addButtonWithTitle:@"已授权，立即重启"];
+    [a addButtonWithTitle:@"稍后"].keyEquivalent = @"\e";
+    NSModalResponse res = [a runModal];
+    if (res == NSAlertFirstButtonReturn) {
+        openPrivacyPane(@"Privacy_ScreenCapture");
+    } else if (res == NSAlertSecondButtonReturn) {
+        self.busy = NO;
+        [self relaunch:nil];
+    }
+    return NO;
+}
+
 - (void)pasteShot:(id)sender {
     if (self.busy || self.sending)
         return;
     self.busy = YES;
+    [self.dockPanel orderOut:nil];
     [NSApp activateIgnoringOtherApps:YES];
     NSImage *img = [[NSImage alloc] initWithPasteboard:NSPasteboard.generalPasteboard];
     if (img)
         [self compose:img info:[NSMutableDictionary dictionary]];
     else
-        alert(@"剪贴板没有图片", @"按 ⇧⌃⌘4 框选截图，再从 AR 菜单批注。");
+        alert(@"剪贴板没有图片", @"按 ⇧⌃⌘4 框选截图，再从菜单栏选择「从剪贴板批注」。");
     self.busy = NO;
+    [self syncFloatingDock];
 }
+
 - (void)capture:(id)sender {
-    if (self.busy || self.sending)
+    if (self.busy || self.sending || self.recTask)
         return;
     self.busy = YES;
-    NSMutableDictionary *info = context();
+    [self.dockPanel orderOut:nil];
+    NSRunningApplication *targetApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!targetApp || [targetApp.bundleIdentifier isEqualToString:@"local.agentreview.desktop"])
+        targetApp = self.lastTargetApp;
+    NSMutableDictionary *info = contextForApp(targetApp);
     [NSApp activateIgnoringOtherApps:YES];
-    if (!CGPreflightScreenCaptureAccess()) {
-        CGRequestScreenCaptureAccess();
-        NSAlert *a = [NSAlert new];
-        a.messageText = @"需要开启屏幕录制权限";
-        a.informativeText =
-            @"点击「打开系统设置」后会直接跳转到「屏幕与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」即可开始框选批注。\n\n也可以先用 ⇧⌃⌘4 截图后从菜单栏选择「从剪贴板批注」。";
-        [a addButtonWithTitle:@"打开系统设置"];
-        [a addButtonWithTitle:@"已授权，立即重启"];
-        [a addButtonWithTitle:@"稍后"].keyEquivalent = @"\e";
-        NSModalResponse res = [a runModal];
-        if (res == NSAlertFirstButtonReturn) {
-            openPrivacyPane(@"Privacy_ScreenCapture");
-        } else if (res == NSAlertSecondButtonReturn) {
-            self.busy = NO;
-            [self relaunch:nil];
-            return;
-        }
-    } else {
-        NSRect r = [self selectRegion];
+    if ([self ensureScreenPermission]) {
+        NSRect r = [self selectRegionForApp:targetApp info:info allowHover:YES];
         if (r.size.width >= 4 && r.size.height >= 4) {
-            info[@"screen_rect"] = @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
+            info[@"screen_rect"] =
+                @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
             NSString *path = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".png"]];
+                stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                                                   stringByAppendingString:@".png"]];
             NSTask *task = [NSTask new];
             task.launchPath = @"/usr/sbin/screencapture";
             task.arguments =
@@ -412,12 +1032,170 @@ static void alert(NSString *title, NSString *message) {
         }
     }
     self.busy = NO;
+    [self updateBadgeTitle];
+    [self syncFloatingDock];
 }
+
+- (void)toggleRecord:(id)sender {
+    if (self.recTask) {
+        [self stopRecording];
+        return;
+    }
+    if (self.busy || self.sending)
+        return;
+    self.busy = YES;
+    [self.dockPanel orderOut:nil];
+    NSRunningApplication *targetApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!targetApp || [targetApp.bundleIdentifier isEqualToString:@"local.agentreview.desktop"])
+        targetApp = self.lastTargetApp;
+    NSMutableDictionary *info = contextForApp(targetApp);
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([self ensureScreenPermission]) {
+        NSRect r = [self selectRegionForApp:targetApp info:info allowHover:NO];
+        if (r.size.width >= 20 && r.size.height >= 20) {
+            info[@"screen_rect"] =
+                @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
+            NSString *path = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                                                   stringByAppendingString:@".mov"]];
+            NSTask *task = [NSTask new];
+            task.launchPath = @"/usr/sbin/screencapture";
+            task.arguments = @[
+                @"-v", @"-k", @"-V", @"60", @"-R",
+                [info[@"screen_rect"] componentsJoinedByString:@","], path
+            ];
+            if ([task launchAndReturnError:nil]) {
+                self.recTask = task;
+                self.recPath = path;
+                self.recInfo = info;
+                self.recStartDate = [NSDate date];
+                __weak Desk *weakSelf = self;
+                task.terminationHandler = ^(NSTask *t) {
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf recordingDidFinish];
+                  });
+                };
+                self.recTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                                 target:self
+                                                               selector:@selector(tickRecording)
+                                                               userInfo:nil
+                                                                repeats:YES];
+                [self updateBadgeTitle];
+                if (targetApp)
+                    [targetApp activateWithOptions:0];
+            } else {
+                alert(@"无法开始录屏", @"请检查屏幕录制权限后重试。");
+            }
+        }
+    }
+    self.busy = NO;
+    [self syncFloatingDock];
+}
+
+- (void)tickRecording {
+    [self updateBadgeTitle];
+    [self layoutFloatingDock];
+}
+
+- (void)stopRecording {
+    if (!self.recTask)
+        return;
+    [self.recTimer invalidate];
+    self.recTimer = nil;
+    if (self.recTask.isRunning)
+        kill(self.recTask.processIdentifier, SIGINT);
+}
+
+- (void)recordingDidFinish {
+    if (!self.recPath)
+        return;
+    [self.recTimer invalidate];
+    self.recTimer = nil;
+    NSString *path = self.recPath;
+    NSMutableDictionary *info = self.recInfo ?: [NSMutableDictionary dictionary];
+    NSInteger durMs =
+        self.recStartDate
+            ? (NSInteger)([[NSDate date] timeIntervalSinceDate:self.recStartDate] * 1000.0)
+            : 0;
+    self.recTask = nil;
+    self.recPath = nil;
+    self.recInfo = nil;
+    self.recStartDate = nil;
+    [self updateBadgeTitle];
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs || [attrs fileSize] < 1024) {
+        [fm removeItemAtPath:path error:nil];
+        [self syncFloatingDock];
+        return;
+    }
+
+    self.busy = YES;
+    [self.dockPanel orderOut:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    info[@"video_path"] = path;
+    info[@"duration_ms"] = @(MAX(500, durMs));
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"录屏已完成";
+    a.informativeText =
+        [NSString stringWithFormat:@"已录制 %@，可补充一句修改说明后发给 %@。",
+                                   formatDurationSec(durMs / 1000), self.label ?: @"AI"];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 340, 28)];
+    field.placeholderString = @"例如：这个下拉菜单展开时有闪烁（可选）";
+    a.accessoryView = field;
+    a.window.initialFirstResponder = field;
+    [a addButtonWithTitle:[NSString stringWithFormat:@"发送给 %@", self.label ?: @"AI"]];
+    [a addButtonWithTitle:@"加入队列"];
+    [a addButtonWithTitle:@"丢弃"].keyEquivalent = @"\e";
+    NSModalResponse res = [a runModal];
+    if (res == NSAlertFirstButtonReturn || res == NSAlertSecondButtonReturn) {
+        info[@"text"] = [field.stringValue
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (res == NSAlertSecondButtonReturn) {
+            [self.queue addObject:info];
+            [self updateBadgeTitle];
+        } else {
+            NSMutableArray *batch = [self.queue mutableCopy];
+            [batch addObject:info];
+            [self.queue removeAllObjects];
+            [self dispatchItems:batch];
+        }
+    } else {
+        [fm removeItemAtPath:path error:nil];
+    }
+    self.busy = NO;
+    [self updateBadgeTitle];
+    [self syncFloatingDock];
+}
+
 - (NSRect)selectRegion {
-    NSScreen *screen = NSScreen.mainScreen;
+    return [self selectRegionForApp:nil info:nil allowHover:NO];
+}
+
+- (NSRect)selectRegionForApp:(NSRunningApplication *)targetApp
+                        info:(NSMutableDictionary *)info
+                  allowHover:(BOOL)allowHover {
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
     for (NSScreen *s in NSScreen.screens)
         if (NSPointInRect(NSEvent.mouseLocation, s.frame))
             screen = s;
+
+    AXUIElementRef targetEl = NULL;
+    NSRect winQuartz = NSZeroRect;
+    BOOL canInspect = allowHover && targetApp && AXIsProcessTrusted();
+    if (canInspect) {
+        targetEl = AXUIElementCreateApplication(targetApp.processIdentifier);
+        if (isWebCapableBundle(targetApp.bundleIdentifier)) {
+            AXUIElementSetAttributeValue(targetEl, CFSTR("AXEnhancedUserInterface"),
+                                         kCFBooleanTrue);
+        }
+        id win = axAttr(targetEl, kAXFocusedWindowAttribute);
+        if (win)
+            axRect((__bridge AXUIElementRef)win, &winQuartz);
+    }
+
     NSPanel *panel = [[SelectionPanel alloc] initWithContentRect:screen.frame
                                                        styleMask:NSWindowStyleMaskBorderless
                                                          backing:NSBackingStoreBuffered
@@ -427,13 +1205,25 @@ static void alert(NSString *title, NSString *message) {
         NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
+    panel.acceptsMouseMovedEvents = YES;
+
     Shade *shade = [[Shade alloc] initWithFrame:panel.contentView.bounds];
+    shade.hintText =
+        canInspect ? @"悬停点选元素 · 按住拖拽自由框选 · Esc 取消"
+                   : (allowHover ? @"拖拽框选要修改的区域 · Esc 取消"
+                                 : @"拖拽框选要录屏的区域 · Esc 取消");
     panel.contentView = shade;
     [panel makeKeyAndOrderFront:nil];
     [NSCursor.crosshairCursor push];
+
+    CGFloat primaryTop = NSMaxY(NSScreen.screens.firstObject.frame);
     NSPoint start = NSZeroPoint;
     NSRect result = NSZeroRect;
+    NSDictionary *hovered = nil;
+    CFTimeInterval lastProbe = 0;
     BOOL dragging = NO;
+    BOOL movedEnough = NO;
+
     while (YES) {
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
                                         untilDate:NSDate.distantFuture
@@ -442,48 +1232,164 @@ static void alert(NSString *title, NSString *message) {
         if ((e.type == NSEventTypeKeyDown && e.keyCode == kVK_Escape) ||
             e.type == NSEventTypeRightMouseDown)
             break;
-        if (e.type == NSEventTypeLeftMouseDown) {
+
+        if (e.type == NSEventTypeMouseMoved && !dragging && canInspect) {
+            CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+            if (now - lastProbe >= 0.025) {
+                lastProbe = now;
+                NSPoint sp = NSEvent.mouseLocation;
+                NSPoint qPt = NSMakePoint(sp.x, primaryTop - sp.y);
+                hovered = inspectElementAt(targetEl, qPt, winQuartz);
+                if (hovered) {
+                    NSRect qr = [hovered[@"rect"] rectValue];
+                    NSRect ar = NSMakeRect(qr.origin.x, primaryTop - NSMaxY(qr), qr.size.width,
+                                           qr.size.height);
+                    NSRect localR = [panel convertRectFromScreen:ar];
+                    localR = NSIntersectionRect(localR, shade.bounds);
+                    shade.hoverRect = localR;
+                    shade.hoverLabel = hovered[@"label"];
+                } else {
+                    shade.hoverRect = NSZeroRect;
+                    shade.hoverLabel = nil;
+                }
+                [shade display];
+            }
+        } else if (e.type == NSEventTypeLeftMouseDown) {
             start = e.locationInWindow;
             dragging = YES;
+            movedEnough = NO;
+            if (canInspect && !hovered) {
+                NSPoint sp = [panel convertPointToScreen:start];
+                hovered = inspectElementAt(targetEl, NSMakePoint(sp.x, primaryTop - sp.y),
+                                           winQuartz);
+            }
         } else if (dragging &&
                    (e.type == NSEventTypeLeftMouseDragged || e.type == NSEventTypeLeftMouseUp)) {
             NSPoint end = e.locationInWindow;
-
             end.x = MAX(0, MIN(end.x, screen.frame.size.width));
             end.y = MAX(0, MIN(end.y, screen.frame.size.height));
-            shade.hole = NSMakeRect(MIN(start.x, end.x), MIN(start.y, end.y), fabs(start.x - end.x),
-                                    fabs(start.y - end.y));
-            [shade display];
+            CGFloat dist = hypot(end.x - start.x, end.y - start.y);
+            if (dist >= 6.0)
+                movedEnough = YES;
+
+            if (movedEnough) {
+                shade.hoverRect = NSZeroRect;
+                shade.hoverLabel = nil;
+                shade.hole = NSMakeRect(MIN(start.x, end.x), MIN(start.y, end.y),
+                                        fabs(start.x - end.x), fabs(start.y - end.y));
+                [shade display];
+            }
+
             if (e.type == NSEventTypeLeftMouseUp) {
-                result = region([panel convertPointToScreen:start], [panel convertPointToScreen:end],
-                                NSMaxY(NSScreen.screens.firstObject.frame));
+                if (movedEnough) {
+                    result = region([panel convertPointToScreen:start],
+                                    [panel convertPointToScreen:end], primaryTop);
+                    if (info)
+                        info[@"kind"] = @"desktop_region";
+                } else if (hovered) {
+                    NSRect qr = NSIntegralRect([hovered[@"rect"] rectValue]);
+                    result = qr;
+                    if (info) {
+                        info[@"kind"] = @"desktop_element";
+                        if (hovered[@"meta"])
+                            info[@"element"] = hovered[@"meta"];
+                        if (hovered[@"label"])
+                            info[@"element_label"] = hovered[@"label"];
+                        if (hovered[@"url"])
+                            info[@"url"] = hovered[@"url"];
+                    }
+                }
                 break;
             }
-        } else
+        } else {
             [NSApp sendEvent:e];
+        }
     }
+
+    if (targetEl)
+        CFRelease(targetEl);
     [NSCursor pop];
     [panel orderOut:nil];
     return result;
 }
+
+- (void)sendQueue:(id)sender {
+    if (self.sending || !self.queue.count)
+        return;
+    NSMutableArray *batch = [self.queue mutableCopy];
+    [self.queue removeAllObjects];
+    [self updateBadgeTitle];
+    [self syncFloatingDock];
+    [self dispatchItems:batch];
+}
+
+- (void)dispatchItems:(NSArray<NSMutableDictionary *> *)items {
+    if (!items.count)
+        return;
+    BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
+    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+    if (self.target)
+        payload[@"target"] = self.target;
+    if (items.count == 1 && !items[0][@"video_path"]) {
+        [payload addEntriesFromDictionary:items[0]];
+    } else {
+        payload[@"items"] = items;
+    }
+
+    self.sending = YES;
+    [self updateBadgeTitle];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:payload];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.sending = NO;
+        self.busy = YES;
+        [self updateBadgeTitle];
+        if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
+            ![reply[@"delivery"] isEqual:@"launched"]) {
+            [NSPasteboard.generalPasteboard clearContents];
+            [NSPasteboard.generalPasteboard setString:reply[@"message"]
+                                              forType:NSPasteboardTypeString];
+            alert(linked ? @"自动发送未确认，已复制指令" : @"已复制指令",
+                  linked ? @"请检查接收端，未收到时再粘贴。" : @"粘贴到本机 AI 会话中继续。");
+        } else if (!reply[@"message"]) {
+            alert(@"未能提交", reply[@"error"] ?: @"请检查本地服务。");
+        } else {
+            self.item.button.title = @" ✓";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                             [self updateBadgeTitle];
+                           });
+        }
+        self.busy = NO;
+        [self syncFloatingDock];
+      });
+    });
+}
+
 - (void)compose:(NSImage *)img info:(NSMutableDictionary *)info {
     BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
     if (self.target)
         info[@"target"] = self.target;
 
     NSString *appName = info[@"application"] ?: @"";
+    NSString *elemLabel = info[@"element_label"] ?: @"";
+    NSString *urlStr = info[@"url"] ?: @"";
     NSString *winTitle = info[@"window"] ?: @"";
     NSString *docPath = info[@"document"] ?: @"";
     NSMutableArray *parts = [NSMutableArray array];
     if (appName.length)
         [parts addObject:appName];
-    if (winTitle.length)
-        [parts addObject:winTitle];
+    if (elemLabel.length)
+        [parts addObject:elemLabel];
+    if (urlStr.length)
+        [parts addObject:urlStr];
     else if (docPath.length)
         [parts addObject:docPath.lastPathComponent];
+    else if (winTitle.length)
+        [parts addObject:winTitle];
     NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
 
-    CGFloat W = 440, H = 376;
+    CGFloat W = 456, H = 382;
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
@@ -509,7 +1415,8 @@ static void alert(NSString *title, NSString *message) {
     [bg addSubview:titleLabel];
 
     NSString *agentTag = linked ? (self.label.length ? self.label : @"T3") : @"手动复制";
-    NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@"  %@  ", agentTag]];
+    NSTextField *badge =
+        [NSTextField labelWithString:[NSString stringWithFormat:@"  %@  ", agentTag]];
     badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     badge.textColor = linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
     badge.wantsLayer = YES;
@@ -529,7 +1436,7 @@ static void alert(NSString *title, NSString *message) {
     subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:subLabel];
 
-    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 108, W - 40, 196)];
+    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 110, W - 40, 198)];
     previewFrame.wantsLayer = YES;
     previewFrame.layer.cornerRadius = 10;
     previewFrame.layer.borderWidth = 1.0;
@@ -537,7 +1444,7 @@ static void alert(NSString *title, NSString *message) {
     previewFrame.layer.backgroundColor = [NSColor.blackColor colorWithAlphaComponent:0.06].CGColor;
     previewFrame.layer.masksToBounds = YES;
     NSImageView *preview = [NSImageView imageViewWithImage:img];
-    preview.frame = NSMakeRect(8, 8, W - 56, 180);
+    preview.frame = NSMakeRect(8, 8, W - 56, 182);
     preview.imageScaling = NSImageScaleProportionallyUpOrDown;
     [previewFrame addSubview:preview];
     [bg addSubview:previewFrame];
@@ -546,37 +1453,46 @@ static void alert(NSString *title, NSString *message) {
     field.bezelStyle = NSTextFieldRoundedBezel;
     field.font = [NSFont systemFontOfSize:13.5];
     field.stringValue = info[@"text"] ?: @"";
-    field.placeholderString = @"写下你的修改要求，例如：把这里的标题缩短一半";
+    field.placeholderString = @"写下修改要求，回车直发或点「加入队列」继续标下一处";
     field.target = self;
     field.action = @selector(submitComposer:);
     [bg addSubview:field];
 
-    NSTextField *hint = [NSTextField labelWithString:@"⏎ 发送 · Esc 取消"];
-    hint.frame = NSMakeRect(20, 21, 140, 16);
-    hint.font = [NSFont systemFontOfSize:11];
-    hint.textColor = NSColor.tertiaryLabelColor;
-    [bg addSubview:hint];
+    NSUInteger queued = self.queue.count;
+    NSString *sendTitle =
+        linked
+            ? (queued > 0
+                   ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
+                   : [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"])
+            : (queued > 0
+                   ? [NSString stringWithFormat:@"复制全部 (%lu)", (unsigned long)(queued + 1)]
+                   : @"复制给 AI");
 
-    NSString *sendTitle = linked
-                              ? [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"]
-                              : @"复制给 AI";
     NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
                                            target:self
                                            action:@selector(submitComposer:)];
     sendBtn.bezelStyle = NSBezelStyleRounded;
     sendBtn.keyEquivalent = @"\r";
-    sendBtn.controlSize = NSControlSizeRegular;
     [sendBtn sizeToFit];
     CGFloat sw = MAX(104, sendBtn.frame.size.width + 16);
     sendBtn.frame = NSMakeRect(W - sw - 20, 15, sw, 28);
     [bg addSubview:sendBtn];
+
+    NSButton *queueBtn = [NSButton buttonWithTitle:@"加入队列"
+                                            target:self
+                                            action:@selector(queueComposer:)];
+    queueBtn.bezelStyle = NSBezelStyleRounded;
+    [queueBtn sizeToFit];
+    CGFloat qw = MAX(78, queueBtn.frame.size.width + 12);
+    queueBtn.frame = NSMakeRect(W - sw - qw - 28, 15, qw, 28);
+    [bg addSubview:queueBtn];
 
     NSButton *cancelBtn = [NSButton buttonWithTitle:@"取消"
                                              target:self
                                              action:@selector(cancelComposer:)];
     cancelBtn.bezelStyle = NSBezelStyleRounded;
     cancelBtn.keyEquivalent = @"\e";
-    cancelBtn.frame = NSMakeRect(W - sw - 96, 15, 68, 28);
+    cancelBtn.frame = NSMakeRect(20, 15, 64, 28);
     [bg addSubview:cancelBtn];
 
     panel.initialFirstResponder = field;
@@ -586,7 +1502,7 @@ static void alert(NSString *title, NSString *message) {
 
     while (YES) {
         NSModalResponse code = [NSApp runModalForWindow:panel];
-        if (code != NSAlertFirstButtonReturn) {
+        if (code == NSAlertSecondButtonReturn) {
             [panel orderOut:nil];
             return;
         }
@@ -600,38 +1516,19 @@ static void alert(NSString *title, NSString *message) {
         [panel orderOut:nil];
         info[@"text"] = text;
         info[@"png"] = [pngFor(img) base64EncodedStringWithOptions:0];
-        self.sending = YES;
-        self.item.button.title = @" …";
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          NSDictionary *reply = [self bridge:info];
-          dispatch_async(dispatch_get_main_queue(), ^{
-            self.sending = NO;
-            self.busy = YES;
-            self.item.button.title = @"";
-            if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
-                ![reply[@"delivery"] isEqual:@"launched"]) {
-                [NSPasteboard.generalPasteboard clearContents];
-                [NSPasteboard.generalPasteboard setString:reply[@"message"]
-                                                  forType:NSPasteboardTypeString];
-                alert(linked ? @"自动发送未确认，已复制指令" : @"已复制指令",
-                      linked ? @"请检查接收端，未收到时再粘贴。" : @"粘贴到本机 AI 会话中继续。");
-            } else if (!reply[@"message"]) {
-                alert(@"未能提交，保留批注", reply[@"error"] ?: @"请检查本地服务。");
-                [self compose:img info:info];
-            } else {
-                self.item.button.title = @" ✓";
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                               dispatch_get_main_queue(), ^{
-                                 if (!self.sending)
-                                     self.item.button.title = @"";
-                               });
-            }
-            self.busy = NO;
-          });
-        });
+        if (code == NSAlertThirdButtonReturn) {
+            [self.queue addObject:info];
+            [self updateBadgeTitle];
+            return;
+        }
+        NSMutableArray *batch = [self.queue mutableCopy];
+        [batch addObject:info];
+        [self.queue removeAllObjects];
+        [self dispatchItems:batch];
         return;
     }
 }
+
 - (NSDictionary *)bridge:(NSDictionary *)info {
     NSTask *task = [NSTask new];
     task.launchPath = self.pythonPath ?: resolvePythonPath();
@@ -655,7 +1552,6 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         __attribute__((objc_precise_lifetime)) Desk *desk = [Desk new];
-        desk.lockFd = -1;
         if (argc >= 2 && !strcmp(argv[1], "--check")) {
             NSImage *sample = [NSImage imageWithSize:NSMakeSize(90, 40)
                                              flipped:NO
@@ -673,8 +1569,6 @@ int main(int argc, const char **argv) {
                    (unsigned long)NSScreen.screens.count);
             return 0;
         }
-        // Carbon may register the same hotkey in multiple processes. Only one
-        // destination may receive a capture, even across different T3 threads.
         NSString *appSupport =
             [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/AgentReview"];
         [NSFileManager.defaultManager createDirectoryAtPath:appSupport

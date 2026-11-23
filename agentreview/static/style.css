@@ -612,6 +612,35 @@ button, input, select, textarea {
   gap: 12px;
 }
 
+.hub-modes-two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.hub-secondary-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.hub-secondary-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.hub-web-inline {
+  flex: 1 1 260px;
+}
+
+.hub-cmd-compact {
+  width: auto;
+  flex-shrink: 0;
+}
+
 .hub-mode-card {
   display: flex;
   flex-direction: column;

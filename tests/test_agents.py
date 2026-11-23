@@ -186,6 +186,46 @@ def test_agent_http_api_and_unified_listing(client, project):  # noqa: F811
     assert kinds == {doc["id"]: "document", web_id: "web"}
 
 
+def test_desktop_multi_item_batch_and_ax_element(client, project):  # noqa: F811
+    b64 = base64.b64encode(img()[1]).decode()
+    res = desktop.send(
+        {
+            "items": [
+                {
+                    "application": "Brave Browser",
+                    "url": "http://localhost:3000/dashboard",
+                    "kind": "desktop_element",
+                    "element": {
+                        "role": "AXButton",
+                        "title": "Submit",
+                        "dom_id": "submit-btn",
+                        "dom_classes": ["btn", "btn-primary"],
+                    },
+                    "text": "把按钮改成浅蓝色",
+                    "png": b64,
+                },
+                {
+                    "application": "Brave Browser",
+                    "url": "http://localhost:3000/dashboard",
+                    "kind": "desktop_region",
+                    "text": "这块留白太多",
+                    "png": b64,
+                },
+            ]
+        },
+        None,
+    )
+    assert res["count"] == 2
+    fb = client.get(f"/api/reviews/{res['id']}/feedback").raise_for_status().json()
+    assert fb["name"] == "Desktop · Brave Browser"
+    assert len(fb["comments"]) == 2
+    m0 = fb["comments"][0]["matched_elements"][0]
+    assert m0["kind"] == "desktop_element"
+    assert m0["url"] == "http://localhost:3000/dashboard"
+    assert m0["element"]["dom_id"] == "submit-btn"
+    assert m0["element"]["role"] == "AXButton"
+
+
 def test_choose_cancel_and_bind(project, monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     results = iter(["Claude Code", "", "Claude Code", str(project)])
