@@ -75,21 +75,22 @@ static BOOL isWebCapableBundle(NSString *bid) {
     return NO;
 }
 
-static BOOL isSupportedDockBundle(NSString *bid) {
-    if (!bid.length || [bid isEqualToString:@"local.agentreview.desktop"])
+static BOOL isDockAllowedApp(NSRunningApplication *app) {
+    if (!app || app.activationPolicy != NSApplicationActivationPolicyRegular)
         return NO;
-    if (isWebCapableBundle(bid))
-        return YES;
-    for (NSString *prefix in @[
-             @"com.apple.iWork.", @"com.apple.Preview", @"com.apple.dt.Xcode",
-             @"com.microsoft.Powerpoint", @"com.microsoft.Word", @"com.microsoft.Excel",
-             @"com.bohemiancoding.sketch", @"com.adobe.Acrobat", @"com.electron.",
-             @"com.kingsoft.wpsoffice"
+    NSString *bid = app.bundleIdentifier;
+    if (!bid.length)
+        return NO;
+    for (NSString *excluded in @[
+             @"local.agentreview.desktop", @"com.apple.loginwindow", @"com.apple.Spotlight",
+             @"com.apple.notificationcenterui", @"com.apple.controlcenter",
+             @"com.apple.SystemUIServer", @"com.apple.ScreenSaver.Engine", @"com.apple.dock",
+             @"com.apple.systempreferences", @"com.apple.finder"
          ]) {
-        if ([bid hasPrefix:prefix])
-            return YES;
+        if ([bid isEqualToString:excluded])
+            return NO;
     }
-    return NO;
+    return YES;
 }
 
 static NSString *friendlyRole(NSString *role) {
@@ -770,7 +771,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     NSRunningApplication *target = self.lastTargetApp ?: front;
 
     BOOL mustShow = (self.recTask != nil) || (self.queue.count > 0);
-    BOOL autoShow = self.dockEnabled && target && isSupportedDockBundle(target.bundleIdentifier) &&
+    BOOL autoShow = self.dockEnabled && isDockAllowedApp(target) &&
                     ![target.bundleIdentifier isEqualToString:self.snoozedBundleId];
     if (!mustShow && !autoShow) {
         [self.dockPanel orderOut:nil];
@@ -969,7 +970,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     NSAlert *a = [NSAlert new];
     a.messageText = @"需要开启屏幕录制权限";
     a.informativeText =
-        @"点击「打开系统设置」后会直接跳转到「录屏与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」即可开始批注或录屏。\n\n也可以先用 ⇧⌃⌘4 截图后从菜单栏选择「从剪贴板批注」。";
+        @"点击「打开系统设置」后会直接跳转到「录屏与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」。\n\n如果更新版本后开关已显示开启但仍提示，请在列表中选中 AgentReview 点左下角「−」移除后再重新添加（macOS 会按签名哈希校验权限）。";
     [a addButtonWithTitle:@"打开系统设置"];
     [a addButtonWithTitle:@"已授权，立即重启"];
     [a addButtonWithTitle:@"稍后"].keyEquivalent = @"\e";
