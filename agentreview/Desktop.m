@@ -1,6 +1,7 @@
+#import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
-#import <signal.h>
+#import <CoreMedia/CoreMedia.h>
 #import <sys/file.h>
 
 static id axAttr(AXUIElementRef element, CFStringRef key) {
@@ -303,6 +304,58 @@ static NSString *formatDurationSec(NSInteger sec) {
 }
 @end
 
+@interface DockPillButton : NSButton
+@property(strong) NSColor *fillColor;
+@property(strong) NSColor *hoverColor;
+@property(strong) NSColor *textColor;
+@property(copy) NSString *pillTitle;
+@property BOOL isMonospace;
+@property BOOL hovered;
+@end
+@implementation DockPillButton
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas)
+        [self removeTrackingArea:ta];
+    NSTrackingArea *area = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                     NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:area];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)event {
+    self.hovered = NO;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    NSColor *bg = self.hovered ? (self.hoverColor ?: self.fillColor) : self.fillColor;
+    if (bg && bg.alphaComponent > 0.001) {
+        [bg setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:13 yRadius:13] fill];
+    }
+    NSString *text = self.pillTitle ?: @"";
+    if (!text.length)
+        return;
+    NSFont *font = self.isMonospace
+                       ? [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold]
+                       : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    NSDictionary *attrs = @{
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName : self.textColor ?: NSColor.whiteColor,
+    };
+    NSSize sz = [text sizeWithAttributes:attrs];
+    NSPoint pt = NSMakePoint(floor((self.bounds.size.width - sz.width) / 2.0),
+                             floor((self.bounds.size.height - sz.height) / 2.0));
+    [text drawAtPoint:pt withAttributes:attrs];
+}
+@end
+
 static NSImage *statusIcon(void) {
     NSImage *img = [NSImage imageWithSize:NSMakeSize(17, 17)
                                   flipped:NO
@@ -424,7 +477,7 @@ static NSImage *statusIcon(void) {
 }
 @end
 
-@interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate, AVCaptureFileOutputRecordingDelegate>
 @property(strong) NSStatusItem *item;
 @property(copy) NSString *target;
 @property(copy) NSString *label;
@@ -437,20 +490,21 @@ static NSImage *statusIcon(void) {
 @property(strong) NSMenuItem *accessPermItem;
 @property(strong) NSMutableArray<NSMutableDictionary *> *queue;
 @property(strong) NSRunningApplication *lastTargetApp;
-@property(copy) NSString *snoozedBundleId;
 @property(strong) DockPanel *dockPanel;
-@property(strong) NSButton *dockPickBtn;
-@property(strong) NSButton *dockRecBtn;
-@property(strong) NSButton *dockSendBtn;
-@property(strong) NSButton *dockCloseBtn;
+@property(strong) DockPillButton *dockPickBtn;
+@property(strong) DockPillButton *dockRecBtn;
+@property(strong) DockPillButton *dockSendBtn;
+@property(strong) DockPillButton *dockCloseBtn;
 @property(strong) NSTimer *dockTimer;
-@property(strong) NSTask *recTask;
+@property(strong) AVCaptureSession *recSession;
+@property(strong) AVCaptureMovieFileOutput *recOutput;
 @property(copy) NSString *recPath;
 @property(strong) NSMutableDictionary *recInfo;
 @property(strong) NSDate *recStartDate;
 @property(strong) NSTimer *recTimer;
 @property int lockFd;
 @property BOOL dockEnabled;
+@property BOOL dockDismissed;
 @property BOOL busy;
 @property BOOL sending;
 @end
@@ -508,18 +562,15 @@ static void alert(NSString *title, NSString *message) {
     [a runModal];
 }
 
-static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor *bg, NSColor *fg) {
-    NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
+static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NSColor *bg,
+                                      NSColor *hoverBg, NSColor *fg) {
+    DockPillButton *b = [[DockPillButton alloc] initWithFrame:NSZeroRect];
     b.bordered = NO;
-    b.wantsLayer = YES;
-    b.layer.cornerRadius = 13;
-    b.layer.backgroundColor = bg.CGColor;
-    b.attributedTitle = [[NSAttributedString alloc]
-        initWithString:title
-            attributes:@{
-                NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
-                NSForegroundColorAttributeName : fg,
-            }];
+    b.title = @"";
+    b.pillTitle = title;
+    b.fillColor = bg;
+    b.hoverColor = hoverBg;
+    b.textColor = fg;
     b.target = target;
     b.action = action;
     return b;
@@ -661,14 +712,18 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     self.dockPanel.contentView = pill;
 
     self.dockPickBtn = makeDockButton(@"◎ 批注", self, @selector(capture:),
-                                      [NSColor colorWithWhite:1 alpha:0.10], NSColor.whiteColor);
+                                      [NSColor colorWithWhite:1 alpha:0.13],
+                                      [NSColor colorWithWhite:1 alpha:0.24], NSColor.whiteColor);
     self.dockRecBtn = makeDockButton(@"● 录制", self, @selector(toggleRecord:),
-                                     NSColor.clearColor, [NSColor colorWithWhite:0.9 alpha:1.0]);
+                                     NSColor.clearColor, [NSColor colorWithWhite:1 alpha:0.14],
+                                     [NSColor colorWithWhite:0.93 alpha:1.0]);
     self.dockSendBtn = makeDockButton(
         @"发送", self, @selector(sendQueue:),
-        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0], NSColor.whiteColor);
+        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
+        [NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0], NSColor.whiteColor);
     self.dockCloseBtn = makeDockButton(@"×", self, @selector(snoozeDock:), NSColor.clearColor,
-                                       [NSColor colorWithWhite:0.65 alpha:1.0]);
+                                       [NSColor colorWithWhite:1 alpha:0.14],
+                                       [NSColor colorWithWhite:0.68 alpha:1.0]);
 
     [pill addSubview:self.dockPickBtn];
     [pill addSubview:self.dockRecBtn];
@@ -680,8 +735,12 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 - (void)layoutFloatingDock {
     if (!self.dockPanel)
         return;
-    BOOL recording = self.recTask != nil;
+    BOOL recording = self.recSession != nil;
     NSUInteger qCount = self.queue.count;
+
+    self.dockPanel.contentView.layer.borderColor =
+        recording ? [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:0.85].CGColor
+                  : [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
 
     CGFloat x = 6;
     if (!recording) {
@@ -693,48 +752,45 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     }
 
     if (recording) {
-        NSInteger elapsed = self.recStartDate ? (NSInteger)[[NSDate date] timeIntervalSinceDate:self.recStartDate] : 0;
-        NSString *lbl = [NSString stringWithFormat:@"■ 停止 %@", formatDurationSec(elapsed)];
-        self.dockRecBtn.layer.backgroundColor =
-            [NSColor colorWithRed:0.86 green:0.15 blue:0.15 alpha:1.0].CGColor;
-        self.dockRecBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:lbl
-                attributes:@{
-                    NSFontAttributeName :
-                        [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName : NSColor.whiteColor,
-                }];
-        self.dockRecBtn.frame = NSMakeRect(x, 6, 98, 26);
-        x += 102;
+        NSInteger elapsed =
+            self.recStartDate
+                ? (NSInteger)[[NSDate date] timeIntervalSinceDate:self.recStartDate]
+                : 0;
+        self.dockRecBtn.pillTitle =
+            [NSString stringWithFormat:@"■ 停止 %@", formatDurationSec(elapsed)];
+        self.dockRecBtn.isMonospace = YES;
+        self.dockRecBtn.fillColor = [NSColor colorWithRed:0.863 green:0.149 blue:0.149 alpha:1.0];
+        self.dockRecBtn.hoverColor = [NSColor colorWithRed:0.725 green:0.110 blue:0.110 alpha:1.0];
+        self.dockRecBtn.textColor = NSColor.whiteColor;
+        self.dockRecBtn.frame = NSMakeRect(x, 6, 102, 26);
+        [self.dockRecBtn setNeedsDisplay:YES];
+        x += 106;
     } else {
-        self.dockRecBtn.layer.backgroundColor = NSColor.clearColor.CGColor;
-        self.dockRecBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"● 录制"
-                attributes:@{
-                    NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName : [NSColor colorWithWhite:0.92 alpha:1.0],
-                }];
+        self.dockRecBtn.pillTitle = @"● 录制";
+        self.dockRecBtn.isMonospace = NO;
+        self.dockRecBtn.fillColor = NSColor.clearColor;
+        self.dockRecBtn.hoverColor = [NSColor colorWithWhite:1 alpha:0.14];
+        self.dockRecBtn.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
         self.dockRecBtn.frame = NSMakeRect(x, 6, 66, 26);
+        [self.dockRecBtn setNeedsDisplay:YES];
         x += 70;
     }
 
     if (qCount > 0 && !recording) {
         self.dockSendBtn.hidden = NO;
-        NSString *st = [NSString stringWithFormat:@"发送 (%lu)", (unsigned long)qCount];
-        self.dockSendBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:st
-                attributes:@{
-                    NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName : NSColor.whiteColor,
-                }];
-        self.dockSendBtn.frame = NSMakeRect(x, 6, 74, 26);
-        x += 78;
+        self.dockSendBtn.pillTitle = [NSString stringWithFormat:@"发送 (%lu)", (unsigned long)qCount];
+        self.dockSendBtn.frame = NSMakeRect(x, 6, 76, 26);
+        [self.dockSendBtn setNeedsDisplay:YES];
+        x += 80;
     } else {
         self.dockSendBtn.hidden = YES;
     }
 
-    self.dockCloseBtn.frame = NSMakeRect(x, 6, 24, 26);
-    x += 30;
+    self.dockCloseBtn.hidden = recording;
+    if (!recording) {
+        self.dockCloseBtn.frame = NSMakeRect(x, 6, 24, 26);
+        x += 30;
+    }
 
     NSRect frame = self.dockPanel.frame;
     CGFloat rightEdge = NSMaxX(frame);
@@ -750,8 +806,6 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
     if (app && ![app.bundleIdentifier isEqualToString:@"local.agentreview.desktop"]) {
         self.lastTargetApp = app;
-        if (![app.bundleIdentifier isEqualToString:self.snoozedBundleId])
-            self.snoozedBundleId = nil;
     }
     [self syncFloatingDock];
 }
@@ -770,10 +824,14 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
         self.lastTargetApp = front;
     NSRunningApplication *target = self.lastTargetApp ?: front;
 
-    BOOL mustShow = (self.recTask != nil) || (self.queue.count > 0);
-    BOOL autoShow = self.dockEnabled && isDockAllowedApp(target) &&
-                    ![target.bundleIdentifier isEqualToString:self.snoozedBundleId];
-    if (!mustShow && !autoShow) {
+    BOOL recording = self.recSession != nil;
+    BOOL hasQueue = self.queue.count > 0;
+    BOOL autoShow = self.dockEnabled && !self.dockDismissed && isDockAllowedApp(target);
+    if (!recording && !hasQueue && !autoShow) {
+        [self.dockPanel orderOut:nil];
+        return;
+    }
+    if (self.dockDismissed && !recording) {
         [self.dockPanel orderOut:nil];
         return;
     }
@@ -814,17 +872,21 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 }
 
 - (void)snoozeDock:(id)sender {
-    if (self.recTask) {
+    if (self.recSession) {
         [self stopRecording];
         return;
     }
-    self.snoozedBundleId = self.lastTargetApp.bundleIdentifier;
+    self.dockDismissed = YES;
     [self.dockPanel orderOut:nil];
 }
 
 - (void)toggleDockEnabled:(id)sender {
-    self.dockEnabled = !self.dockEnabled;
-    self.snoozedBundleId = nil;
+    if (self.dockDismissed) {
+        self.dockDismissed = NO;
+        self.dockEnabled = YES;
+    } else {
+        self.dockEnabled = !self.dockEnabled;
+    }
     [NSUserDefaults.standardUserDefaults setBool:self.dockEnabled forKey:@"ARDockEnabled"];
     [self refreshPermissionMenu];
     [self syncFloatingDock];
@@ -840,9 +902,9 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
     self.screenPermItem.title = hasScreen ? @"✓ 屏幕录制权限已开启" : @"⚠ 开启屏幕录制权限…";
     self.accessPermItem.title = hasAccess ? @"✓ 元素识别与路径定位已开启" : @"⚠ 开启元素识别权限（辅助功能）…";
     self.dockToggleItem.title =
-        self.dockEnabled ? @"✓ 自动显示窗口悬浮条" : @"显示窗口悬浮条";
+        (self.dockEnabled && !self.dockDismissed) ? @"✓ 自动显示窗口悬浮条" : @"显示窗口悬浮条";
     self.recordMenuItem.title =
-        self.recTask ? @"■ 停止当前录屏    ⌥⇧R" : @"选区录屏给 AI    ⌥⇧R";
+        self.recSession ? @"■ 停止当前录屏    ⌥⇧R" : @"选区录屏给 AI    ⌥⇧R";
     if (self.queue.count > 0) {
         self.queueSendItem.hidden = NO;
         self.queueSendItem.title = [NSString
@@ -855,7 +917,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 - (void)updateBadgeTitle {
     if (self.sending) {
         self.item.button.title = @" …";
-    } else if (self.recTask) {
+    } else if (self.recSession) {
         NSInteger elapsed = self.recStartDate ? (NSInteger)[[NSDate date] timeIntervalSinceDate:self.recStartDate] : 0;
         self.item.button.title = [NSString stringWithFormat:@" ● %@", formatDurationSec(elapsed)];
     } else if (self.queue.count > 0) {
@@ -951,7 +1013,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 
 - (void)quit:(id)sender {
     if (!self.busy && !self.sending) {
-        if (self.recTask)
+        if (self.recSession)
             [self stopRecording];
         [NSApp terminate:nil];
     }
@@ -1000,7 +1062,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 }
 
 - (void)capture:(id)sender {
-    if (self.busy || self.sending || self.recTask)
+    if (self.busy || self.sending || self.recSession)
         return;
     self.busy = YES;
     [self.dockPanel orderOut:nil];
@@ -1038,7 +1100,7 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 }
 
 - (void)toggleRecord:(id)sender {
-    if (self.recTask) {
+    if (self.recSession) {
         [self stopRecording];
         return;
     }
@@ -1056,26 +1118,39 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
         if (r.size.width >= 20 && r.size.height >= 20) {
             info[@"screen_rect"] =
                 @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
+            CGDirectDisplayID displayID =
+                info[@"_display_id"] ? (CGDirectDisplayID)[info[@"_display_id"] unsignedIntValue]
+                                     : CGMainDisplayID();
+            NSRect cropRect =
+                info[@"_crop_rect"] ? [info[@"_crop_rect"] rectValue] : NSZeroRect;
+            [info removeObjectForKey:@"_display_id"];
+            [info removeObjectForKey:@"_crop_rect"];
+
             NSString *path = [NSTemporaryDirectory()
                 stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
                                                    stringByAppendingString:@".mov"]];
-            NSTask *task = [NSTask new];
-            task.launchPath = @"/usr/sbin/screencapture";
-            task.arguments = @[
-                @"-v", @"-k", @"-V", @"60", @"-R",
-                [info[@"screen_rect"] componentsJoinedByString:@","], path
-            ];
-            if ([task launchAndReturnError:nil]) {
-                self.recTask = task;
+            AVCaptureSession *session = [AVCaptureSession new];
+            AVCaptureScreenInput *input =
+                [[AVCaptureScreenInput alloc] initWithDisplayID:displayID];
+            if (!NSIsEmptyRect(cropRect))
+                input.cropRect = NSRectToCGRect(cropRect);
+            input.capturesCursor = YES;
+            input.capturesMouseClicks = YES;
+            input.minFrameDuration = CMTimeMake(1, 20);
+            AVCaptureMovieFileOutput *output = [AVCaptureMovieFileOutput new];
+            output.maxRecordedDuration = CMTimeMakeWithSeconds(60, 1);
+
+            if (input && [session canAddInput:input] && [session canAddOutput:output]) {
+                [session addInput:input];
+                [session addOutput:output];
+                [session startRunning];
+                self.recSession = session;
+                self.recOutput = output;
                 self.recPath = path;
                 self.recInfo = info;
                 self.recStartDate = [NSDate date];
-                __weak Desk *weakSelf = self;
-                task.terminationHandler = ^(NSTask *t) {
-                  dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf recordingDidFinish];
-                  });
-                };
+                [output startRecordingToOutputFileURL:[NSURL fileURLWithPath:path]
+                                    recordingDelegate:self];
                 self.recTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                                  target:self
                                                                selector:@selector(tickRecording)
@@ -1099,35 +1174,72 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 }
 
 - (void)stopRecording {
-    if (!self.recTask)
+    if (!self.recSession)
         return;
     [self.recTimer invalidate];
     self.recTimer = nil;
-    if (self.recTask.isRunning)
-        kill(self.recTask.processIdentifier, SIGINT);
+    if (self.recOutput.isRecording) {
+        [self.recOutput stopRecording];
+    } else {
+        [self.recSession stopRunning];
+        self.recSession = nil;
+        self.recOutput = nil;
+        self.recPath = nil;
+        self.recInfo = nil;
+        self.recStartDate = nil;
+        [self updateBadgeTitle];
+        [self syncFloatingDock];
+    }
 }
 
-- (void)recordingDidFinish {
-    if (!self.recPath)
-        return;
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
+                        fromConnections:(NSArray<AVCaptureConnection *> *)connections
+                                  error:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self finishRecordingAtPath:outputFileURL.path error:error];
+    });
+}
+
+- (NSImage *)thumbnailForVideoAtPath:(NSString *)path {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(720, 480);
+    CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.15, 600)
+                                actualTime:NULL
+                                     error:nil];
+    if (!cg)
+        return nil;
+    NSImage *im = [[NSImage alloc] initWithCGImage:cg size:NSZeroSize];
+    CGImageRelease(cg);
+    return im;
+}
+
+- (void)finishRecordingAtPath:(NSString *)path error:(NSError *)error {
     [self.recTimer invalidate];
     self.recTimer = nil;
-    NSString *path = self.recPath;
+    [self.recSession stopRunning];
     NSMutableDictionary *info = self.recInfo ?: [NSMutableDictionary dictionary];
     NSInteger durMs =
         self.recStartDate
             ? (NSInteger)([[NSDate date] timeIntervalSinceDate:self.recStartDate] * 1000.0)
             : 0;
-    self.recTask = nil;
+    self.recSession = nil;
+    self.recOutput = nil;
     self.recPath = nil;
     self.recInfo = nil;
     self.recStartDate = nil;
     [self updateBadgeTitle];
 
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
-    if (!attrs || [attrs fileSize] < 1024) {
-        [fm removeItemAtPath:path error:nil];
+    NSDictionary *attrs = path ? [fm attributesOfItemAtPath:path error:nil] : nil;
+    BOOL hasVideo = attrs && [attrs fileSize] >= 1024;
+    if (!hasVideo) {
+        if (path)
+            [fm removeItemAtPath:path error:nil];
+        if (error)
+            alert(@"录屏未能保存", error.localizedDescription ?: @"请重试或检查屏幕录制权限。");
         [self syncFloatingDock];
         return;
     }
@@ -1138,37 +1250,163 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
 
     info[@"video_path"] = path;
     info[@"duration_ms"] = @(MAX(500, durMs));
-    NSAlert *a = [NSAlert new];
-    a.messageText = @"录屏已完成";
-    a.informativeText =
-        [NSString stringWithFormat:@"已录制 %@，可补充一句修改说明后发给 %@。",
-                                   formatDurationSec(durMs / 1000), self.label ?: @"AI"];
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 340, 28)];
-    field.placeholderString = @"例如：这个下拉菜单展开时有闪烁（可选）";
-    a.accessoryView = field;
-    a.window.initialFirstResponder = field;
-    [a addButtonWithTitle:[NSString stringWithFormat:@"发送给 %@", self.label ?: @"AI"]];
-    [a addButtonWithTitle:@"加入队列"];
-    [a addButtonWithTitle:@"丢弃"].keyEquivalent = @"\e";
-    NSModalResponse res = [a runModal];
-    if (res == NSAlertFirstButtonReturn || res == NSAlertSecondButtonReturn) {
-        info[@"text"] = [field.stringValue
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (res == NSAlertSecondButtonReturn) {
-            [self.queue addObject:info];
-            [self updateBadgeTitle];
-        } else {
-            NSMutableArray *batch = [self.queue mutableCopy];
-            [batch addObject:info];
-            [self.queue removeAllObjects];
-            [self dispatchItems:batch];
-        }
-    } else {
-        [fm removeItemAtPath:path error:nil];
-    }
+    NSImage *thumb = [self thumbnailForVideoAtPath:path];
+    [self composeRecording:thumb durationMs:MAX(500, durMs) info:info];
     self.busy = NO;
     [self updateBadgeTitle];
     [self syncFloatingDock];
+}
+
+- (void)composeRecording:(NSImage *)thumb
+              durationMs:(NSInteger)durMs
+                    info:(NSMutableDictionary *)info {
+    BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
+    if (self.target)
+        info[@"target"] = self.target;
+
+    NSString *appName = info[@"application"] ?: @"";
+    NSString *urlStr = info[@"url"] ?: @"";
+    NSString *winTitle = info[@"window"] ?: @"";
+    NSMutableArray *parts = [NSMutableArray array];
+    if (appName.length)
+        [parts addObject:appName];
+    if (urlStr.length)
+        [parts addObject:urlStr];
+    else if (winTitle.length)
+        [parts addObject:winTitle];
+    NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"屏幕选区录屏";
+
+    CGFloat W = 456, H = thumb ? 382 : 210;
+    ComposePanel *panel =
+        [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+                                        styleMask:NSWindowStyleMaskTitled |
+                                                  NSWindowStyleMaskFullSizeContentView
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.movableByWindowBackground = YES;
+    panel.level = NSFloatingWindowLevel;
+    panel.hasShadow = YES;
+
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.material = NSVisualEffectMaterialPopover;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+    panel.contentView = bg;
+
+    NSTextField *titleLabel = [NSTextField
+        labelWithString:[NSString stringWithFormat:@"录屏已完成 · %@",
+                                                   formatDurationSec(durMs / 1000)]];
+    titleLabel.frame = NSMakeRect(20, H - 42, 240, 22);
+    titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    titleLabel.textColor = NSColor.labelColor;
+    [bg addSubview:titleLabel];
+
+    NSString *agentTag = linked ? (self.label.length ? self.label : @"T3") : @"手动复制";
+    NSTextField *badge =
+        [NSTextField labelWithString:[NSString stringWithFormat:@"  %@  ", agentTag]];
+    badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    badge.textColor = linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
+    badge.wantsLayer = YES;
+    badge.layer.cornerRadius = 9;
+    badge.layer.backgroundColor =
+        [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.18].CGColor;
+    [badge sizeToFit];
+    CGFloat bw = MAX(56, badge.frame.size.width + 6);
+    badge.alignment = NSTextAlignmentCenter;
+    badge.frame = NSMakeRect(W - bw - 20, H - 39, bw, 20);
+    [bg addSubview:badge];
+
+    NSTextField *subLabel = [NSTextField labelWithString:contextLine];
+    subLabel.frame = NSMakeRect(20, H - 62, W - 40, 17);
+    subLabel.font = [NSFont systemFontOfSize:11.5];
+    subLabel.textColor = NSColor.secondaryLabelColor;
+    subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [bg addSubview:subLabel];
+
+    if (thumb) {
+        NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 110, W - 40, 198)];
+        previewFrame.wantsLayer = YES;
+        previewFrame.layer.cornerRadius = 10;
+        previewFrame.layer.borderWidth = 1.0;
+        previewFrame.layer.borderColor =
+            [NSColor.separatorColor colorWithAlphaComponent:0.5].CGColor;
+        previewFrame.layer.backgroundColor =
+            [NSColor.blackColor colorWithAlphaComponent:0.08].CGColor;
+        previewFrame.layer.masksToBounds = YES;
+        NSImageView *preview = [NSImageView imageViewWithImage:thumb];
+        preview.frame = NSMakeRect(8, 8, W - 56, 182);
+        preview.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [previewFrame addSubview:preview];
+        [bg addSubview:previewFrame];
+    }
+
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 58, W - 40, 34)];
+    field.bezelStyle = NSTextFieldRoundedBezel;
+    field.font = [NSFont systemFontOfSize:13.5];
+    field.placeholderString = @"补充一句修改说明（可选），回车直接发给 AI…";
+    field.target = self;
+    field.action = @selector(submitComposer:);
+    [bg addSubview:field];
+
+    NSUInteger queued = self.queue.count;
+    NSString *sendTitle =
+        linked
+            ? (queued > 0
+                   ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
+                   : [NSString stringWithFormat:@"发送到 %@", self.label ?: @"T3"])
+            : @"复制给 AI";
+
+    NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
+                                           target:self
+                                           action:@selector(submitComposer:)];
+    sendBtn.bezelStyle = NSBezelStyleRounded;
+    sendBtn.keyEquivalent = @"\r";
+    [sendBtn sizeToFit];
+    CGFloat sw = MAX(104, sendBtn.frame.size.width + 16);
+    sendBtn.frame = NSMakeRect(W - sw - 20, 15, sw, 28);
+    [bg addSubview:sendBtn];
+
+    NSButton *queueBtn = [NSButton buttonWithTitle:@"加入队列"
+                                            target:self
+                                            action:@selector(queueComposer:)];
+    queueBtn.bezelStyle = NSBezelStyleRounded;
+    [queueBtn sizeToFit];
+    CGFloat qw = MAX(78, queueBtn.frame.size.width + 12);
+    queueBtn.frame = NSMakeRect(W - sw - qw - 28, 15, qw, 28);
+    [bg addSubview:queueBtn];
+
+    NSButton *cancelBtn = [NSButton buttonWithTitle:@"丢弃"
+                                             target:self
+                                             action:@selector(cancelComposer:)];
+    cancelBtn.bezelStyle = NSBezelStyleRounded;
+    cancelBtn.keyEquivalent = @"\e";
+    cancelBtn.frame = NSMakeRect(20, 15, 64, 28);
+    [bg addSubview:cancelBtn];
+
+    panel.initialFirstResponder = field;
+    [panel center];
+    [panel makeKeyAndOrderFront:nil];
+    [panel makeFirstResponder:field];
+
+    NSModalResponse code = [NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
+    if (code == NSAlertSecondButtonReturn) {
+        [NSFileManager.defaultManager removeItemAtPath:info[@"video_path"] error:nil];
+        return;
+    }
+    info[@"text"] = [field.stringValue
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (code == NSAlertThirdButtonReturn) {
+        [self.queue addObject:info];
+        [self updateBadgeTitle];
+        return;
+    }
+    NSMutableArray *batch = [self.queue mutableCopy];
+    [batch addObject:info];
+    [self.queue removeAllObjects];
+    [self dispatchItems:batch];
 }
 
 - (NSRect)selectRegion {
@@ -1285,8 +1523,14 @@ static NSButton *makeDockButton(NSString *title, id target, SEL action, NSColor 
                 if (movedEnough) {
                     result = region([panel convertPointToScreen:start],
                                     [panel convertPointToScreen:end], primaryTop);
-                    if (info)
+                    if (info) {
                         info[@"kind"] = @"desktop_region";
+                        if (!allowHover) {
+                            if (screen.deviceDescription[@"NSScreenNumber"])
+                                info[@"_display_id"] = screen.deviceDescription[@"NSScreenNumber"];
+                            info[@"_crop_rect"] = [NSValue valueWithRect:shade.hole];
+                        }
+                    }
                 } else if (hovered) {
                     NSRect qr = NSIntegralRect([hovered[@"rect"] rectValue]);
                     result = qr;
