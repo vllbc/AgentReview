@@ -93,6 +93,14 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
             else:
                 assert flags == ["--resume", claude_sid]
             returned_sid = flags[1]
+        elif name == "pi":
+            assert flags[0] == "--session-id" and flags[1]
+            if turn > 1:
+                assert flags[1] == claude_sid
+            returned_sid = flags[1]
+        elif name == "agy":
+            assert flags == ["--prompt-interactive"]
+            returned_sid = None
         elif name == "codex":
             assert flags == ([] if turn == 1 else ["resume", "--last"])
             returned_sid = None
@@ -228,12 +236,18 @@ def test_desktop_multi_item_batch_and_ax_element(client, project):  # noqa: F811
 
 def test_choose_cancel_and_bind(project, monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
-    results = iter(["Claude Code", "", "Claude Code", str(project)])
+    from agentreview import discovery
 
-    def pick(*args, **kwargs):
-        return subprocess.CompletedProcess([], 0, stdout=next(results) + "\n")
-
-    monkeypatch.setattr(subprocess, "run", pick)
+    monkeypatch.setattr(
+        discovery,
+        "scan",
+        lambda: [{"id": "claude", "name": "Claude Code", "mode": "终端续接"}],
+    )
+    monkeypatch.setattr(discovery, "recent", lambda *a: [])
+    results = iter([2, 0, 2, 0, 0])
+    folders = iter([None, str(project)])
+    monkeypatch.setattr(agents, "pick", lambda *a: next(results))
+    monkeypatch.setattr(agents, "pick_folder_gui", lambda: next(folders))
     assert agents.choose(True) is None
     assert agents.settings() == {"agent": "auto"}
     assert agents.choose(True) == agents.settings()

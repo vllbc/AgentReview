@@ -30,7 +30,9 @@ def _sanitize_element(raw):
             out[k] = v.strip()[:200]
     classes = raw.get("dom_classes")
     if isinstance(classes, list):
-        clean_cls = [c.strip()[:60] for c in classes if isinstance(c, str) and c.strip()]
+        clean_cls = [
+            c.strip()[:60] for c in classes if isinstance(c, str) and c.strip()
+        ]
         if clean_cls:
             out["dom_classes"] = clean_cls[:8]
     return out or None
@@ -69,7 +71,11 @@ def _attach_recording(rid: str, entry: dict):
                     check=False,
                     timeout=30,
                 )
-                if conv.returncode == 0 and mp4_out.is_file() and mp4_out.stat().st_size > 512:
+                if (
+                    conv.returncode == 0
+                    and mp4_out.is_file()
+                    and mp4_out.stat().st_size > 512
+                ):
                     video_path = mp4_out
                     mime = "video/mp4"
                 subprocess.run(
@@ -126,7 +132,9 @@ def _attach_recording(rid: str, entry: dict):
             add_recording(
                 rid,
                 file=UploadFile(
-                    filename="recording.mp4" if mime == "video/mp4" else "recording.mov",
+                    filename="recording.mp4"
+                    if mime == "video/mp4"
+                    else "recording.mov",
                     file=io.BytesIO(video_bytes),
                     headers={"content-type": mime},
                 ),
@@ -146,11 +154,13 @@ def send(data, tid):
     if not entries:
         raise ValueError("没有待提交的批注")
 
+    # The native queue may outlive the destination selected in the menu.
+    # Never silently send a mixed batch to the last selected conversation.
+    if any("target" in e and (e["target"] or None) != tid for e in entries):
+        tid = None
     apps = [e.get("application") for e in entries if e.get("application")]
     unique_apps = list(dict.fromkeys(apps))
-    session_name = (
-        f"Desktop · {unique_apps[0]}" if len(unique_apps) == 1 else "Desktop"
-    )
+    session_name = f"Desktop · {unique_apps[0]}" if len(unique_apps) == 1 else "Desktop"
     rid = live.create_session(session_name, tid, "desktop")
 
     for entry in entries:
@@ -347,9 +357,7 @@ def build(app_dir: Path | None = None, *, force: bool = False):
         )
         lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         if Path(lsreg).is_file():
-            subprocess.run(
-                [lsreg, "-f", str(bundle)], check=False, capture_output=True
-            )
+            subprocess.run([lsreg, "-f", str(bundle)], check=False, capture_output=True)
     return binary
 
 
@@ -462,9 +470,7 @@ def build_dmg(output: Path | None = None) -> dict:
 def _lock_held() -> bool:
     import fcntl
 
-    lock_path = (
-        Path.home() / "Library/Application Support/AgentReview/desktop.lock"
-    )
+    lock_path = Path.home() / "Library/Application Support/AgentReview/desktop.lock"
     if not lock_path.exists():
         return False
     fd = os.open(lock_path, os.O_RDWR)
@@ -493,7 +499,7 @@ def launch(local=False, check=False):
     tid = agents.resolve(local)
     agents.check(tid)
     env["AR_TARGET"] = tid or ""
-    env["AR_LABEL"] = agents.label(tid)
+    env["AR_LABEL"] = agents.desktop_label(tid)
     if local:
         env["AR_MANUAL_ONLY"] = "1"
     elif not (agents.home() / "agent.json").exists():
@@ -525,7 +531,7 @@ def launch(local=False, check=False):
                 return {
                     "pid": pid,
                     "app": str(bundle),
-                    "agent": agents.label(tid),
+                    "agent": agents.desktop_label(tid),
                     "linked": bool(tid),
                     "shortcut": "⌥⇧A",
                 }
@@ -543,7 +549,9 @@ if __name__ == "__main__":
             if cfg:
                 target = agents.resolve(cfg=cfg)
                 print(
-                    json.dumps({"target": target or "", "label": agents.label(target)})
+                    json.dumps(
+                        {"target": target or "", "label": agents.desktop_label(target)}
+                    )
                 )
             else:
                 print("{}")
@@ -558,7 +566,7 @@ if __name__ == "__main__":
                 json.dumps(
                     {
                         "target": tid or "",
-                        "label": agents.label(tid),
+                        "label": agents.desktop_label(tid),
                         "first_run": not (agents.home() / "agent.json").exists(),
                     }
                 )

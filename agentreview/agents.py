@@ -16,10 +16,16 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 
-from . import messages, t3
+from . import discovery, messages, t3
 from .install import _executable_path, atomic_write
 
-CLIENTS = {"codex": "Codex", "claude": "Claude Code", "gemini": "Gemini CLI"}
+CLIENTS = {
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+    "pi": "Pi",
+    "agy": "Antigravity CLI",
+}
 LABELS = {
     "auto": "自动（当前 T3 会话，否则复制）",
     "t3": "T3 Code · 启动时的会话",
@@ -118,6 +124,15 @@ def installed(name):
         str(Path.home() / ".local/bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
+        str(Path.home() / ".cargo/bin"),
+        str(Path.home() / ".bun/bin"),
+        str(Path.home() / ".opencode/bin"),
+        *(
+            str(p)
+            for p in sorted(
+                (Path.home() / ".nvm/versions/node").glob("*/bin"), reverse=True
+            )
+        ),
     ):
         binary = shutil.which(name, path=folder)
         if binary and Path(binary).is_absolute():
@@ -157,6 +172,11 @@ def configure(
     session_id=None,
     reset=False,
 ):
+    if session_id and (
+        str(session_id).strip().startswith("-")
+        or any(ord(c) < 32 for c in str(session_id))
+    ):
+        raise ValueError("无效的会话 ID")
     if name not in LABELS:
         raise ValueError("未知 Agent")
     cfg = {"agent": name}
@@ -172,7 +192,10 @@ def configure(
             cfg["session_id"] = str(session_id).strip()
         validate(cfg)
     elif name == "t3":
-        t3.inspect_thread(os.getenv("T3CODE_THREAD_ID", ""))
+        tid = session_id or os.getenv("T3CODE_THREAD_ID", "")
+        t3.inspect_thread(tid)
+        if session_id:
+            cfg["session_id"] = tid
     home().mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write(home() / "agent.json", json.dumps(cfg, ensure_ascii=False))
     if reset and name in CLIENTS:
@@ -196,6 +219,81 @@ def pick_folder_gui() -> str | None:
     return out or None
 
 
+def pick(title, labels):
+    # Keep local conversation titles out of process arguments and script source.
+    script = """on run args
+set names to paragraphs of (read (POSIX file (item 1 of args)) as «class utf8»)
+set picked to choose from list names with title "AgentReview" with prompt (item 2 of args) OK button name "选择" cancel button name "取消"
+if picked is false then return ""
+return item 1 of picked
+end run"""
+    labels = [" ".join(item.splitlines()) for item in labels]
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+        f.write("\n".join(labels))
+        f.flush()
+        answer = subprocess.run(
+            ["/usr/bin/osascript", "-e", script, "--", f.name, title],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.rstrip("\n")
+    return labels.index(answer) if answer else None
+
+
+def choose_receiver():
+    rows = discovery.scan()
+    options = [("auto", LABELS["auto"])]
+    if os.getenv("T3CODE_THREAD_ID"):
+        options.append(("current", "当前 T3 对话"))
+    for row in rows:
+        key = row["id"]
+        if row["mode"] != "复制":
+            options.append((key, row["name"] + " · " + row["mode"]))
+    copies = "、".join(row["name"] for row in rows if row["mode"] == "复制")
+    options.append(("manual", "复制给其他 AI" + (" · " + copies if copies else "")))
+    index = pick("把批注交给谁？", [label for _, label in options])
+    if index is None:
+        return None
+    name = options[index][0]
+    if name in ("manual", "auto", "current"):
+        return configure("t3" if name == "current" else name)
+    folder = None
+    while True:
+        rows = discovery.recent(name, folder)
+        labels = ["选择项目目录…"] if not folder else []
+        if folder and name != "t3":
+            labels.append("在此项目中启动 · " + str(folder))
+        if not rows and folder and name == "t3":
+            raise ValueError("此项目中没有可用的 T3 对话")
+        for n, row in enumerate(rows, 1):
+            prefix = "" if name == "agy" else Path(row["project"]).name + " · "
+            labels.append(f"{n}. {prefix}{row['title'][:32]}  ·  {row['id'][-8:]}")
+        index = pick(
+            "选择已有对话，或指定可信项目目录"
+            if name != "agy"
+            else "选择 Antigravity 对话，下一步确认工作目录",
+            labels,
+        )
+        if index is None:
+            return None
+        if index == 0:
+            if folder:
+                return configure(name, folder)
+            folder = pick_folder_gui()
+            if not folder:
+                return None
+            continue
+        row = rows[index - 1]
+        project = row["project"]
+        if name == "agy" and not folder:
+            project = pick_folder_gui()
+            if not project:
+                return None
+        if name != "t3" and pick("确认允许 Agent 在此目录工作", [str(project)]) is None:
+            return None
+        return configure(name, project, session_id=row["id"])
+
+
 def choose(gui=False):
     options = [
         "auto",
@@ -204,34 +302,7 @@ def choose(gui=False):
         "manual",
     ]
     if gui and sys.platform == "darwin":
-        script = """on run choices
-set picked to choose from list choices with title "AgentReview" with prompt "选择默认接收者。独立 CLI 会在同一项目内持续同一个会话。" OK button name "下一步" cancel button name "取消"
-if picked is false then return ""
-return item 1 of picked
-end run"""
-
-        def ask(code, *args):
-            return subprocess.run(
-                ["/usr/bin/osascript", "-e", code, "--", *args],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.rstrip("\n")
-
-        names = [LABELS[k] for k in options]
-        choice = ask(script, *names)
-        if not choice:
-            return None
-        name = options[names.index(choice)]
-        project = (
-            ask(
-                'try\nreturn POSIX path of (choose folder with prompt "选择允许 Agent 工作的可信项目目录")\non error number -128\nreturn ""\nend try'
-            )
-            if name in CLIENTS
-            else None
-        )
-        if project == "":
-            return None
+        return choose_receiver()
     else:
         if not sys.stdin.isatty():
             raise ValueError(
@@ -257,7 +328,9 @@ def resolve(local=False, cfg=None):
         return json.dumps(cfg, sort_keys=True)
     if name == "manual":
         return None
-    tid = os.getenv("T3CODE_THREAD_ID")
+    tid = (cfg.get("session_id") if name == "t3" else None) or os.getenv(
+        "T3CODE_THREAD_ID"
+    )
     if tid and tid.startswith("{"):
         raise ValueError("无效的 T3 会话")
     if name == "t3" and not tid:
@@ -273,6 +346,13 @@ def label(target):
     if not target:
         return LABELS["manual"]
     return CLIENTS[json.loads(target)["agent"]] if is_cli(target) else "T3"
+
+
+def desktop_label(target):
+    if not target:
+        return label(target)
+    sid = json.loads(target).get("session_id") if is_cli(target) else target
+    return label(target) + (f" · {sid[-6:]}" if sid else "")
 
 
 def check(target):
@@ -306,7 +386,27 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
             return [binary, "resume", "--last", prompt]
         return [binary, prompt]
 
+    if agent == "pi":
+        return [binary, "--session-id", sid, prompt]
+    if agent == "agy":
+        if cfg.get("session_id"):
+            return [
+                binary,
+                "--conversation",
+                cfg["session_id"],
+                "--prompt-interactive",
+                prompt,
+            ]
+        return [binary, "--prompt-interactive", prompt]
     if agent == "gemini":
+        if cfg.get("session_id"):
+            return [
+                binary,
+                "--resume",
+                cfg["session_id"],
+                "--prompt-interactive",
+                prompt,
+            ]
         if turns > 0:
             return [binary, "--resume", "latest", "--prompt-interactive", prompt]
         return [binary, "--prompt-interactive", prompt]
@@ -319,7 +419,7 @@ def _try_codex_queue(cfg: dict, prompt: str) -> bool:
     thread_ref = cfg.get("session_id")
     if cfg.get("agent") != "codex" or not thread_ref:
         return False
-    with suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError):
         res = subprocess.run(
             [
                 cfg["binary"],
@@ -364,6 +464,11 @@ def launch_terminal(cfg, prompt):
             path = Path(f.name)
             f.write('#!/bin/sh\nset -eu\nrm -f "$0"\n')
             f.write("cd " + shlex.quote(project) + "\n")
+            f.write(
+                "export PATH="
+                + shlex.quote(str(Path(cfg["binary"]).parent))
+                + ':"$PATH"\n'
+            )
             f.write(
                 "exec "
                 + shlex.join(

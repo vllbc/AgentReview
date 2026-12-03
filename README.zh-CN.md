@@ -73,14 +73,13 @@ uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
 
 **想边演示边提意见？** 点 **录制**，翻页、滚动或圈画，再点 **完成录制**。回放并填写说明，点 **加入待发列表**，然后按第 3 步提交。可选的 **语音解说** 使用浏览器语音识别，敏感内容建议改用文字。
 
-## Mac 桌面批注（原型）
+## Mac 桌面批注
 
-在希望接收反馈的 T3 会话里让 AI 执行 `agentreview desktop`。首次运行需要 Apple 命令行开发工具。菜单栏出现 **AR** 后，在预览、PowerPoint 或其他应用中按 **⌥⇧A**，拖出矩形，检查截图和文件线索，写下意见再发送。Esc 或右键取消。只框选鼠标所在的屏幕。每次发送生成一条独立反馈，修改结果在对话里交付。
+1. 打开 AgentReview，在菜单栏选择 **接收批注…**。每次打开会重新检测本机已知的命令行工具和 Mac 应用。选择接收者，再选择已有对话。核对项目目录和对话编号末尾，只有信任该目录时才确认。
+2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。写下意见，直接发送或加入队列。建议先发完队列再切换接收者。混合目标的批次会改为复制指令。
+3. 在所选对话或打开的终端中查看结果。无需打开网页工作台。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
-- 首次框选需在系统设置的隐私与安全性中允许屏幕录制，退出 AR 后重新启动。也可以按 **⇧⌃⌘4** 把选区截图存到剪贴板，再选 **AR → 从剪贴板批注**，此时请在意见里说明文件。
-- **AR → 授权文件定位** 可选。辅助功能权限允许读取前台窗口标题和应用公开的文档路径。它们可能和选区不一致。请在发送前检查，截图不会自动脱敏。
-- 发送目标是启动时绑定的会话。换会话前先退出 AR。使用 `agentreview desktop --local` 或无 T3 会话时，复制指令给同一台机器上的 AI。截图与批注存入本地审阅库。用 `agentreview desktop --check` 检查权限。
-- 桌面模式只提供截图和线索。需要精确定位幻灯片元素、选择网页 DOM 或录屏时，请继续使用文档或网页模式。
+会话列表仅在本机生成，最多显示 60 条。Codex 读取本地索引，Claude Code 和 Pi 读取会话文件中的元数据，T3 与 Antigravity 使用各自的列表命令。标题和路径可能敏感。未安装 CLI、记录格式不兼容或没有可用对话时，可以选择目录或复制指令。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话。
 
 ## 动态网页批注（实验功能）
 
@@ -122,14 +121,14 @@ agentreview init --agent auto                              # 在 T3 里回传原
 agentreview init --show                                    # 查看当前绑定与已安装 CLI
 ```
 
-- **T3 Code**：直接把批注发回启动时的原会话。
-- **Codex / Claude Code / Gemini CLI**：每批提交会在你指定的信任项目目录中新开一个交互终端会话，保留正常的登录与权限确认流程。
+- **T3 Code**：可以选择启动时的会话或指定项目中的已有对话。
+- **Codex** 优先向指定会话排队。**Claude Code、Pi、Antigravity CLI** 在终端续接所选对话。Gemini CLI 可手动指定会话 ID。只选目录时，Codex 和 Gemini 可能续接最近对话，Antigravity 会开启新对话。
 - **手动复制（`manual`）**：生成可直接粘贴给任意本地 AI 的指令。
 - 每份审阅都会记住创建时绑定的接收者与项目目录，之后更改默认设置不会影响旧审阅。
 
 ## 接入编程助手
 
-T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后可自动通知原会话。Claude Code、Codex、Cursor 和 Gemini CLI 既可以通过 `agentreview install` 注册 MCP/Skill，也可以用 `agentreview init` 绑定为默认接收者。用 `agentreview install --dry-run` 预览配置变更。
+T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后可自动通知原会话。Claude Code、Codex、Cursor 和 Gemini CLI 可通过 `agentreview install` 注册 MCP/Skill。Cursor 使用复制或 MCP。用 `agentreview install --dry-run` 预览配置变更。
 
 | MCP 工具 | 命令行 |
 | --- | --- |

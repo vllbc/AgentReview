@@ -573,6 +573,8 @@
       { id: 'claude', name: 'Claude Code', desc: '同一项目自动用 --resume 延续对话', cli: true },
       { id: 'codex', name: 'Codex CLI', desc: '同一项目自动 resume --last 或队列续发', cli: true },
       { id: 'gemini', name: 'Gemini CLI', desc: '同一项目自动 --resume latest 续接', cli: true },
+      { id: 'pi', name: 'Pi', desc: '按会话 ID 续接', cli: true },
+      { id: 'agy', name: 'Antigravity CLI', desc: '指定对话 ID 续接，否则开启新对话', cli: true },
       { id: 'auto', name: '自动适配', desc: 'T3 会话内自动回传，其他环境复制指令', cli: false },
       { id: 'manual', name: '手动复制', desc: '不唤起终端，生成安全指令手动粘贴', cli: false },
     ];
@@ -617,7 +619,7 @@
       el.agentOptionsGrid.appendChild(btn);
     }
 
-    const isCliSelected = ['claude', 'codex', 'gemini'].includes(store.selectedAgentDraft);
+    const isCliSelected = ['claude', 'codex', 'gemini', 'pi', 'agy'].includes(store.selectedAgentDraft);
     el.agentCliFields.hidden = !isCliSelected;
     el.agentPickFolderBtn.hidden = !data.can_pick_folder;
 
@@ -686,7 +688,7 @@
     e.preventDefault();
     setAgentModalError('');
     const agent = store.selectedAgentDraft;
-    const isCli = ['claude', 'codex', 'gemini'].includes(agent);
+    const isCli = ['claude', 'codex', 'gemini', 'pi', 'agy'].includes(agent);
     const project = el.agentProjectInput.value.trim();
     const sessionId = el.agentSessionInput.value.trim();
 

@@ -250,6 +250,11 @@ def mcp_server():
 def main():
     p = argparse.ArgumentParser()
     cmd = p.add_subparsers(required=True, dest="cmd")
+    scan = cmd.add_parser(
+        "agents", help="List local receivers or their recent conversations"
+    )
+    scan.add_argument("--sessions", choices=["codex", "claude", "pi", "agy", "t3"])
+    scan.add_argument("--project")
     init = cmd.add_parser("init", help="Choose the default agent")
     init.add_argument("--agent", choices=agents.LABELS)
     init.add_argument("--project")
@@ -302,6 +307,16 @@ def main():
     if a.cmd == "mcp":
         return mcp_server()
     try:
+        if a.cmd == "agents":
+            from . import discovery
+
+            result = (
+                discovery.recent(a.sessions, a.project)
+                if a.sessions
+                else discovery.scan()
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         if a.cmd == "init":
             if a.show:
                 cfg = agents.settings()

@@ -68,14 +68,13 @@ The video shows a real PowerPoint selection and refresh. A deterministic script 
 
 For a walkthrough, choose **录制** (Record), point or draw, then click **完成录制** (Finish). Review the clip, add a note, and click **加入待发列表** (Add to queue) before sending.
 
-## macOS desktop annotations (prototype)
+## macOS desktop annotations
 
-Ask your agent to run `agentreview desktop` in the receiving T3 thread. The first build uses Apple's Command Line Tools. With **AR** in the menu bar, press **Option+Shift+A** in any app, drag on the display under the pointer, check the preview and context, then write and send a note. Esc or right-click cancels. Every send creates a separate review. The agent returns the result in chat.
+1. Open AgentReview and choose **接收批注…** in its menu bar. It checks known CLI and Mac application locations on demand. Select a receiver and an existing conversation. Check the project directory and ID suffix before confirming.
+2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Send immediately or queue notes. Finish a batch before switching receivers. Mixed destinations fall back to a copied prompt.
+3. Check the selected chat or terminal for the result. The web dashboard is optional. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
 
-- Allow Screen Recording and restart AR, or use **Control+Shift+Command+4** and **AR → 从剪贴板批注** to annotate a clipboard image. Identify the file in your note for clipboard captures.
-- **AR → 授权文件定位** optionally enables Accessibility for the front window title and document path when available. These hints may differ from the selected window. Check them before sending. Screenshots are not redacted.
-- Quit AR before switching threads. With `--local` or outside T3, paste the copied prompt into an agent on the same machine. Screenshots and notes are stored in the local review database. Check permissions with `agentreview desktop --check`.
-- Keep using document and web modes for slide structure, DOM selection or recording. Desktop feedback contains pixels and context only.
+The local picker lists up to 60 conversations using the Codex index, metadata in Claude Code and Pi session files, and the T3 and Antigravity CLI lists. Titles and paths may be sensitive. Missing tools and incompatible history formats can limit discovery. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations.
 
 ## Live web apps (experimental)
 
@@ -116,15 +115,15 @@ agentreview init --agent auto                              # T3 thread if presen
 agentreview init --show                                    # inspect current binding
 ```
 
-- **T3 Code** sends submitted batches back into the originating thread.
-- **Codex, Claude Code, and Gemini CLI** open a new interactive terminal session in the trusted project directory you chose so normal login and approval prompts still apply.
+- **T3 Code** can target the original thread or a selected project thread.
+- **Codex** tries to queue into the selected thread. **Claude Code, Pi and Antigravity CLI** resume the chosen conversation in a terminal. Gemini CLI accepts an explicit session ID. With a folder alone, Codex and Gemini may resume the latest conversation and Antigravity starts a new one.
 - **Manual (`manual`)** copies a ready-to-paste prompt for any local agent.
 - Each review remembers the agent bound when it was created, so changing the default later never reroutes an older review.
 
 ## One protocol, flexible delivery
 
 - **T3 Code** uses `agentreview present FILE` in the originating shell. A valid thread binding lets the viewer notify that conversation. Never guess a thread ID.
-- **Claude Code, Codex, Cursor and Gemini CLI** have installer targets (`agentreview install --dry-run`) and can also be bound as the default receiver via `agentreview init`. For other local stdio MCP hosts, use the printed command and args.
+- **Claude Code, Codex, Cursor and Gemini CLI** have installer targets (`agentreview install --dry-run`) with Cursor using MCP or manual copy. For other local stdio MCP hosts, use the printed command and args.
 - **Manual / unlinked sessions** show the URL before waiting. If the agent stops waiting, click **复制给 AI** after submission and paste into the conversation. No background access to another host's chat is required.
 
 | MCP | CLI |
