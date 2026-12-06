@@ -198,6 +198,15 @@ def mcp_server():
     m = FastMCP("AgentReview")
 
     @m.tool()
+    def review_listen(
+        name: str, wait_seconds: int = 45, receiver: str | None = None
+    ) -> dict[str, Any]:
+        """Wait in this exact conversation for one batch. Pick Online + name in the Mac menu. Pass the returned receiver to wait again. No auto-resend on timeout."""
+        from .inbox import listen
+
+        return listen(name, wait_seconds, receiver)
+
+    @m.tool()
     def review_present(path: str) -> dict[str, Any]:
         """Open local slides, documents, HTML or images. Show url. The configured agent receives submitted feedback. If linked=false, wait with review_get_feedback(id, wait_seconds=45); resume by id after timeout."""
         return present(path)
@@ -250,6 +259,12 @@ def mcp_server():
 def main():
     p = argparse.ArgumentParser()
     cmd = p.add_subparsers(required=True, dest="cmd")
+    listener = cmd.add_parser(
+        "listen", help="Receive the next annotation in this conversation"
+    )
+    listener.add_argument("--name", required=True)
+    listener.add_argument("--receiver")
+    listener.add_argument("--wait", type=int, default=120)
     scan = cmd.add_parser(
         "agents", help="List local receivers or their recent conversations"
     )
@@ -307,6 +322,11 @@ def main():
     if a.cmd == "mcp":
         return mcp_server()
     try:
+        if a.cmd == "listen":
+            from .inbox import listen
+
+            print(json.dumps(listen(a.name, a.wait, a.receiver), ensure_ascii=False))
+            return
         if a.cmd == "agents":
             from . import discovery
 

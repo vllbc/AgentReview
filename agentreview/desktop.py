@@ -42,111 +42,103 @@ def _attach_recording(rid: str, entry: dict):
     src = Path(entry["video_path"])
     if not src.is_file():
         raise ValueError("录制文件不存在")
-    try:
-        video_path = src
-        mime = "video/quicktime"
-        keyframes_bytes: list[bytes] = []
-        ffmpeg = shutil.which("ffmpeg")
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            if ffmpeg:
-                mp4_out = tmp_dir / "clip.mp4"
-                conv = subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-i",
-                        str(src),
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-movflags",
-                        "+faststart",
-                        str(mp4_out),
-                    ],
-                    capture_output=True,
-                    check=False,
-                    timeout=30,
-                )
-                if (
-                    conv.returncode == 0
-                    and mp4_out.is_file()
-                    and mp4_out.stat().st_size > 512
-                ):
-                    video_path = mp4_out
-                    mime = "video/mp4"
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-i",
-                        str(video_path),
-                        "-vf",
-                        "fps=1,scale='min(1280,iw)':-2",
-                        "-frames:v",
-                        "4",
-                        str(tmp_dir / "kf-%02d.png"),
-                    ],
-                    capture_output=True,
-                    check=False,
-                    timeout=20,
-                )
-                for kf in sorted(tmp_dir.glob("kf-*.png"))[:4]:
-                    keyframes_bytes.append(kf.read_bytes())
-
-            video_bytes = video_path.read_bytes()
-            if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
-                raise ValueError("录制文件过大或为空")
-
-            # Ensure the review has at least 1 page thumbnail so it renders cleanly in Web UI
-            page_num = 1
-            with db(True) as con:
-                s = get(con, rid)
-                if s["versions"][0]["pages"] == 0 and keyframes_bytes:
-                    s["versions"][0]["pages"] = 1
-                    con.execute(
-                        "INSERT INTO images VALUES(?,?,?,?)",
-                        (rid, 1, 1, keyframes_bytes[0]),
-                    )
-                    save(con, s)
-                page_num = max(1, s["versions"][0]["pages"])
-
-            kf_uploads = [
-                UploadFile(filename=f"kf-{i}.png", file=io.BytesIO(kb))
-                for i, kb in enumerate(keyframes_bytes)
-            ]
-            note_parts = []
-            if entry.get("application"):
-                note_parts.append(f"[{entry['application']}]")
-            if entry.get("url"):
-                note_parts.append(entry["url"])
-            elif entry.get("window"):
-                note_parts.append(entry["window"])
-            user_note = (entry.get("text") or "").strip()
-            if user_note:
-                note_parts.append(user_note)
-            note = " ".join(note_parts)[:4000]
-            add_recording(
-                rid,
-                file=UploadFile(
-                    filename="recording.mp4"
-                    if mime == "video/mp4"
-                    else "recording.mov",
-                    file=io.BytesIO(video_bytes),
-                    headers={"content-type": mime},
-                ),
-                version=1,
-                page=page_num,
-                duration_ms=int(entry.get("duration_ms") or 0),
-                note=note,
-                transcript="",
-                keyframes=kf_uploads,
+    video_path = src
+    mime = "video/quicktime"
+    keyframes_bytes: list[bytes] = []
+    ffmpeg = shutil.which("ffmpeg")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        if ffmpeg:
+            mp4_out = tmp_dir / "clip.mp4"
+            conv = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    str(mp4_out),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=30,
             )
-    finally:
-        src.unlink(missing_ok=True)
+            if (
+                conv.returncode == 0
+                and mp4_out.is_file()
+                and mp4_out.stat().st_size > 512
+            ):
+                video_path = mp4_out
+                mime = "video/mp4"
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    "fps=1,scale='min(1280,iw)':-2",
+                    "-frames:v",
+                    "4",
+                    str(tmp_dir / "kf-%02d.png"),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            for kf in sorted(tmp_dir.glob("kf-*.png"))[:4]:
+                keyframes_bytes.append(kf.read_bytes())
+        video_bytes = video_path.read_bytes()
+        if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
+            raise ValueError("录制文件过大或为空")
+        # Ensure the review has at least 1 page thumbnail so it renders cleanly in Web UI
+        page_num = 1
+        with db(True) as con:
+            s = get(con, rid)
+            if s["versions"][0]["pages"] == 0 and keyframes_bytes:
+                s["versions"][0]["pages"] = 1
+                con.execute(
+                    "INSERT INTO images VALUES(?,?,?,?)",
+                    (rid, 1, 1, keyframes_bytes[0]),
+                )
+                save(con, s)
+            page_num = max(1, s["versions"][0]["pages"])
+        kf_uploads = [
+            UploadFile(filename=f"kf-{i}.png", file=io.BytesIO(kb))
+            for i, kb in enumerate(keyframes_bytes)
+        ]
+        note_parts = []
+        if entry.get("application"):
+            note_parts.append(f"[{entry['application']}]")
+        if entry.get("url"):
+            note_parts.append(entry["url"])
+        elif entry.get("window"):
+            note_parts.append(entry["window"])
+        user_note = (entry.get("text") or "").strip()
+        if user_note:
+            note_parts.append(user_note)
+        note = " ".join(note_parts)[:4000]
+        add_recording(
+            rid,
+            file=UploadFile(
+                filename="recording.mp4" if mime == "video/mp4" else "recording.mov",
+                file=io.BytesIO(video_bytes),
+                headers={"content-type": mime},
+            ),
+            version=1,
+            page=page_num,
+            duration_ms=int(entry.get("duration_ms") or 0),
+            note=note,
+            transcript="",
+            keyframes=kf_uploads,
+        )
 
 
 def send(data, tid):
@@ -196,6 +188,9 @@ def send(data, tid):
         live.annotate(rid, item, text, clean.getvalue())
 
     state = submit(rid, Submission(version=1, notify=bool(tid)))
+    for entry in entries:
+        if entry.get("video_path"):
+            Path(entry["video_path"]).unlink(missing_ok=True)
     return {
         "id": rid,
         "count": len(entries),
@@ -572,8 +567,24 @@ if __name__ == "__main__":
                 )
             )
         elif data.get("reset_session"):
-            sess = agents.reset_session()
-            print(json.dumps({"reset": True, "session": sess}))
+            current = data.get("target")
+            if (
+                not agents.is_cli(current)
+                or json.loads(current).get("agent") not in agents.CLIENTS
+            ):
+                raise ValueError("请在接收端开启新对话，再从菜单选择该对话。")
+            previous = json.loads(current)
+            cfg = agents.configure(previous["agent"], previous["project"], reset=True)
+            target = agents.resolve(cfg=cfg)
+            print(
+                json.dumps(
+                    {
+                        "reset": True,
+                        "target": target,
+                        "label": agents.desktop_label(target),
+                    }
+                )
+            )
         else:
             ensure_server()
             print(

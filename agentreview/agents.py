@@ -73,7 +73,8 @@ def _save_sessions(data: dict):
 
 
 def session_key(cfg: dict) -> str:
-    return f"{cfg['agent']}:{cfg.get('project', '')}"
+    key = f"{cfg['agent']}:{cfg.get('project', '')}"
+    return key + (":" + cfg["session_id"] if cfg.get("session_id") else "")
 
 
 def get_session(cfg: dict) -> dict:
@@ -241,6 +242,9 @@ end run"""
 
 
 def choose_receiver():
+    from . import inbox
+
+    online = inbox.available()
     rows = discovery.scan()
     options = [("auto", LABELS["auto"])]
     if os.getenv("T3CODE_THREAD_ID"):
@@ -251,10 +255,19 @@ def choose_receiver():
             options.append((key, row["name"] + " · " + row["mode"]))
     copies = "、".join(row["name"] for row in rows if row["mode"] == "复制")
     options.append(("manual", "复制给其他 AI" + (" · " + copies if copies else "")))
+    for receiver in online:
+        options.append(
+            (
+                receiver,
+                "在线 · " + receiver["name"] + " · " + receiver["session_id"][-6:],
+            )
+        )
     index = pick("把批注交给谁？", [label for _, label in options])
     if index is None:
         return None
     name = options[index][0]
+    if isinstance(name, dict):
+        return name
     if name in ("manual", "auto", "current"):
         return configure("t3" if name == "current" else name)
     folder = None
@@ -323,6 +336,8 @@ def resolve(local=False, cfg=None):
         return None
     cfg = cfg or settings()
     name = cfg["agent"]
+    if name == "inbox":
+        return json.dumps(cfg, sort_keys=True)
     if name in CLIENTS:
         validate(cfg)
         return json.dumps(cfg, sort_keys=True)
@@ -345,7 +360,10 @@ def is_cli(target):
 def label(target):
     if not target:
         return LABELS["manual"]
-    return CLIENTS[json.loads(target)["agent"]] if is_cli(target) else "T3"
+    if not is_cli(target):
+        return "T3"
+    cfg = json.loads(target)
+    return cfg["name"] if cfg["agent"] == "inbox" else CLIENTS[cfg["agent"]]
 
 
 def desktop_label(target):
@@ -357,7 +375,9 @@ def desktop_label(target):
 
 def check(target):
     if is_cli(target):
-        validate(json.loads(target))
+        cfg = json.loads(target)
+        if cfg["agent"] != "inbox":
+            validate(cfg)
     elif target:
         t3.inspect_thread(target)
 
@@ -383,7 +403,7 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
         if cfg.get("session_id"):
             return [binary, "resume", cfg["session_id"], prompt]
         if turns > 0:
-            return [binary, "resume", "--last", prompt]
+            raise ValueError("请先选择具体的 Codex 对话")
         return [binary, prompt]
 
     if agent == "pi":
@@ -397,6 +417,8 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
                 "--prompt-interactive",
                 prompt,
             ]
+        if turns > 0:
+            raise ValueError("请先选择具体的 Antigravity 对话")
         return [binary, "--prompt-interactive", prompt]
     if agent == "gemini":
         if cfg.get("session_id"):
@@ -408,7 +430,7 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
                 prompt,
             ]
         if turns > 0:
-            return [binary, "--resume", "latest", "--prompt-interactive", prompt]
+            raise ValueError("请先指定 Gemini 会话 ID")
         return [binary, "--prompt-interactive", prompt]
 
     return [binary, prompt]
@@ -428,6 +450,7 @@ def _try_codex_queue(cfg: dict, prompt: str) -> bool:
                 thread_ref,
                 "--message",
                 prompt,
+                "--resume",
             ],
             cwd=cfg["project"],
             capture_output=True,
@@ -437,11 +460,22 @@ def _try_codex_queue(cfg: dict, prompt: str) -> bool:
         )
         if res.returncode == 0:
             return True
+        if res.returncode < 0:
+            raise subprocess.TimeoutExpired("codex queue", 10)
+        if (
+            "unrecognized subcommand" not in res.stderr
+            and "unexpected argument" not in res.stderr
+        ):
+            raise ValueError("Codex 未确认入队，请核对目标会话")
     return False
 
 
 def launch_terminal(cfg, prompt):
     """Run an interactive CLI with normal login, approval prompts, and session continuity."""
+    from . import inbox
+
+    if cfg["agent"] == "inbox":
+        return inbox.send(cfg["session_id"], prompt)
     validate(cfg)
     project = cfg["project"]
     session = get_session(cfg)
@@ -455,6 +489,14 @@ def launch_terminal(cfg, prompt):
         "AGENTREVIEW_HOME": str(home()),
         "AGENTREVIEW_PORT": os.getenv("AGENTREVIEW_PORT", "7823"),
     }
+    if cfg["agent"] == "pi" and os.name == "posix":
+        result = inbox.send("pi-" + uuid.UUID(session["session_id"]).hex, prompt)
+        if result != "blocked":
+            if result == "sent":
+                record_turn(cfg, session["session_id"])
+            return result
+        env["AR_SOCKET_DIR"] = str(inbox.folder())
+        argv[1:1] = ["--extension", str(Path(__file__).with_name("pi-bridge.ts"))]
     if sys.platform == "darwin":
         # Terminal opens a one-use script. No annotation, URL or document name
         # becomes shell source. Quote even trusted paths (spaces, quotes, etc.).

@@ -571,8 +571,8 @@
     const installed = data.installed || {};
     const options = [
       { id: 'claude', name: 'Claude Code', desc: '同一项目自动用 --resume 延续对话', cli: true },
-      { id: 'codex', name: 'Codex CLI', desc: '同一项目自动 resume --last 或队列续发', cli: true },
-      { id: 'gemini', name: 'Gemini CLI', desc: '同一项目自动 --resume latest 续接', cli: true },
+      { id: 'codex', name: 'Codex CLI', desc: '选择指定会话后排队续发', cli: true },
+      { id: 'gemini', name: 'Gemini CLI', desc: '指定会话 ID 后续接', cli: true },
       { id: 'pi', name: 'Pi', desc: '按会话 ID 续接', cli: true },
       { id: 'agy', name: 'Antigravity CLI', desc: '指定对话 ID 续接，否则开启新对话', cli: true },
       { id: 'auto', name: '自动适配', desc: 'T3 会话内自动回传，其他环境复制指令', cli: false },

@@ -94,6 +94,8 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
                 assert flags == ["--resume", claude_sid]
             returned_sid = flags[1]
         elif name == "pi":
+            assert flags[:1] == ["--extension"] and flags[1].endswith("pi-bridge.ts")
+            flags = flags[2:]
             assert flags[0] == "--session-id" and flags[1]
             if turn > 1:
                 assert flags[1] == claude_sid
@@ -102,14 +104,10 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
             assert flags == ["--prompt-interactive"]
             returned_sid = None
         elif name == "codex":
-            assert flags == ([] if turn == 1 else ["resume", "--last"])
+            assert flags == [] and turn == 1
             returned_sid = None
         else:
-            assert flags == (
-                ["--prompt-interactive"]
-                if turn == 1
-                else ["--resume", "latest", "--prompt-interactive"]
-            )
+            assert flags == ["--prompt-interactive"] and turn == 1
             returned_sid = None
         assert rid in lines[-1] and cmd in lines[-1] and "private" not in lines[-1]
         assert not list(project.parent.glob("*.command"))
@@ -123,14 +121,21 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
         data={"version": 1, "batch": s["batch"]},
     ).json()
     assert rev["version"] == 2 and rev["agent"] == agents.CLIENTS[name]
+    unpinned = name in ("codex", "gemini", "agy")
     result = desktop.send(
         {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
     )
-    verify(result["id"], "desktop-done", turn=2, claude_sid=sid)
+    if unpinned:
+        assert result["delivery"] == "blocked"
+    else:
+        verify(result["id"], "desktop-done", turn=2, claude_sid=sid)
     rid = live.create("https://example.com/private", target)
     live.annotate(rid, {"box": [0, 0, 1, 1]}, "private", img()[1])
-    live.submit(rid, live.Submission(version=1, notify=True))
-    verify(rid, "web-done", turn=3, claude_sid=sid)
+    state = live.submit(rid, live.Submission(version=1, notify=True))
+    if unpinned:
+        assert state["delivery"] == "blocked"
+    else:
+        verify(rid, "web-done", turn=3, claude_sid=sid)
 
     # Resetting the workspace session starts a brand-new conversation on next turn
     cfg_obj = {"agent": name, "project": str(project.resolve())}

@@ -11,7 +11,8 @@ from mcp.client.stdio import stdio_client
 from PIL import Image
 
 
-def test_mcp(tmp_path):
+def test_mcp(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -30,10 +31,29 @@ def test_mcp(tmp_path):
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
 
-            async def call(name, **kw):
-                res = await session.call_tool("review_" + name, kw)
+            async def call(tool, **kw):
+                res = await session.call_tool("review_" + tool, kw)
                 assert not res.isError, res.content
                 return res
+
+            if os.name == "posix":
+                from agentreview import inbox
+
+                waiter = asyncio.create_task(
+                    call("listen", name="MCP smoke", wait_seconds=5)
+                )
+                for _ in range(100):
+                    if rows := inbox.available():
+                        break
+                    await asyncio.sleep(0.02)
+                assert rows
+                assert (
+                    await asyncio.to_thread(
+                        inbox.send, rows[0]["session_id"], "test batch"
+                    )
+                    == "sent"
+                )
+                assert (await waiter).structuredContent["message"] == "test batch"
 
             assert (await call("open", path=str(path))).structuredContent[
                 "version"

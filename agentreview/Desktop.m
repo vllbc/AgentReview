@@ -304,6 +304,60 @@ static NSString *formatDurationSec(NSInteger sec) {
 }
 @end
 
+// Store relative position on the chosen display, independent of queue width.
+static NSString *const DockPlacement = @"AR.dockPlacement.v1";
+static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
+    return NSMakePoint(
+        NSMinX(visible) + 12 + MAX(0, visible.size.width - size.width - 24) * MIN(1, MAX(0, x)),
+        NSMinY(visible) + 12 + MAX(0, visible.size.height - size.height - 24) * MIN(1, MAX(0, y)));
+}
+@interface DockGrip : NSView
+@property BOOL dragging;
+@property NSPoint offset;
+@end
+@implementation DockGrip
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor];
+}
+- (void)drawRect:(NSRect)dirty {
+    [[NSColor colorWithWhite:1 alpha:.64] setFill];
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 3; j++)
+            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(10 + 5 * i, 13 + 5 * j, 2.5, 2.5)] fill];
+}
+- (void)mouseDown:(NSEvent *)e {
+    self.offset = e.locationInWindow;
+    self.dragging = YES;
+    [NSCursor.closedHandCursor push];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (!self.dragging)
+        return;
+    NSPoint pt = [self.window convertPointToScreen:e.locationInWindow];
+    [self.window setFrameOrigin:NSMakePoint(pt.x - self.offset.x, pt.y - self.offset.y)];
+}
+- (void)mouseUp:(NSEvent *)e {
+    if (!self.dragging)
+        return;
+    self.dragging = NO;
+    [NSCursor pop];
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    NSRect v = screen.visibleFrame, f = self.window.frame;
+    CGFloat x = (NSMinX(f) - NSMinX(v) - 12) / MAX(1, v.size.width - f.size.width - 24);
+    CGFloat y = (NSMinY(f) - NSMinY(v) - 12) / MAX(1, v.size.height - f.size.height - 24);
+    [NSUserDefaults.standardUserDefaults
+        setObject:@{@"display" : screen.deviceDescription[@"NSScreenNumber"], @"x" : @(x), @"y" : @(y)}
+           forKey:DockPlacement];
+    [self.window setFrameOrigin:dockPosition(v, f.size, x, y)];
+}
+@end
+
 @interface DockPillButton : NSButton
 @property(strong) NSColor *fillColor;
 @property(strong) NSColor *hoverColor;
@@ -491,6 +545,7 @@ static NSImage *statusIcon(void) {
 @property(strong) NSMutableArray<NSMutableDictionary *> *queue;
 @property(strong) NSRunningApplication *lastTargetApp;
 @property(strong) DockPanel *dockPanel;
+@property(strong) DockGrip *grip;
 @property(strong) DockPillButton *dockPickBtn;
 @property(strong) DockPillButton *dockRecBtn;
 @property(strong) DockPillButton *dockSendBtn;
@@ -631,6 +686,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.dockToggleItem =
         [menu addItemWithTitle:@"" action:@selector(toggleDockEnabled:) keyEquivalent:@""];
     self.dockToggleItem.target = self;
+    [menu addItemWithTitle:@"恢复悬浮条自动定位" action:@selector(resetPlacement:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
 
     self.screenPermItem =
@@ -710,6 +766,9 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     pill.layer.borderWidth = 1.0;
     pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
     self.dockPanel.contentView = pill;
+    self.grip=[[DockGrip alloc] initWithFrame:NSMakeRect(0,0,25,38)];
+    self.grip.toolTip=@"拖动悬浮条 · 菜单栏可恢复自动定位";
+    [pill addSubview:self.grip];
 
     self.dockPickBtn = makeDockButton(@"◎ 批注", self, @selector(capture:),
                                       [NSColor colorWithWhite:1 alpha:0.13],
@@ -742,7 +801,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         recording ? [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:0.85].CGColor
                   : [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
 
-    CGFloat x = 6;
+    CGFloat x = 25;
     if (!recording) {
         self.dockPickBtn.hidden = NO;
         self.dockPickBtn.frame = NSMakeRect(x, 6, 72, 26);
@@ -802,6 +861,15 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.dockPanel.contentView.frame = NSMakeRect(0, 0, x, 38);
 }
 
+- (void)resetPlacement:(id)sender {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:DockPlacement];
+    self.dockDismissed = NO;
+    self.dockEnabled = YES;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"ARDockEnabled"];
+    [self refreshPermissionMenu];
+    [self syncFloatingDock];
+}
+
 - (void)workspaceAppChanged:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
     if (app && ![app.bundleIdentifier isEqualToString:@"local.agentreview.desktop"]) {
@@ -813,6 +881,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 - (void)syncFloatingDock {
     if (!self.dockPanel)
         return;
+    if(self.grip.dragging)return;
     [self layoutFloatingDock];
     if (self.busy) {
         [self.dockPanel orderOut:nil];
@@ -842,8 +911,16 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     CGFloat h = self.dockPanel.frame.size.height;
     NSPoint origin = NSMakePoint(NSMaxX(vis) - w - 18, vis.origin.y + 18);
 
+    NSDictionary *pos = [NSUserDefaults.standardUserDefaults dictionaryForKey:DockPlacement];
+    if (pos) {
+        for (NSScreen *s in NSScreen.screens)
+            if ([s.deviceDescription[@"NSScreenNumber"] isEqual:pos[@"display"]])
+                vis = s.visibleFrame;
+        origin = dockPosition(vis, self.dockPanel.frame.size, [pos[@"x"] doubleValue],
+                              [pos[@"y"] doubleValue]);
+    }
     // Anchor cleanly to the focused window's bottom-right corner when AX is trusted
-    if (AXIsProcessTrusted() && target) {
+    if (!pos && AXIsProcessTrusted() && target) {
         AXUIElementRef appEl = AXUIElementCreateApplication(target.processIdentifier);
         id win = axAttr(appEl, kAXFocusedWindowAttribute);
         CFRelease(appEl);
@@ -956,14 +1033,25 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)configure:(id)sender {
-    if (self.busy || self.sending || getenv("AR_MANUAL_ONLY"))
+    if (self.busy || self.sending || self.recSession || getenv("AR_MANUAL_ONLY"))
         return;
+    if (self.queue.count) {
+        NSAlert *confirm = [NSAlert new];
+        confirm.messageText = @"切换待发批注的接收者？";
+        confirm.informativeText = @"选定新的接收者后，队列里的批注也会一起切换。";
+        [confirm addButtonWithTitle:@"继续选择"];
+        [confirm addButtonWithTitle:@"取消"];
+        if ([confirm runModal] != NSAlertFirstButtonReturn)
+            return;
+    }
     self.busy = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *reply = [self bridge:@{@"configure" : @YES}];
       dispatch_async(dispatch_get_main_queue(), ^{
         if (reply[@"target"]) {
             self.target = reply[@"target"];
+            for (NSMutableDictionary *entry in self.queue)
+                entry[@"target"] = self.target;
             self.label = reply[@"label"];
             [self updateLabel];
         } else if (!reply || reply[@"error"])
@@ -981,13 +1069,20 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)resetSession:(id)sender {
-    if (self.busy || self.sending)
+    if (self.busy || self.sending || self.recSession)
         return;
+    if (self.queue.count) {
+        alert(@"请先发送待发批注", @"开启新对话前，请先处理当前队列。");
+        return;
+    }
     self.busy = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"reset_session" : @YES}];
+      NSDictionary *reply = [self bridge:@{@"reset_session" : @YES, @"target" : self.target ?: @""}];
       dispatch_async(dispatch_get_main_queue(), ^{
         if (reply[@"reset"]) {
+            self.target = reply[@"target"];
+            self.label = reply[@"label"];
+            [self updateLabel];
             self.item.button.title = @" 新";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
@@ -1597,7 +1692,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
             alert(linked ? @"自动发送未确认，已复制指令" : @"已复制指令",
                   linked ? @"请检查接收端，未收到时再粘贴。" : @"粘贴到本机 AI 会话中继续。");
         } else if (!reply[@"message"]) {
-            alert(@"未能提交", reply[@"error"] ?: @"请检查本地服务。");
+            [self.queue
+                insertObjects:items
+                    atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, items.count)]];
+            [self updateBadgeTitle];
+            alert(@"未能提交，已放回队列", reply[@"error"] ?: @"请检查本地服务。");
         } else {
             self.item.button.title = @" ✓";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
