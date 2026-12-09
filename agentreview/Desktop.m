@@ -3,6 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
 #import <sys/file.h>
+#import "Client.h"
 
 static id axAttr(AXUIElementRef element, CFStringRef key) {
     CFTypeRef value = NULL;
@@ -531,17 +532,25 @@ static NSImage *statusIcon(void) {
 }
 @end
 
-@interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate, AVCaptureFileOutputRecordingDelegate>
+@interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate, AVCaptureFileOutputRecordingDelegate, NSWindowDelegate, NSSearchFieldDelegate>
 @property(strong) NSStatusItem *item;
 @property(copy) NSString *target;
 @property(copy) NSString *label;
 @property(copy) NSString *pythonPath;
-@property(strong) NSMenuItem *settings;
-@property(strong) NSMenuItem *dockToggleItem;
 @property(strong) NSMenuItem *queueSendItem;
 @property(strong) NSMenuItem *recordMenuItem;
-@property(strong) NSMenuItem *screenPermItem;
-@property(strong) NSMenuItem *accessPermItem;
+@property(strong) NSWindow *client;
+@property(strong) ARStack *sidebar, *detail;
+@property(strong) NSArray *agentRows, *sessions;
+@property(strong) NSDictionary *selectedAgent, *chosen;
+@property(copy) NSString *activeAgent, *activeSession, *folder;
+@property(strong) NSTextField *notice;
+@property(strong) NSSearchField *search;
+@property(strong) NSScrollView *conversations;
+@property(strong) NSButton *connect, *folderButton;
+@property BOOL showingSettings, binding;
+@property NSUInteger loadID;
+- (NSDictionary *)bridge:(NSDictionary *)payload;
 @property(strong) NSMutableArray<NSMutableDictionary *> *queue;
 @property(strong) NSRunningApplication *lastTargetApp;
 @property(strong) DockPanel *dockPanel;
@@ -677,33 +686,17 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
     self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: @"自动适配";
-    self.settings = [menu addItemWithTitle:@"" action:@selector(configure:) keyEquivalent:@""];
-    self.settings.target = self;
-    [menu addItemWithTitle:@"开启新对话" action:@selector(resetSession:) keyEquivalent:@""].target =
-        self;
-    [menu addItemWithTitle:@"打开 AgentReview 工作台…" action:@selector(openHub:) keyEquivalent:@""]
+    [menu insertItemWithTitle:@"打开 AgentReview…"
+                       action:@selector(showClient:)
+                keyEquivalent:@","
+                      atIndex:0]
         .target = self;
-    self.dockToggleItem =
-        [menu addItemWithTitle:@"" action:@selector(toggleDockEnabled:) keyEquivalent:@""];
-    self.dockToggleItem.target = self;
-    [menu addItemWithTitle:@"恢复悬浮条自动定位" action:@selector(resetPlacement:) keyEquivalent:@""].target=self;
-    [menu addItem:NSMenuItem.separatorItem];
-
-    self.screenPermItem =
-        [menu addItemWithTitle:@"" action:@selector(openScreenSettings:) keyEquivalent:@""];
-    self.screenPermItem.target = self;
-    self.accessPermItem = [menu addItemWithTitle:@"" action:@selector(access:) keyEquivalent:@""];
-    self.accessPermItem.target = self;
-    [menu addItem:NSMenuItem.separatorItem];
-
-    [menu addItemWithTitle:@"重启 AgentReview" action:@selector(relaunch:) keyEquivalent:@""].target =
-        self;
+    [menu insertItem:NSMenuItem.separatorItem atIndex:1];
     [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@""].target =
         self;
     [self updateLabel];
     [self refreshPermissionMenu];
-    if (getenv("AR_MANUAL_ONLY"))
-        self.settings.action = NULL;
+
     self.item.menu = menu;
 
     [self setupFloatingDock];
@@ -733,13 +726,14 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                 self.target = reply[@"target"] ?: @"";
                 self.label = reply[@"label"];
                 [self updateLabel];
-                if ([reply[@"first_run"] boolValue])
-                    [self configure:nil];
+            } else {
+                self.label = reply[@"error"] ?: @"启动失败，请检查本地服务";
             }
+            [self showClient:nil];
           });
         });
-    } else if (getenv("AR_FIRST_RUN")) {
-        [self performSelector:@selector(configure:) withObject:nil afterDelay:0.2];
+    } else if (getenv("AR_FIRST_RUN") || getenv("AR_SHOW_CLIENT")) {
+        [self performSelector:@selector(showClient:) withObject:nil afterDelay:0.2];
     }
     [self syncFloatingDock];
 }
@@ -867,6 +861,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.dockEnabled = YES;
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"ARDockEnabled"];
     [self refreshPermissionMenu];
+    if (self.showingSettings)
+        [self general:nil];
     [self syncFloatingDock];
 }
 
@@ -883,7 +879,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         return;
     if(self.grip.dragging)return;
     [self layoutFloatingDock];
-    if (self.busy) {
+    if (self.busy || (self.client.isKeyWindow && !self.recSession)) {
         [self.dockPanel orderOut:nil];
         return;
     }
@@ -966,6 +962,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
     [NSUserDefaults.standardUserDefaults setBool:self.dockEnabled forKey:@"ARDockEnabled"];
     [self refreshPermissionMenu];
+    if (self.showingSettings)
+        [self general:nil];
     [self syncFloatingDock];
 }
 
@@ -974,12 +972,6 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)refreshPermissionMenu {
-    BOOL hasScreen = CGPreflightScreenCaptureAccess();
-    BOOL hasAccess = AXIsProcessTrusted();
-    self.screenPermItem.title = hasScreen ? @"✓ 屏幕录制权限已开启" : @"⚠ 开启屏幕录制权限…";
-    self.accessPermItem.title = hasAccess ? @"✓ 元素识别与路径定位已开启" : @"⚠ 开启元素识别权限（辅助功能）…";
-    self.dockToggleItem.title =
-        (self.dockEnabled && !self.dockDismissed) ? @"✓ 自动显示窗口悬浮条" : @"显示窗口悬浮条";
     self.recordMenuItem.title =
         self.recSession ? @"■ 停止当前录屏    ⌥⇧R" : @"选区录屏给 AI    ⌥⇧R";
     if (self.queue.count > 0) {
@@ -1010,8 +1002,10 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)relaunch:(id)sender {
-    if (self.sending)
+    if (self.sending || self.binding || self.recSession || self.queue.count) {
+        alert(@"暂时无法重启", @"请先结束录制并发送待发批注。");
         return;
+    }
     NSString *bundlePath = NSBundle.mainBundle.bundlePath;
     if (self.lockFd >= 0) {
         flock(self.lockFd, LOCK_UN);
@@ -1028,73 +1022,10 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)updateLabel {
-    self.settings.title = [NSString stringWithFormat:@"接收批注 · %@…", self.label];
     self.item.button.toolTip = [NSString stringWithFormat:@"AgentReview · %@ · ⌥⇧A", self.label];
 }
 
-- (void)configure:(id)sender {
-    if (self.busy || self.sending || self.recSession || getenv("AR_MANUAL_ONLY"))
-        return;
-    if (self.queue.count) {
-        NSAlert *confirm = [NSAlert new];
-        confirm.messageText = @"切换待发批注的接收者？";
-        confirm.informativeText = @"选定新的接收者后，队列里的批注也会一起切换。";
-        [confirm addButtonWithTitle:@"继续选择"];
-        [confirm addButtonWithTitle:@"取消"];
-        if ([confirm runModal] != NSAlertFirstButtonReturn)
-            return;
-    }
-    self.busy = YES;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"configure" : @YES}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (reply[@"target"]) {
-            self.target = reply[@"target"];
-            for (NSMutableDictionary *entry in self.queue)
-                entry[@"target"] = self.target;
-            self.label = reply[@"label"];
-            [self updateLabel];
-        } else if (!reply || reply[@"error"])
-            alert(@"未更新接收者", reply[@"error"] ?: @"请运行 agentreview init");
-        self.busy = NO;
-        [self syncFloatingDock];
-      });
-    });
-}
-
-- (void)openHub:(id)sender {
-    const char *port = getenv("AGENTREVIEW_PORT");
-    NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%s", port ? port : "7823"];
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:urlStr]];
-}
-
-- (void)resetSession:(id)sender {
-    if (self.busy || self.sending || self.recSession)
-        return;
-    if (self.queue.count) {
-        alert(@"请先发送待发批注", @"开启新对话前，请先处理当前队列。");
-        return;
-    }
-    self.busy = YES;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"reset_session" : @YES, @"target" : self.target ?: @""}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (reply[@"reset"]) {
-            self.target = reply[@"target"];
-            self.label = reply[@"label"];
-            [self updateLabel];
-            self.item.button.title = @" 新";
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{
-                             [self updateBadgeTitle];
-                           });
-        } else if (reply[@"error"]) {
-            alert(@"未能重置会话", reply[@"error"]);
-        }
-        self.busy = NO;
-      });
-    });
-}
+#include "Client.inc"
 
 - (void)submitComposer:(id)sender {
     [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
@@ -1107,7 +1038,15 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)quit:(id)sender {
-    if (!self.busy && !self.sending) {
+    if (!self.busy && !self.sending && !self.binding) {
+        if (self.queue.count) {
+            NSAlert *confirm = [NSAlert new];
+            confirm.messageText = @"退出会丢弃尚未发送的批注";
+            [confirm addButtonWithTitle:@"取消"];
+            [confirm addButtonWithTitle:@"丢弃并退出"];
+            if ([confirm runModal] != NSAlertSecondButtonReturn)
+                return;
+        }
         if (self.recSession)
             [self stopRecording];
         [NSApp terminate:nil];
@@ -1142,7 +1081,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)pasteShot:(id)sender {
-    if (self.busy || self.sending)
+    if (self.binding || self.busy || self.sending)
         return;
     self.busy = YES;
     [self.dockPanel orderOut:nil];
@@ -1157,7 +1096,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)capture:(id)sender {
-    if (self.busy || self.sending || self.recSession)
+    if (self.binding || self.busy || self.sending || self.recSession)
         return;
     self.busy = YES;
     [self.dockPanel orderOut:nil];
@@ -1199,7 +1138,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [self stopRecording];
         return;
     }
-    if (self.busy || self.sending)
+    if (self.binding || self.busy || self.sending)
         return;
     self.busy = YES;
     [self.dockPanel orderOut:nil];
@@ -1654,7 +1593,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)sendQueue:(id)sender {
-    if (self.sending || !self.queue.count)
+    if (self.binding || self.sending || !self.queue.count)
         return;
     NSMutableArray *batch = [self.queue mutableCopy];
     [self.queue removeAllObjects];

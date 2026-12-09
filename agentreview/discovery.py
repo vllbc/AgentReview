@@ -185,12 +185,14 @@ def recent(agent, project=None):
         elif agent == "agy":
             rows = agy_sessions(folder)
         elif agent == "t3":
-            path = str(folder or Path.home())
+            project_path = str(folder or Path.home())
             threads = json.loads(
-                t3.command("thread", "list", "--project", path, "--json", timeout=4)
+                t3.command(
+                    "thread", "list", "--project", project_path, "--json", timeout=4
+                )
             )
             rows = (
-                (t["threadId"], path, t.get("title"))
+                (t["threadId"], project_path, t.get("title"))
                 for t in threads
                 if not t.get("settled")
                 and not t.get("archived")

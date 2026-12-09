@@ -70,11 +70,13 @@ For a walkthrough, choose **录制** (Record), point or draw, then click **完�
 
 ## macOS desktop annotations
 
-Drag the six dots on the left of the toolbar to reposition it. The saved position accounts for display and toolbar size. Select **恢复悬浮条自动定位** to follow the active window again.
+Drag the six dots on the left of the toolbar to reposition it. The saved position accounts for display and toolbar size. Select **通用设置 → 恢复自动定位** to follow the active window again.
 
-**Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **在线 · MyProject** from the desktop receiver menu and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
+**Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **设为接收者** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
 
-1. Open AgentReview and choose **接收批注…** in its menu bar. It checks known CLI and Mac application locations on demand. Select a receiver and an existing conversation. Check the project directory and ID suffix before confirming.
+![Native macOS client with sample conversations](docs/client.png)
+
+1. Choose **打开 AgentReview…** in the menu bar. Pick an agent in the sidebar and search by chat title, project or ID. Check the directory and ID suffix, then click **设为接收者**. **通用设置** contains toolbar and permission settings.
 2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Send immediately or queue notes. Finish a batch before switching receivers. Mixed destinations fall back to a copied prompt.
 3. Check the selected chat or terminal for the result. The web dashboard is optional. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
 
@@ -108,7 +110,7 @@ The viewer is in Chinese. Font substitution, grouped or rotated shapes, repeated
 
 ## Choose your default agent
 
-AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI, `--gui` on macOS, or `--agent` flags), or switch anytime from the macOS menu bar **AR → 接收批注…**:
+AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI, `--gui` on macOS, or `--agent` flags), or switch anytime from the macOS menu bar **AR → 打开 AgentReview…**:
 
 ```sh
 agentreview init                                           # interactive picker

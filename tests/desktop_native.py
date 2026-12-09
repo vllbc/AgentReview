@@ -33,25 +33,23 @@ fi
         "AGENTREVIEW_PORT": port,
     }
     native = folder / "test"
-    subprocess.run(
-        [
-            "clang",
-            "-fobjc-arc",
-            "-Wno-deprecated-declarations",
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "Carbon",
-            "-framework",
-            "AVFoundation",
-            "-framework",
-            "CoreMedia",
-            "tests/desktop_native.m",
-            "-o",
-            native,
-        ],
-        check=True,
-    )
+    flags = [
+        "clang",
+        "-fobjc-arc",
+        "-Wno-deprecated-declarations",
+        "-framework",
+        "Cocoa",
+        "-framework",
+        "Carbon",
+        "-framework",
+        "AVFoundation",
+        "-framework",
+        "CoreMedia",
+    ]
+    for source in ("client_native", "desktop_native"):
+        subprocess.run([*flags, f"tests/{source}.m", "-o", native], check=True)
+        if source == "client_native":
+            subprocess.run([native], env=env, check=True, timeout=12)
     server = subprocess.Popen(
         [sys.executable, "-m", "agentreview.cli", "serve"], env=env
     )

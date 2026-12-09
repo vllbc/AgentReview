@@ -303,7 +303,10 @@ def build(app_dir: Path | None = None, *, force: bool = False):
         force
         or not binary.exists()
         or not icns.exists()
-        or binary.stat().st_mtime_ns < src.stat().st_mtime_ns
+        or any(
+            binary.stat().st_mtime_ns < f.stat().st_mtime_ns
+            for f in (src, src.with_name("Client.inc"), src.with_name("Client.h"))
+        )
     )
     if need_build:
         _build_icns(icns)
@@ -485,7 +488,9 @@ def launch(local=False, check=False):
     if check:
         return json.loads(subprocess.check_output([binary, "--check"]))
     if _lock_held():
-        raise ValueError("桌面批注已运行。切换会话前请从菜单栏退出 AgentReview。")
+        raise ValueError(
+            "桌面批注已运行。请从菜单栏选择「打开 AgentReview…」切换会话。"
+        )
     env = dict(os.environ, AR_PYTHON=sys.executable)
     for key in ("AR_FIRST_RUN", "AR_MANUAL_ONLY"):
         env.pop(key, None)
@@ -510,6 +515,7 @@ def launch(local=False, check=False):
             "AR_TARGET",
             "AR_LABEL",
             "AR_FIRST_RUN",
+            "AR_SHOW_CLIENT",
             "AR_MANUAL_ONLY",
             "AGENTREVIEW_HOME",
             "AGENTREVIEW_PORT",
@@ -532,24 +538,19 @@ def launch(local=False, check=False):
                 }
             time.sleep(0.05)
         if _lock_held():
-            raise ValueError("桌面批注已运行。切换会话前请从菜单栏退出 AgentReview。")
+            raise ValueError(
+                "桌面批注已运行。请从菜单栏选择「打开 AgentReview…」切换会话。"
+            )
         raise ValueError("桌面批注启动失败，检查是否已运行或 ⌥⇧A 被占用")
 
 
 if __name__ == "__main__":
     try:
         data = json.load(sys.stdin)
-        if data.get("configure"):
-            cfg = agents.choose(gui=True)
-            if cfg:
-                target = agents.resolve(cfg=cfg)
-                print(
-                    json.dumps(
-                        {"target": target or "", "label": agents.desktop_label(target)}
-                    )
-                )
-            else:
-                print("{}")
+        if data.get("client"):
+            from .client import request
+
+            print(json.dumps(request(data)))
         elif data.get("bootstrap"):
             ensure_server()
             tid = None

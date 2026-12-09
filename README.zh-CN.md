@@ -75,11 +75,13 @@ uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
 
 ## Mac 桌面批注
 
-拖动悬浮条左侧的六个点即可换位置。队列变宽或切换录制状态时会保持相对位置。要重新跟随前台窗口，在菜单栏选择 **恢复悬浮条自动定位**。
+拖动悬浮条左侧的六个点即可换位置。队列变宽或切换录制状态时会保持相对位置。要重新跟随前台窗口，在客户端选择 **通用设置 → 恢复自动定位**。
 
-**直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 菜单栏的「接收批注」中选择「在线 · 我的项目」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
+**直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
 
-1. 打开 AgentReview，在菜单栏选择 **接收批注…**。每次打开会重新检测本机已知的命令行工具和 Mac 应用。选择接收者，再选择已有对话。核对项目目录和对话编号末尾，只有信任该目录时才确认。
+![原生 Mac 客户端，图中为示例对话](docs/client.png)
+
+1. 在菜单栏选择 **打开 AgentReview…**。左侧选择 Agent，右侧按标题、项目或编号搜索对话。核对项目目录和编号末尾，确认可信后点击 **设为接收者**。悬浮条和权限都在左下角的 **通用设置**。
 2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。写下意见，直接发送或加入队列。建议先发完队列再切换接收者。混合目标的批次会改为复制指令。
 3. 在所选对话或打开的终端中查看结果。无需打开网页工作台。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
@@ -114,7 +116,7 @@ agentreview web --detach http://localhost:3000
 
 ## 初始化绑定你的默认 Agent
 
-AgentReview 不强绑定 T3 Code。首次使用时运行 `agentreview init`（或在 macOS 菜单栏点击 **AR → 接收批注…**、首次双击 `Start AgentReview.command`）即可绑定自己常用的 Agent：
+AgentReview 不强绑定 T3 Code。首次使用时运行 `agentreview init`（或在 macOS 菜单栏点击 **AR → 打开 AgentReview…**、首次双击 `Start AgentReview.command`）即可绑定自己常用的 Agent：
 
 ```sh
 agentreview init                                           # 交互式选择
