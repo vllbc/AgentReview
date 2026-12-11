@@ -35,3 +35,44 @@ def test_client_binding(tmp_path, monkeypatch):
         client.request({"client": "bind", "agent": "online:gone"})
     assert agents.resolve() == result["target"]
     assert client.request({"client": "bind", "agent": "manual"})["target"] == ""
+
+
+def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    rows = [
+        {
+            "threadId": "a",
+            "providerInstanceId": "antigravity_2",
+            "settled": True,
+            "title": "hosted",
+        },
+        {"threadId": "b", "providerInstanceId": "antigravity_custom"},
+        {"threadId": "c", "providerInstanceId": "codex"},
+        {"threadId": "d", "providerInstanceId": "antigravity", "parentThreadId": "a"},
+        {"threadId": "e", "providerInstanceId": "antigravity", "archived": True},
+    ]
+    sent = []
+
+    def command(*args, **kwargs):
+        if args[1] == "list":
+            return json.dumps(rows)
+        if args[1] == "show":
+            thread = next(r for r in rows if r["threadId"] == args[2])
+            return json.dumps({"thread": {**thread, "pendingRequestCount": 0}})
+        assert args[1] == "send"
+        sent.append(args[2])
+
+    monkeypatch.setattr(discovery.t3, "command", command)
+    monkeypatch.setattr(discovery, "recent", lambda *_: [{"id": "local"}])
+    items = client.request({"client": "sessions", "agent": "agy"})["sessions"]
+    assert [i["id"] for i in items] == ["a", "b", "local"]
+    row = items[0]
+    selected = client.request(
+        {"client": "bind", "agent": row["source"], "session": row["id"]}
+    )
+    assert selected["target"] == "a"
+    assert (
+        discovery.t3.deliver_desktop(agents.resolve(), "review", 1, "batch") == "sent"
+    )
+    assert discovery.t3.deliver_desktop("e", "review", 1, "batch") == "blocked"
+    assert sent == ["a"]

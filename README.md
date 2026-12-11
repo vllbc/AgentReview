@@ -80,7 +80,7 @@ Drag the six dots on the left of the toolbar to reposition it. The saved positio
 2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Send immediately or queue notes. Finish a batch before switching receivers. Mixed destinations fall back to a copied prompt.
 3. Check the selected chat or terminal for the result. The web dashboard is optional. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
 
-The local picker lists up to 60 conversations using the Codex index, metadata in Claude Code and Pi session files, and the T3 and Antigravity CLI lists. Titles and paths may be sensitive. Missing tools and incompatible history formats can limit discovery. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations.
+The Antigravity tab shows T3 main threads for the selected project, including settled threads, followed by the 60 most recent standalone agy conversations. T3 rows route back to the original T3 thread. If the provider changed, use the T3 Code tab to search across providers. Other local sources include the Codex index and Claude Code and Pi session metadata. Titles and paths may be sensitive. Missing tools and incompatible history formats can limit discovery. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations.
 
 ## Live web apps (experimental)
 

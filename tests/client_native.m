@@ -45,6 +45,8 @@
                 }
             ]
         };
+    if ([info[@"agent"] isEqual:@"t3"] && [info[@"session"] isEqual:@"hosted"])
+        return @{@"target" : @"hosted", @"label" : @"T3 · hosted"};
     if ([info[@"client"] isEqual:@"bind"] && [info[@"session"] isEqual:@"fce23809"])
         return @{@"target" : @"test", @"label" : @"Codex · e23809"};
     exit(41);
@@ -89,9 +91,27 @@ int main(void) {
                   exit(45);
               [desk general:nil];
               snapshot(desk.client.contentView, @"general");
-              [desk.client close];
-              NSLog(@"Native client search, selection, binding and settings OK");
-              exit(0);
+              [desk displayAgent:desk.agentRows[3]];
+              desk.loadID++;
+              desk.sessions = @[ @{
+                  @"id" : @"hosted",
+                  @"source" : @"t3",
+                  @"provider" : @"antigravity_2",
+                  @"title" : @"Example",
+                  @"project" : @"/tmp",
+                  @"settled" : @YES
+              } ];
+              [desk drawSessions];
+              [desk.conversations.documentView.subviews.firstObject performClick:nil];
+              [desk.connect performClick:nil];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+                             ^{
+                               if (![desk.target isEqual:@"hosted"] || ![desk.activeAgent isEqual:@"t3"])
+                                   exit(46);
+                               [desk.client close];
+                               NSLog(@"Native client search, selection, binding and settings OK");
+                               exit(0);
+                             });
             });
           });
         });

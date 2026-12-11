@@ -50,7 +50,17 @@ def request(data):
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":
-        rows = discovery.recent(name, folder)
+        if name == "t3":
+            rows = discovery.t3_sessions(folder, history=True)
+        elif name == "agy":
+            hosted = [
+                r
+                for r in discovery.t3_sessions(folder, history=True)
+                if r["provider"].lower().startswith("antigravity")
+            ]
+            rows = hosted + discovery.recent(name, folder)
+        else:
+            rows = discovery.recent(name, folder)
         tid = os.getenv("T3CODE_THREAD_ID")
         if name == "t3" and tid and not folder:
             current = next((r for r in rows if r["id"] == tid), None)
@@ -59,7 +69,7 @@ def request(data):
                 "title": "启动 AgentReview 的 T3 对话",
                 "project": "",
             }
-            rows = [first, *(r for r in rows if r["id"] != tid)][:60]
+            rows = [first, *(r for r in rows if r["id"] != tid)]
         return {"sessions": rows}
     if op != "bind":
         raise ValueError("未知操作")

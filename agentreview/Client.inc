@@ -208,9 +208,12 @@
     }
                    done:^(NSDictionary *reply) {
                      self.sessions = reply[@"sessions"];
-                     self.notice.stringValue = [NSString
-                         stringWithFormat:@"%@    ·    %lu 个对话", self.selectedAgent[@"mode"],
-                                          (unsigned long)self.sessions.count];
+                     self.notice.stringValue =
+                         [NSString stringWithFormat:@"%@    ·    %lu 个对话",
+                                                    [self.selectedAgent[@"id"] isEqual:@"agy"]
+                                                        ? @"T3 与独立 agy"
+                                                        : self.selectedAgent[@"mode"],
+                                                    (unsigned long)self.sessions.count];
                      [self drawSessions];
                    }];
 }
@@ -229,20 +232,26 @@
     NSInteger n = 0, idx = 0;
     for (NSDictionary *item in self.sessions) {
         NSInteger tag = idx++;
-        NSString *text =
-            [NSString stringWithFormat:@"%@ %@ %@", item[@"title"], item[@"project"], item[@"id"]];
+        BOOL hosted = [item[@"source"] isEqual:@"t3"];
+        NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
+        NSString *provider = item[@"provider"] ?: @"";
+        NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@", item[@"title"], item[@"project"],
+                                                    item[@"id"], route, provider];
         if (q.length && ![text localizedCaseInsensitiveContainsString:q])
             continue;
-        BOOL active = [self.activeAgent isEqual:self.selectedAgent[@"id"]] &&
-                      [self.activeSession isEqual:item[@"id"]];
+        BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
         ARRow *r = choiceRow(doc, NSMakeRect(0, n * 62, 558, 59), self, @selector(selectSession:), tag,
                              [self.chosen isEqual:item], item[@"title"]);
         caption(r, item[@"title"], NSMakeRect(14, 8, 442, 20), 14, YES);
         NSString *sid = item[@"id"];
         NSString *shortID = [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
-        NSString *project = [self.selectedAgent[@"id"] isEqual:@"agy"]
-                                ? @"发送前选择工作目录"
+        NSString *project = [route isEqual:@"agy"]
+                                ? @"独立 agy · 发送前选择工作目录"
                                 : [item[@"project"] stringByAbbreviatingWithTildeInPath];
+        if (hosted)
+            project =
+                [NSString stringWithFormat:@"T3 Code · %@%@ · %@", provider,
+                                           [item[@"settled"] boolValue] ? @" · 已结束" : @"", project];
         caption(r, [NSString stringWithFormat:@"%@   ·   %@", shortID, project],
                 NSMakeRect(14, 32, 514, 18), 12, NO);
         if (active)
@@ -262,7 +271,8 @@
     self.chosen = self.sessions[sender.tag];
     self.connect.enabled = YES;
     self.notice.textColor = NSColor.secondaryLabelColor;
-    self.notice.stringValue = self.chosen[@"title"];
+    self.notice.stringValue = [self.chosen[@"settled"] boolValue] ? @"发送后将继续这条已结束的 T3 对话"
+                                                                  : self.chosen[@"title"];
     [self drawSessions];
 }
 - (NSString *)chooseProject {
@@ -317,7 +327,7 @@
     if (self.binding || !self.connect.enabled)
         return;
     NSString *folder = self.chosen[@"project"] ?: @"";
-    if ([self.selectedAgent[@"id"] isEqual:@"agy"]) {
+    if ([self.selectedAgent[@"id"] isEqual:@"agy"] && ![self.chosen[@"source"] isEqual:@"t3"]) {
         folder = self.folder ?: [self chooseProject];
         if (!folder)
             return;
@@ -344,12 +354,11 @@
     self.connect.enabled = NO;
     self.notice.stringValue = @"正在连接…";
     self.notice.textColor = NSColor.secondaryLabelColor;
-    NSDictionary *payload = @{
-        @"client" : @"bind",
-        @"agent" : self.selectedAgent[@"id"],
-        @"folder" : folder,
-        @"session" : session
-    };
+    BOOL hosted =
+        session.length && [self.chosen[@"id"] isEqual:session] && [self.chosen[@"source"] isEqual:@"t3"];
+    NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
+    NSDictionary *payload =
+        @{@"client" : @"bind", @"agent" : route, @"folder" : folder, @"session" : session};
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *reply = [self bridge:payload];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -367,7 +376,7 @@
         for (NSMutableDictionary *entry in self.queue)
             entry[@"target"] = self.target;
         [self updateLabel];
-        self.activeAgent = self.selectedAgent[@"id"];
+        self.activeAgent = route;
         self.activeSession = session;
         [self displayAgent:self.selectedAgent];
         self.notice.textColor = NSColor.systemGreenColor;

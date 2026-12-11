@@ -25,8 +25,8 @@ def inspect_thread(tid):
     info = json.loads(command("thread", "show", tid, "--messages", "0", "--json"))[
         "thread"
     ]
-    if info["threadId"] != tid or info.get("archived") or info.get("settled"):
-        raise ValueError("T3 原会话已关闭或不匹配")
+    if info["threadId"] != tid or info.get("archived"):
+        raise ValueError("T3 原会话已归档或不匹配")
     return info
 
 

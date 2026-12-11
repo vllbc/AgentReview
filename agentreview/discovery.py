@@ -147,21 +147,62 @@ def agy_sessions(folder):
     if not binary:
         return
     result = subprocess.run(
-        [binary, "conversations", "list", "--limit", "60", "--sort", "age"],
+        [binary, "conversations", "list", "--limit", "0", "--sort", "age"],
         capture_output=True,
         text=True,
         check=True,
         timeout=4,
     )
-    for line in result.stdout.splitlines():
+    for line in reversed(result.stdout.splitlines()):
         fields = line.split(None, 6)
         if fields:
             with suppress(ValueError):
                 yield (
                     str(uuid.UUID(fields[0])),
                     str(folder or Path.home()),
-                    fields[-1] if len(fields) > 5 else None,
+                    fields[-1]
+                    if len(fields) == 7 and fields[-1] != "(untitled)"
+                    else f"未命名 · {fields[3]} {fields[4]}"
+                    if len(fields) >= 5
+                    else None,
                 )
+
+
+def t3_sessions(project=None, *, history=False):
+    """Settled is a completion marker. Archived threads and children stay hidden."""
+    folder = str(Path(project or Path.home()).resolve())
+    try:
+        threads = json.loads(
+            t3.command("thread", "list", "--project", folder, "--json", timeout=4)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    if not isinstance(threads, list):
+        return []
+    rows = []
+    for t in threads:
+        if (
+            not isinstance(t, dict)
+            or not t.get("threadId")
+            or t.get("archived")
+            or t.get("parentThreadId")
+        ):
+            continue
+        if t.get("settled") and not history:
+            continue
+        row = {
+            "id": t["threadId"],
+            "project": folder,
+            "title": " ".join(str(t.get("title") or "未命名").split()),
+        }
+        if history:
+            row.update(
+                source="t3",
+                provider=str(t.get("providerInstanceId") or ""),
+                settled=bool(t.get("settled")),
+            )
+        rows.append(row)
+    return rows
 
 
 def recent(agent, project=None):
@@ -185,19 +226,7 @@ def recent(agent, project=None):
         elif agent == "agy":
             rows = agy_sessions(folder)
         elif agent == "t3":
-            project_path = str(folder or Path.home())
-            threads = json.loads(
-                t3.command(
-                    "thread", "list", "--project", project_path, "--json", timeout=4
-                )
-            )
-            rows = (
-                (t["threadId"], project_path, t.get("title"))
-                for t in threads
-                if not t.get("settled")
-                and not t.get("archived")
-                and not t.get("parentThreadId")
-            )
+            return t3_sessions(folder)[:60]
         else:
             return []
         for sid, cwd, title in rows:
@@ -208,8 +237,7 @@ def recent(agent, project=None):
             ):
                 continue
             with suppress(ValueError, TypeError):
-                if agent != "t3":
-                    sid = str(uuid.UUID(str(sid)))
+                sid = str(uuid.UUID(str(sid)))
                 path = Path(cwd).resolve()
                 if folder and path != folder:
                     continue

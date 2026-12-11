@@ -85,7 +85,7 @@ uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
 2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。写下意见，直接发送或加入队列。建议先发完队列再切换接收者。混合目标的批次会改为复制指令。
 3. 在所选对话或打开的终端中查看结果。无需打开网页工作台。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
-会话列表仅在本机生成，最多显示 60 条。Codex 读取本地索引，Claude Code 和 Pi 读取会话文件中的元数据，T3 与 Antigravity 使用各自的列表命令。标题和路径可能敏感。未安装 CLI、记录格式不兼容或没有可用对话时，可以选择目录或复制指令。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话。
+会话列表仅在本机生成。Antigravity 页优先显示当前项目的 T3 对话，包括已结束但未归档的主对话，随后列出最近 60 条独立 agy 记录。标有 T3 Code 的记录通过原线程接收批注。列表按线程当前使用的 Agent 归类，切换过模型的线程可在 T3 Code 页搜索。Codex 读取本地索引，Claude Code 和 Pi 读取会话文件中的元数据，T3 与 Antigravity 使用各自的列表命令。标题和路径可能敏感。未安装 CLI、记录格式不兼容或没有可用对话时，可以选择目录或复制指令。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话。
 
 ## 动态网页批注（实验功能）
 
