@@ -1,9 +1,11 @@
 // Included in Desk. Only the Python bridge reads agent session metadata.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
     [self showClient:nil];
-    return YES;
+    return NO;
 }
 - (void)showClient:(id)sender {
+    if (self.busy || self.recSession)
+        return;
     if (!self.client) {
         self.client = [[ARClientWindow alloc]
             initWithContentRect:NSMakeRect(0, 0, 824, 550)

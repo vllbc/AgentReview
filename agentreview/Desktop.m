@@ -1080,11 +1080,18 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     return NO;
 }
 
+// Activating AppKit for the selection panel also raises background windows.
+// Keep settings hidden until the user explicitly opens them again.
+- (void)beginCaptureUI {
+    self.busy = YES;
+    [self.client orderOut:nil];
+    [self.dockPanel orderOut:nil];
+}
+
 - (void)pasteShot:(id)sender {
     if (self.binding || self.busy || self.sending)
         return;
-    self.busy = YES;
-    [self.dockPanel orderOut:nil];
+    [self beginCaptureUI];
     [NSApp activateIgnoringOtherApps:YES];
     NSImage *img = [[NSImage alloc] initWithPasteboard:NSPasteboard.generalPasteboard];
     if (img)
@@ -1098,8 +1105,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 - (void)capture:(id)sender {
     if (self.binding || self.busy || self.sending || self.recSession)
         return;
-    self.busy = YES;
-    [self.dockPanel orderOut:nil];
+    [self beginCaptureUI];
     NSRunningApplication *targetApp = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!targetApp || [targetApp.bundleIdentifier isEqualToString:@"local.agentreview.desktop"])
         targetApp = self.lastTargetApp;
@@ -1140,8 +1146,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
     if (self.binding || self.busy || self.sending)
         return;
-    self.busy = YES;
-    [self.dockPanel orderOut:nil];
+    [self beginCaptureUI];
     NSRunningApplication *targetApp = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!targetApp || [targetApp.bundleIdentifier isEqualToString:@"local.agentreview.desktop"])
         targetApp = self.lastTargetApp;
@@ -1278,8 +1283,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         return;
     }
 
-    self.busy = YES;
-    [self.dockPanel orderOut:nil];
+    [self beginCaptureUI];
     [NSApp activateIgnoringOtherApps:YES];
 
     info[@"video_path"] = path;

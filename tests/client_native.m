@@ -4,8 +4,39 @@
 #undef main
 
 @interface DemoClient : Desk
+@property NSUInteger selectionModes;
 @end
 @implementation DemoClient
+- (BOOL)ensureScreenPermission {
+    return YES;
+}
+- (NSRect)selectRegionForApp:(NSRunningApplication *)targetApp
+                        info:(NSMutableDictionary *)info
+                  allowHover:(BOOL)allowHover {
+    if (self.client.isVisible)
+        exit(47);
+    if ([self applicationShouldHandleReopen:NSApp hasVisibleWindows:NO] || self.client.isVisible)
+        exit(48);
+    self.selectionModes |= allowHover ? 1 : 2;
+    return NSZeroRect; // Cancel without capturing the user's display.
+}
+- (void)testCaptureVisibility {
+    [self capture:nil];
+    if (self.client.isVisible)
+        exit(49);
+    [self showClient:nil];
+    if (!self.client.isVisible)
+        exit(50);
+    [self toggleRecord:nil];
+    if (self.client.isVisible || self.selectionModes != 3)
+        exit(51);
+    self.recSession = [AVCaptureSession new];
+    [self showClient:nil];
+    if (self.client.isVisible)
+        exit(52);
+    self.recSession = nil;
+    NSLog(@"Client stays hidden during annotation, recording and cancellation");
+}
 - (NSDictionary *)bridge:(NSDictionary *)info {
     if ([info[@"client"] isEqual:@"catalog"])
         return @{
@@ -108,6 +139,7 @@ int main(void) {
                              ^{
                                if (![desk.target isEqual:@"hosted"] || ![desk.activeAgent isEqual:@"t3"])
                                    exit(46);
+                               [desk testCaptureVisibility];
                                [desk.client close];
                                NSLog(@"Native client search, selection, binding and settings OK");
                                exit(0);
