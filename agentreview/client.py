@@ -2,19 +2,24 @@
 
 import json
 import os
+import shutil
+import time
 from pathlib import Path
 
-from . import agents, discovery, inbox
+from . import agents, discovery, inbox, messages
 
 
 def catalog(target):
     rows = []
+    now = time.time()
     for item in inbox.available():
+        ttl = max(0, int(float(item.get("until", 0)) - now))
         rows.append(
             {
                 "id": "online:" + item["session_id"],
                 "name": item["name"],
-                "mode": "在线接收",
+                "mode": f"在线接收 · 剩余 {ttl}s",
+                "until": float(item.get("until", 0)),
             }
         )
     copies = []
@@ -40,13 +45,112 @@ def catalog(target):
     elif target:
         active = "t3"
         sid = target
-    return {"agents": rows, "active": active, "session": sid, "project": project}
+    return {
+        "agents": rows,
+        "active": active,
+        "session": sid,
+        "project": project,
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+    }
+
+
+def history(limit: int = 30):
+    from .server import db, page_elements
+
+    items = []
+    with db() as con:
+        rows = con.execute(
+            "SELECT data FROM reviews ORDER BY rowid DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        for (raw,) in rows:
+            s = json.loads(raw)
+            rid = s["id"]
+            comments = s.get("comments") or []
+            recs = s.get("recordings") or []
+            times = [float(x.get("created") or 0) for x in comments + recs]
+            first_text = ""
+            if comments:
+                first_text = comments[0].get("text", "")
+            elif recs:
+                first_text = recs[0].get("note", "")
+            batch = s.get("batch") or s.get("completed") or ""
+            if not batch:
+                continue
+            kind = (
+                "desktop"
+                if s.get("desktop")
+                else ("web" if s.get("web") else "document")
+            )
+            msg = (
+                messages.desktop_message(rid, batch)
+                if kind == "desktop" and batch
+                else messages.message(
+                    rid, s.get("version", 1), batch, web=(kind == "web")
+                )
+                if batch
+                else ""
+            )
+            md = ""
+            if kind == "desktop" and batch:
+                entries = []
+                for c in comments:
+                    elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
+                    el = elems[0] if elems else {}
+                    entries.append(
+                        {
+                            "text": c.get("text", ""),
+                            "application": el.get("application"),
+                            "window": el.get("window"),
+                            "document": el.get("document"),
+                            "url": el.get("url"),
+                            "element": el.get("element"),
+                            "ocr_text": el.get("ocr_text"),
+                            "relative_box": el.get("relative_box"),
+                            "crop_path": el.get("crop_path"),
+                        }
+                    )
+                for r in recs:
+                    entries.append(
+                        {
+                            "text": r.get("note", ""),
+                            "video_file_path": r.get("path"),
+                            "keyframe_paths": r.get("keyframe_paths") or [],
+                        }
+                    )
+                md = messages.desktop_markdown(rid, batch, entries)
+            items.append(
+                {
+                    "id": rid,
+                    "name": s.get("name", "未命名"),
+                    "kind": kind,
+                    "status": s.get("status", "draft"),
+                    "delivery": s.get("delivery") or ("local" if not s.get("linked") else ""),
+                    "delivery_error": s.get("delivery_error") or "",
+                    "completed": bool(s.get("completed")),
+                    "agent": s.get("agent") or "手动复制",
+                    "count": len(comments) + len(recs),
+                    "created": max(times) if times else 0,
+                    "preview": " ".join(first_text.split())[:100],
+                    "message": msg,
+                    "markdown": md or msg,
+                }
+            )
+    return {"items": items}
+
+
+def _recent_sessions(name, folder):
+    try:
+        return discovery.recent(name, folder, include_meta=True)
+    except TypeError:
+        return discovery.recent(name, folder)
 
 
 def request(data):
     op = data["client"]
     if op == "catalog":
         return catalog(data.get("target"))
+    if op == "history":
+        return history(int(data.get("limit") or 30))
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":
@@ -58,9 +162,9 @@ def request(data):
                 for r in discovery.t3_sessions(folder, history=True)
                 if r["provider"].lower().startswith("antigravity")
             ]
-            rows = hosted + discovery.recent(name, folder)
+            rows = hosted + _recent_sessions(name, folder)
         else:
-            rows = discovery.recent(name, folder)
+            rows = _recent_sessions(name, folder)
         tid = os.getenv("T3CODE_THREAD_ID")
         if name == "t3" and tid and not folder:
             current = next((r for r in rows if r["id"] == tid), None)

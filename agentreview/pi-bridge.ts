@@ -1,4 +1,5 @@
 // Loaded only in Pi sessions started by AgentReview. No global plugin install.
+import { unlinkSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -27,9 +28,16 @@ export default function (pi: ExtensionAPI) {
         } catch { socket.destroy(); }
       });
     });
+    server?.close();
     server = endpoint;
+    const sockPath = join(dir, "pi-" + id + ".sock");
+    try {
+      unlinkSync(sockPath);
+    } catch {
+      /* ignore missing stale socket */
+    }
     endpoint.on("error", () => ctx.ui.notify("AgentReview 接收端不可用", "warning"));
-    endpoint.listen(join(dir, "pi-"+id+".sock"));
+    endpoint.listen(sockPath);
   });
   pi.on("session_shutdown", async () => {
     server?.close();

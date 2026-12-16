@@ -118,13 +118,66 @@ class Session:
         self.last_done = None
         self.msg = ""
         self.done = ""
+        self.console_errors = []
+        self.failed_requests = []
         page.on("framenavigated", self.navigate)
+        page.on("console", self._on_console)
+        page.on("pageerror", self._on_pageerror)
+        page.on("response", self._on_response)
+
+    def _on_console(self, msg):
+        if getattr(msg, "type", None) == "error":
+            text = " ".join(str(msg.text or "").split())[:220]
+            if text:
+                self.console_errors = (self.console_errors + [text])[-8:]
+
+    def _on_pageerror(self, exc):
+        text = " ".join(str(exc or "").split())[:220]
+        if text:
+            self.console_errors = (self.console_errors + [f"PageError: {text}"])[-8:]
+
+    def _on_response(self, resp):
+        if getattr(resp, "status", 0) >= 400:
+            u = urlsplit(str(resp.url))
+            entry = f"{resp.status} {u.path or '/'}"[:180]
+            if entry not in self.failed_requests:
+                self.failed_requests = (self.failed_requests + [entry])[-8:]
+
+    def _lookup_react_component(self, selector: str) -> str:
+        if not selector:
+            return ""
+        try:
+            name = self.page.evaluate(
+                """(sel) => {
+                  const el = document.querySelector(sel);
+                  if (!el) return "";
+                  const key = Object.keys(el).find(
+                    (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")
+                  );
+                  if (!key) return "";
+                  let fiber = el[key];
+                  for (let hops = 0; fiber && hops < 12; hops++, fiber = fiber.return) {
+                    const t = fiber.type;
+                    if (typeof t === "function" || (typeof t === "object" && t)) {
+                      const n = t.displayName || t.name || t.render?.displayName || t.render?.name;
+                      if (n && !String(n).startsWith("_")) return String(n).slice(0, 80);
+                    }
+                  }
+                  return "";
+                }""",
+                selector,
+            )
+            return str(name).strip()[:80] if isinstance(name, str) else ""
+        except (Error, RuntimeError, ValueError, TypeError):
+            return ""
 
     def navigate(self, frame):
         if frame == self.page.main_frame:
             self.ctx = None
             self.next_sync = 0
             self.shot = None
+            self.console_errors = []
+            self.failed_requests = []
 
     def js(self, expr):
         result = self.cdp.send(
@@ -227,10 +280,20 @@ class Session:
         elif a == "add":
             if not self.shot:
                 raise ValueError("请重新选择元素")
-            annotate(self.rid, task["item"], task["text"], self.shot)
+            item = dict(task["item"])
+            if not item.get("component") and item.get("selector"):
+                comp = self._lookup_react_component(item["selector"])
+                if comp:
+                    item["component"] = comp
+            if self.console_errors:
+                item["console_errors"] = list(self.console_errors[-5:])
+            if self.failed_requests:
+                item["failed_requests"] = list(self.failed_requests[-5:])
+            annotate(self.rid, item, task["text"], self.shot)
             self.shot = None
             self.msg = "已添加"
         elif a == "undo":
+            files_to_remove = []
             with db(True) as con:
                 s = get(con, self.rid)
                 items = drafts(s)
@@ -246,9 +309,18 @@ class Session:
                             "DELETE FROM structures WHERE id=? AND v=1 AND p=?",
                             (self.rid, last["page"]),
                         )
+                    else:
+                        if last.get("path"):
+                            files_to_remove.append(last["path"])
+                        files_to_remove.extend(last.get("keyframe_paths") or [])
                     recompute_status(s)
                     save(con, s)
                     self.msg = "已撤回最后一条"
+            for fp in files_to_remove:
+                try:
+                    Path(fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
         elif a == "submit":
             with db() as con:
                 s = get(con, self.rid)

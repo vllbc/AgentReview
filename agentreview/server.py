@@ -54,8 +54,9 @@ def favicon():
 async def local(request, call_next):
     if request.method not in ("GET", "HEAD"):
         origin = request.headers.get("origin")
+        host = request.headers.get("host")
         if request.headers.get("x-review") != "1" or (
-            origin and origin != "http://" + request.headers["host"]
+            origin and (not host or origin != "http://" + host)
         ):
             return Response(status_code=403)
     response = await call_next(request)
@@ -65,25 +66,36 @@ async def local(request, call_next):
     return response
 
 
+_INIT_DBS: set[str] = set()
+
+
 @contextmanager
 def db(write=False):
     folder = Path(os.environ.get("AGENTREVIEW_HOME", Path.home() / ".agentreview"))
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    con = sqlite3.connect(folder / "review.db", timeout=100)
+    db_file = (folder / "review.db").resolve()
+    key = str(db_file)
+    need_init = key not in _INIT_DBS or not db_file.exists()
+    con = sqlite3.connect(db_file, timeout=100)
     try:
+        if need_init:
+            with suppress(sqlite3.Error):
+                con.execute("PRAGMA journal_mode=WAL")
+            with con:
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY,data TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS images(id TEXT,v INTEGER,p INTEGER,data BLOB,PRIMARY KEY(id,v,p))"
+                )
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,thread TEXT,v INTEGER,path TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
+                )
+            _INIT_DBS.add(key)
         with con:
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY,data TEXT)"
-            )
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS images(id TEXT,v INTEGER,p INTEGER,data BLOB,PRIMARY KEY(id,v,p))"
-            )
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,thread TEXT,v INTEGER,path TEXT)"
-            )
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
-            )
             if write:
                 con.execute("BEGIN IMMEDIATE")
             yield con
@@ -185,14 +197,21 @@ def listing(all: bool = False):
                 continue
             item = {k: s[k] for k in ("id", "name", "version")}
             if all:
+                times = [
+                    float(x.get("created") or 0)
+                    for x in s.get("comments", []) + s.get("recordings", [])
+                ]
                 item.update(
                     kind="desktop"
                     if s.get("desktop")
                     else ("web" if s.get("web") else "document"),
                     status=s.get("status", "draft"),
+                    delivery=s.get("delivery"),
+                    batch=s.get("batch"),
                     agent=s.get("agent"),
                     linked=bool(s.get("linked")),
                     count=len(s.get("comments", [])) + len(s.get("recordings", [])),
+                    created=max(times) if times else 0,
                 )
             items.append(item)
         return items
@@ -302,6 +321,35 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "文件上限 50 MB")
     name = Path(file.filename or "").name
+
+    # Validate before rendering so bad revisions fail fast without invoking LibreOffice.
+    if rid:
+        with db() as con:
+            s_pre = get(con, rid, version)
+            if s_pre.get("desktop"):
+                raise HTTPException(409, "桌面批注请使用 desktop-done")
+            if s_pre.get("web"):
+                raise HTTPException(409, "网页请使用 web-done 确认完成")
+            if batch != s_pre.get("batch"):
+                raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
+            pending_pre = any(
+                c["status"] == "submitted" for c in s_pre["comments"]
+            ) or any(r["status"] == "submitted" for r in s_pre.get("recordings", []))
+            if batch and not pending_pre:
+                raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+
+    # Render outside the SQLite write lock so concurrent desktop/web requests never stall.
+    try:
+        rendered_pages, structs = render_document(name, data)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            422, "无法渲染，请检查文件格式、加密或 LibreOffice"
+        ) from exc
+
+    encoded_pages = [png(im) for im in rendered_pages]
+
     with db(True) as con:
         s = (
             get(con, rid, version)
@@ -329,39 +377,32 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
         v = s["version"] + 1
         old = s["versions"][-1]["pages"] if rid else 0
         changes = []
-        try:
-            rendered_pages, structs = render_document(name, data)
-            for n, im in enumerate(rendered_pages, 1):
-                if rid:
-                    prior = (
-                        Image.open(io.BytesIO(image(con, rid, v - 1, n)))
-                        if n <= old
-                        else None
+        n = 0
+        for n, (im, raw_png) in enumerate(zip(rendered_pages, encoded_pages), 1):
+            if rid:
+                prior = (
+                    Image.open(io.BytesIO(image(con, rid, v - 1, n)))
+                    if n <= old
+                    else None
+                )
+                boxes = [
+                    c["box"]
+                    for c in s["comments"]
+                    if c["page"] == n
+                    and (
+                        c["status"] == "submitted"
+                        if pending
+                        else c["status"] != "accepted"
                     )
-                    boxes = [
-                        c["box"]
-                        for c in s["comments"]
-                        if c["page"] == n
-                        and (
-                            c["status"] == "submitted"
-                            if pending
-                            else c["status"] != "accepted"
-                        )
-                    ]
-                    changes.extend(compare(prior, im, boxes, n))
-                con.execute(
-                    "INSERT INTO images VALUES(?,?,?,?)", (s["id"], v, n, png(im))
-                )
-                con.execute(
-                    "INSERT OR REPLACE INTO structures VALUES(?,?,?,?)",
-                    (s["id"], v, n, json.dumps(structs.get(n, []), ensure_ascii=False)),
-                )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(
-                422, "无法渲染，请检查文件格式、加密或 LibreOffice"
-            ) from exc
+                ]
+                changes.extend(compare(prior, im, boxes, n))
+            con.execute(
+                "INSERT INTO images VALUES(?,?,?,?)", (s["id"], v, n, raw_png)
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO structures VALUES(?,?,?,?)",
+                (s["id"], v, n, json.dumps(structs.get(n, []), ensure_ascii=False)),
+            )
         for p in range(n + 1, old + 1):
             changes.append({"page": p, "box": [0, 0, 1, 1], "unexpected": True})
         s["versions"].append(
@@ -505,7 +546,7 @@ def add_recording(
     if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
         raise HTTPException(413, "录制文件为空或超过 50 MB 上限")
     mime = (file.content_type or "video/webm").split(";")[0].strip()
-    ext = ".mp4" if "mp4" in mime else ".webm"
+    ext = ".mp4" if "mp4" in mime else (".mov" if "quicktime" in mime else ".webm")
     with db(True) as con:
         s = get(con, rid, version)
         rec_id = uuid.uuid4().hex
@@ -530,7 +571,7 @@ def add_recording(
                 "id": rec_id,
                 "created": time.time(),
                 "version": version,
-                "page": max(1, min(page, s["versions"][-1]["pages"])),
+                "page": max(1, min(page, max(1, s["versions"][-1]["pages"]))),
                 "duration_ms": max(0, int(duration_ms)),
                 "note": note.strip()[:8000],
                 "transcript": transcript.strip()[:8000],
@@ -584,7 +625,12 @@ def delete_recording(rid: str, rec_id: str):
             raise HTTPException(409, "只能删除尚未发送的录制")
         s["recordings"] = [r for r in s.get("recordings", []) if r["id"] != rec_id]
         recompute_status(s)
-        return save(con, s)
+        saved = save(con, s)
+    for fp in [rec.get("path"), *(rec.get("keyframe_paths") or [])]:
+        if fp:
+            with suppress(OSError):
+                Path(fp).unlink(missing_ok=True)
+    return saved
 
 
 class Submission(Version):
@@ -632,12 +678,16 @@ def submit(rid: str, d: Submission):
         s.update(batch=batch, delivery="sending", sending_at=time.time())
         save(con, s)
     # Commit before waking the agent so it can immediately read the batch.
-    result = agents.deliver(tid, s, batch)
+    result, error_reason = agents.deliver_with_reason(tid, s, batch)
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:
             s.pop("sending_at", None)
             s["delivery"] = result
+            if error_reason:
+                s["delivery_error"] = error_reason
+            else:
+                s.pop("delivery_error", None)
             save(con, s)
         return s
 
@@ -687,7 +737,14 @@ def feedback(rid: str, include_accepted: bool = False):
             for r in s.get("recordings", [])
             if include_accepted or r["status"] != "accepted"
         ]
-    return {
+        editable_path = None
+        if s.get("batch") and not s.get("web") and not s.get("desktop"):
+            row = con.execute(
+                "SELECT path FROM bindings WHERE id=? AND v=?", (rid, s["version"])
+            ).fetchone()
+            if row:
+                editable_path = row[0]
+    out = {
         "id": rid,
         "version": s["version"],
         "name": s["versions"][-1]["name"],
@@ -700,6 +757,9 @@ def feedback(rid: str, include_accepted: bool = False):
         "comments": comments_out,
         "recordings": recordings_out,
     }
+    if editable_path:
+        out["editable_path"] = editable_path
+    return out
 
 
 @app.get(S + "/crop/{cid}")

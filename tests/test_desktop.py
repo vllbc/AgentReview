@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -61,3 +62,85 @@ def test_desktop(client, monkeypatch, mode):  # noqa: F811
         live.complete(rid, "old", "desktop")
     live.complete(rid, data["batch"], "desktop")
     assert client.get(url + "/feedback").json()["comments"][0]["status"] == "review"
+
+
+def test_desktop_markdown_ocr_and_url_sanitization(client, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    res = desktop.send(
+        {
+            "text": "把标题加粗一点",
+            "application": "Brave Browser",
+            "url": "https://user:secret@localhost:3000/settings?token=abc#sec",
+            "ocr_text": "Workspace Settings",
+            "relative_box": [0.1, 0.2, 0.3, 0.08],
+            "element": {
+                "role": "AXButton",
+                "title": "Save",
+                "dom_id": "save-btn",
+                "ancestor_path": ["区块#main", "表单"],
+            },
+            "png": base64.b64encode(img()[1]).decode(),
+        },
+        None,
+    )
+    assert "把标题加粗一点" not in res["message"]
+    assert "review_desktop_done" in res["message"]
+    md = res["markdown"]
+    assert "# AgentReview 桌面批注" in md
+    assert "把标题加粗一点" in md
+    assert "https://localhost:3000/settings" in md
+    assert "token=abc" not in md and "secret" not in md
+    assert "区块#main > 表单" in md
+    assert "Workspace Settings" in md
+    assert "crop-1.png" in md
+    fb = client.get(f"/api/reviews/{res['id']}/feedback").json()
+    m = fb["comments"][0]["matched_elements"][0]
+    assert m["url"] == "https://localhost:3000/settings"
+    assert m["element"]["ancestor_path"] == ["区块#main", "表单"]
+    assert m["ocr_text"] == "Workspace Settings"
+
+
+def test_desktop_recording_fallback_and_cleanup(client, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    fake_mov = tmp_path / "clip.mov"
+    fake_mov.write_bytes(b"\x00\x00\x00\x14ftypqt  " + b"0" * 2048)
+    monkeypatch.setattr(desktop.shutil, "which", lambda _: None)
+    res = desktop.send(
+        {
+            "video_path": str(fake_mov),
+            "duration_ms": 3500,
+            "application": "Brave Browser",
+            "text": "hover 卡顿",
+        },
+        None,
+    )
+    assert res["count"] == 1
+    assert not fake_mov.exists()
+    fb = client.get(f"/api/reviews/{res['id']}/feedback").json()
+    rec = fb["recordings"][0]
+    assert rec["file_path"].endswith(".mov")
+    assert Path(rec["file_path"]).is_file()
+    assert ".mov" in res["markdown"]
+
+
+def test_delete_recording_removes_disk_files(client, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    doc = client.post("/api/reviews", files={"file": img()}).raise_for_status().json()
+    rid = doc["id"]
+    rec_res = client.post(
+        f"/api/reviews/{rid}/recordings",
+        files=[
+            ("file", ("clip.webm", b"webm-bytes" * 200, "video/webm")),
+            ("keyframes", ("kf0.png", img()[1], "image/png")),
+        ],
+        data={"version": "1", "page": "1", "duration_ms": "1200", "note": "demo"},
+        headers={"X-Review": "1"},
+    ).raise_for_status().json()
+    rec = rec_res["recordings"][0]
+    vid_path = Path(rec["path"])
+    kf_path = Path(rec["keyframe_paths"][0])
+    assert vid_path.is_file() and kf_path.is_file()
+    client.delete(
+        f"/api/reviews/{rid}/recordings/{rec['id']}", headers={"X-Review": "1"}
+    ).raise_for_status()
+    assert not vid_path.exists() and not kf_path.exists()

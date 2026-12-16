@@ -6,9 +6,19 @@ import sqlite3
 import subprocess
 import uuid
 from contextlib import closing, suppress
+from datetime import datetime
 from pathlib import Path
 
 from . import t3
+
+
+def _parse_iso_ts(raw) -> float:
+    if isinstance(raw, (int, float)):
+        return float(raw / 1000.0 if raw > 1e12 else raw)
+    if isinstance(raw, str) and raw.strip():
+        with suppress(ValueError):
+            return datetime.fromisoformat(raw.strip()).timestamp()
+    return 0.0
 
 # App bundles and CLI aliases are separate signals. A GUI alone is not a transport.
 CATALOG = {
@@ -88,43 +98,64 @@ def codex_sessions(root):
         ):
             cols = {r[1] for r in con.execute("pragma table_info(threads)")}
             title = "coalesce(nullif(name,''), title)" if "name" in cols else "title"
-            query = f"select id,cwd,substr({title},1,80) from threads where archived=0"
+            updated_col = "updated_at" if "updated_at" in cols else "0"
+            branch_col = "git_branch" if "git_branch" in cols else "''"
+            query = f"select id,cwd,substr({title},1,80),{updated_col},{branch_col} from threads where archived=0"
             if "agent_role" in cols:
                 query += " and agent_role is null"
-            for sid, cwd, title in con.execute(
+            for sid, cwd, title, updated_at, branch in con.execute(
                 query + " order by updated_at desc limit 300"
             ):
-                yield sid, cwd, title
+                yield sid, cwd, title, _parse_iso_ts(updated_at), (branch or "")
             return
 
 
 def claude_sessions(root):
-    # Read bounded metadata from the beginning/end. Never use message bodies as titles.
+    # Scan bounded metadata lines across the file (aiTitle/customTitle can appear mid-file).
+    # Never use message bodies as titles.
     paths = [
         (p.stat().st_mtime, p)
         for p in root.glob("*/*.jsonl")
         if p.is_file() and not p.is_symlink()
     ]
-    for _, p in sorted(paths, reverse=True)[:200]:
+    for mtime, p in sorted(paths, reverse=True)[:200]:
         with suppress(OSError, ValueError), p.open("rb") as f:
             sid = str(uuid.UUID(p.stem))
-            head = f.read(32768)
-            f.seek(max(len(head), p.stat().st_size - 8192))
-            cwd = title = None
-            for line in head.splitlines() + f.read(8192).splitlines():
+            cwd = custom_title = ai_title = slug = None
+            has_main_event = False
+            saw_any = False
+            for idx, line in enumerate(f):
+                if idx >= 4000:
+                    break
+                if len(line) > 32768:
+                    continue
+                want_cwd = cwd is None and b'"cwd"' in line
+                want_title = (
+                    b'"customTitle"' in line
+                    or b'"aiTitle"' in line
+                    or b'"slug"' in line
+                )
+                if not want_cwd and not want_title:
+                    continue
                 with suppress(ValueError):
                     event = json.loads(line)
-                    if not isinstance(event, dict) or event.get("isSidechain"):
+                    if not isinstance(event, dict):
                         continue
-                    cwd = cwd or event.get("cwd")
-                    title = (
-                        event.get("customTitle")
-                        or event.get("aiTitle")
-                        or event.get("slug")
-                        or title
-                    )
-            if cwd:
-                yield sid, cwd, title
+                    saw_any = True
+                    if event.get("isSidechain"):
+                        continue
+                    has_main_event = True
+                    if not cwd and isinstance(event.get("cwd"), str):
+                        cwd = event["cwd"]
+                    if isinstance(event.get("customTitle"), str) and event["customTitle"].strip():
+                        custom_title = event["customTitle"]
+                    if isinstance(event.get("aiTitle"), str) and event["aiTitle"].strip():
+                        ai_title = event["aiTitle"]
+                    if isinstance(event.get("slug"), str) and event["slug"].strip():
+                        slug = event["slug"]
+            title = custom_title or ai_title or slug
+            if cwd and (has_main_event or not saw_any):
+                yield sid, cwd, title, float(mtime), ""
 
 
 def pi_sessions():
@@ -135,9 +166,48 @@ def pi_sessions():
         root.glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True
     )[:120]:
         with suppress(OSError, ValueError, KeyError), p.open("rb") as f:
+            mtime = p.stat().st_mtime
             header = json.loads(f.readline(8192))
             if isinstance(header, dict) and header.get("type") == "session":
-                yield header["id"], header["cwd"], header.get("timestamp")
+                title = header.get("name") or header.get("title")
+                for _ in range(40):
+                    raw = f.readline(8192)
+                    if not raw:
+                        break
+                    if b'"name"' in raw or b'"title"' in raw:
+                        with suppress(ValueError):
+                            ev = json.loads(raw)
+                            if isinstance(ev, dict) and ev.get("type") in (
+                                "session_info",
+                                "session",
+                            ):
+                                title = ev.get("name") or ev.get("title") or title
+                ts = _parse_iso_ts(header.get("timestamp")) or float(mtime)
+                fallback = f"{Path(header['cwd']).name} · Pi"
+                yield header["id"], header["cwd"], title or fallback, ts, ""
+
+
+def gemini_sessions():
+    root = Path(os.getenv("GEMINI_HOME", Path.home() / ".gemini")) / "tmp"
+    if not root.is_dir():
+        return
+    files = sorted(
+        root.glob("*/chats/session-*.json"),
+        key=lambda f: f.stat().st_mtime,
+        reverse=True,
+    )[:80]
+    for p in files:
+        with suppress(OSError, ValueError, KeyError):
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if not isinstance(data, dict):
+                continue
+            sid = str(data.get("sessionId") or p.stem.removeprefix("session-"))
+            cwd = data.get("projectPath") or data.get("cwd") or str(Path.home())
+            title = data.get("summary") or data.get("title") or f"Gemini · {sid[:8]}"
+            ts = _parse_iso_ts(data.get("lastUpdated") or data.get("startTime")) or float(
+                p.stat().st_mtime
+            )
+            yield sid, cwd, title, ts, ""
 
 
 def agy_sessions(folder):
@@ -157,6 +227,11 @@ def agy_sessions(folder):
         fields = line.split(None, 6)
         if fields:
             with suppress(ValueError):
+                ts = (
+                    _parse_iso_ts(f"{fields[3]}T{fields[4]}")
+                    if len(fields) >= 5
+                    else 0.0
+                )
                 yield (
                     str(uuid.UUID(fields[0])),
                     str(folder or Path.home()),
@@ -165,47 +240,80 @@ def agy_sessions(folder):
                     else f"未命名 · {fields[3]} {fields[4]}"
                     if len(fields) >= 5
                     else None,
+                    ts,
+                    "",
                 )
+
+
+def _t3_project_candidates(project=None) -> list[str]:
+    if project:
+        return [str(Path(project).resolve())]
+    seen: list[str] = []
+    candidates = [Path.home()]
+    with suppress(OSError):
+        candidates.append(Path.cwd())
+    with suppress(OSError, ValueError):
+        from . import agents
+
+        cfg = agents.settings()
+        if cfg.get("project"):
+            candidates.append(Path(cfg["project"]))
+    for c in candidates:
+        with suppress(OSError):
+            resolved = str(c.expanduser().resolve())
+            if Path(resolved).is_dir() and resolved not in seen:
+                seen.append(resolved)
+    return seen or [str(Path.home().resolve())]
 
 
 def t3_sessions(project=None, *, history=False):
     """Settled is a completion marker. Archived threads and children stay hidden."""
-    folder = str(Path(project or Path.home()).resolve())
-    try:
-        threads = json.loads(
-            t3.command("thread", "list", "--project", folder, "--json", timeout=4)
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-    if not isinstance(threads, list):
-        return []
     rows = []
-    for t in threads:
-        if (
-            not isinstance(t, dict)
-            or not t.get("threadId")
-            or t.get("archived")
-            or t.get("parentThreadId")
-        ):
-            continue
-        if t.get("settled") and not history:
-            continue
-        row = {
-            "id": t["threadId"],
-            "project": folder,
-            "title": " ".join(str(t.get("title") or "未命名").split()),
-        }
-        if history:
-            row.update(
-                source="t3",
-                provider=str(t.get("providerInstanceId") or ""),
-                settled=bool(t.get("settled")),
+    seen_ids: set[str] = set()
+    for folder in _t3_project_candidates(project):
+        try:
+            threads = json.loads(
+                t3.command("thread", "list", "--project", folder, "--json", timeout=4)
             )
-        rows.append(row)
+        except FileNotFoundError:
+            break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if not isinstance(threads, list):
+            continue
+        for t in threads:
+            if (
+                not isinstance(t, dict)
+                or not t.get("threadId")
+                or t.get("archived")
+                or t.get("parentThreadId")
+            ):
+                continue
+            if t.get("settled") and not history:
+                continue
+            tid = t["threadId"]
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            row = {
+                "id": tid,
+                "project": folder,
+                "title": " ".join(str(t.get("title") or "未命名").split()),
+            }
+            if history:
+                row.update(
+                    source="t3",
+                    provider=str(t.get("providerInstanceId") or ""),
+                    settled=bool(t.get("settled")),
+                    updated_at=_parse_iso_ts(t.get("updatedAt") or t.get("createdAt")),
+                )
+            rows.append(row)
+    if history and len(rows) > 1 and any(r.get("updated_at") for r in rows):
+        rows.sort(key=lambda r: float(r.get("updated_at") or 0), reverse=True)
     return rows
 
 
-def recent(agent, project=None):
+def recent(agent, project=None, *, include_meta=False):
     """Return local candidates for explicit selection only."""
     result = []
     folder = Path(project).resolve() if project else None
@@ -223,13 +331,18 @@ def recent(agent, project=None):
             )
         elif agent == "pi":
             rows = pi_sessions()
+        elif agent == "gemini":
+            rows = gemini_sessions()
         elif agent == "agy":
             rows = agy_sessions(folder)
         elif agent == "t3":
             return t3_sessions(folder)[:60]
         else:
             return []
-        for sid, cwd, title in rows:
+        for entry in rows:
+            sid, cwd, title = entry[:3]
+            updated_at = entry[3] if len(entry) > 3 else 0.0
+            branch = entry[4] if len(entry) > 4 else ""
             if (
                 not isinstance(cwd, str)
                 or not Path(cwd).is_absolute()
@@ -237,17 +350,26 @@ def recent(agent, project=None):
             ):
                 continue
             with suppress(ValueError, TypeError):
-                sid = str(uuid.UUID(str(sid)))
+                if agent != "gemini":
+                    sid = str(uuid.UUID(str(sid)))
+                else:
+                    sid = str(sid).strip()
+                    if not sid or sid.startswith("-"):
+                        continue
                 path = Path(cwd).resolve()
                 if folder and path != folder:
                     continue
-                result.append(
-                    {
-                        "id": sid,
-                        "project": str(path),
-                        "title": " ".join(str(title or "未命名").split())[:50],
-                    }
-                )
+                item = {
+                    "id": sid,
+                    "project": str(path),
+                    "title": " ".join(str(title or "未命名").split())[:50],
+                }
+                if include_meta:
+                    if updated_at:
+                        item["updated_at"] = float(updated_at)
+                    if branch:
+                        item["branch"] = str(branch)[:60]
+                result.append(item)
                 if len(result) >= 60:
                     break
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):

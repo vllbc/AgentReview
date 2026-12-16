@@ -105,3 +105,55 @@ def test_mixed_queue_falls_back_to_copy(tmp_path, monkeypatch):
         )["delivery"]
         == "local"
     )
+
+
+def test_claude_large_jsonl_midfile_title_and_codex_meta(tmp_path, monkeypatch):
+    sid = str(uuid.uuid4())
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    path = tmp_path / "projects" / "big"
+    path.mkdir(parents=True)
+    # Place aiTitle beyond the initial 32KB head and before the final 8KB tail.
+    pad_line = json.dumps({"cwd": str(path), "blob": "x" * 5000})
+    mid_title = json.dumps({"cwd": str(path), "aiTitle": "修复深层标题解析"})
+    (path / (sid + ".jsonl")).write_text(
+        "\n".join([pad_line] * 10 + [mid_title] + [pad_line] * 6), encoding="utf-8"
+    )
+    rows = discovery.recent("claude", include_meta=True)
+    assert len(rows) == 1
+    assert rows[0]["title"] == "修复深层标题解析"
+    assert rows[0]["updated_at"] > 0
+
+    with sqlite3.connect(tmp_path / "state_6.sqlite") as con:
+        con.execute("create table threads(id,cwd,title,updated_at,archived,git_branch)")
+        con.execute(
+            "insert into threads values (?,?,?,?,?,?)",
+            (sid, str(path), "codex chat", 1700000000, 0, "feat/ui"),
+        )
+    crows = discovery.recent("codex", include_meta=True)
+    assert crows[0]["branch"] == "feat/ui" and crows[0]["updated_at"] == 1700000000.0
+
+
+def test_codex_queue_fallback_to_resume(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.setattr(agents, "installed", lambda name: "/bin/sh")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cfg = agents.configure("codex", tmp_path, session_id="chosen")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            assert cmd[1] == "queue"
+            return subprocess.CompletedProcess(cmd, 1, "", "no active daemon")
+        assert cmd[:3] == ["/usr/bin/open", "-a", "Terminal"]
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert (
+        agents.deliver(agents.resolve(cfg=cfg), {"id": "doc", "version": 1}, "batch")
+        == "launched"
+    )
+    assert len(calls) == 2

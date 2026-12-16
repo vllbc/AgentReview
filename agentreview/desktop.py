@@ -10,14 +10,31 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import UploadFile
 from PIL import Image, ImageDraw
+from starlette.datastructures import Headers
 
 from . import agents, live, messages
 from .cli import ensure_server
 from .server import Submission, add_recording, db, get, save, submit
+
+
+def _sanitize_url(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        u = urlsplit(raw.strip())
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    netloc = f"{host}:{u.port}" if u.port else host
+    return urlunsplit((u.scheme, netloc, u.path, "", ""))[:500]
 
 
 def _sanitize_element(raw):
@@ -35,7 +52,41 @@ def _sanitize_element(raw):
         ]
         if clean_cls:
             out["dom_classes"] = clean_cls[:8]
+    ancestors = raw.get("ancestor_path")
+    if isinstance(ancestors, list):
+        clean_anc = [
+            a.strip()[:80] for a in ancestors if isinstance(a, str) and a.strip()
+        ]
+        if clean_anc:
+            out["ancestor_path"] = clean_anc[:6]
     return out or None
+
+
+def _probe_duration_sec(video_path: Path, fallback_ms: int = 0) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        with suppress(OSError, ValueError, subprocess.SubprocessError):
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                val = float(res.stdout.strip())
+                if val > 0:
+                    return val
+    return max(0.5, float(fallback_ms or 0) / 1000.0)
 
 
 def _attach_recording(rid: str, entry: dict):
@@ -56,6 +107,8 @@ def _attach_recording(rid: str, entry: dict):
                     "-y",
                     "-i",
                     str(src),
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -77,24 +130,40 @@ def _attach_recording(rid: str, entry: dict):
             ):
                 video_path = mp4_out
                 mime = "video/mp4"
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-vf",
-                    "fps=1,scale='min(1280,iw)':-2",
-                    "-frames:v",
-                    "4",
-                    str(tmp_dir / "kf-%02d.png"),
-                ],
-                capture_output=True,
-                check=False,
-                timeout=20,
-            )
-            for kf in sorted(tmp_dir.glob("kf-*.png"))[:4]:
-                keyframes_bytes.append(kf.read_bytes())
+            dur = _probe_duration_sec(video_path, int(entry.get("duration_ms") or 0))
+            if dur <= 1.2:
+                stamps = [0.0]
+            elif dur <= 3.5:
+                stamps = [0.1, dur * 0.5, max(0.2, dur - 0.15)]
+            else:
+                stamps = [
+                    0.15,
+                    dur * 0.33,
+                    dur * 0.66,
+                    max(0.2, dur - 0.2),
+                ]
+            for idx, ts in enumerate(stamps):
+                kf_file = tmp_dir / f"kf-{idx:02d}.png"
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-ss",
+                        f"{ts:.2f}",
+                        "-i",
+                        str(video_path),
+                        "-vf",
+                        "scale='min(1280,iw)':-2",
+                        "-frames:v",
+                        "1",
+                        str(kf_file),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                if kf_file.is_file() and kf_file.stat().st_size > 100:
+                    keyframes_bytes.append(kf_file.read_bytes())
         video_bytes = video_path.read_bytes()
         if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
             raise ValueError("录制文件过大或为空")
@@ -116,21 +185,22 @@ def _attach_recording(rid: str, entry: dict):
         ]
         note_parts = []
         if entry.get("application"):
-            note_parts.append(f"[{entry['application']}]")
-        if entry.get("url"):
-            note_parts.append(entry["url"])
+            note_parts.append(f"[{str(entry['application'])[:80]}]")
+        safe_url = _sanitize_url(entry.get("url"))
+        if safe_url:
+            note_parts.append(safe_url)
         elif entry.get("window"):
-            note_parts.append(entry["window"])
+            note_parts.append(str(entry["window"])[:160])
         user_note = (entry.get("text") or "").strip()
         if user_note:
             note_parts.append(user_note)
         note = " ".join(note_parts)[:4000]
-        add_recording(
+        saved = add_recording(
             rid,
             file=UploadFile(
                 filename="recording.mp4" if mime == "video/mp4" else "recording.mov",
                 file=io.BytesIO(video_bytes),
-                headers={"content-type": mime},
+                headers=Headers({"content-type": mime}),
             ),
             version=1,
             page=page_num,
@@ -139,6 +209,17 @@ def _attach_recording(rid: str, entry: dict):
             transcript="",
             keyframes=kf_uploads,
         )
+        recs = saved.get("recordings") or []
+        return recs[-1] if recs else None
+
+
+def _clean_rect(raw, length=4):
+    if not isinstance(raw, (list, tuple)) or len(raw) != length:
+        return None
+    try:
+        return [round(float(v), 4) for v in raw]
+    except (TypeError, ValueError):
+        return None
 
 
 def send(data, tid):
@@ -150,16 +231,34 @@ def send(data, tid):
     # Never silently send a mixed batch to the last selected conversation.
     if any("target" in e and (e["target"] or None) != tid for e in entries):
         tid = None
-    apps = [e.get("application") for e in entries if e.get("application")]
+    apps = [
+        str(e.get("application")).strip()[:80]
+        for e in entries
+        if isinstance(e.get("application"), str) and e.get("application").strip()
+    ]
     unique_apps = list(dict.fromkeys(apps))
     session_name = f"Desktop · {unique_apps[0]}" if len(unique_apps) == 1 else "Desktop"
     rid = live.create_session(session_name, tid, "desktop")
+    crop_dir = agents.home() / "artifacts" / rid / "crops"
+    rich_entries: list[dict] = []
 
-    for entry in entries:
+    for idx, entry in enumerate(entries, 1):
+        safe_url = _sanitize_url(entry.get("url"))
+        meta = {
+            "text": (entry.get("text") or "").strip()[:4000],
+            "application": str(entry.get("application") or "").strip()[:100] or None,
+            "window": str(entry.get("window") or "").strip()[:200] or None,
+            "document": str(entry.get("document") or "").strip()[:500] or None,
+            "url": safe_url,
+        }
         if entry.get("video_path"):
-            _attach_recording(rid, entry)
+            rec = _attach_recording(rid, entry)
+            if rec:
+                meta["video_file_path"] = rec.get("path")
+                meta["keyframe_paths"] = rec.get("keyframe_paths") or []
+            rich_entries.append(meta)
             continue
-        text = (entry.get("text") or "").strip()
+        text = meta["text"]
         if not 0 < len(text) <= 4000:
             raise ValueError("请填写 1 至 4000 字批注")
         raw = base64.b64decode(entry["png"], validate=True)
@@ -168,35 +267,57 @@ def send(data, tid):
                 raise ValueError("请选择较小的截图")
             clean = io.BytesIO()
             im.convert("RGB").save(clean, "PNG")
-        item = {
-            k: entry[k]
-            for k in (
-                "application",
-                "bundle_id",
-                "window",
-                "document",
-                "url",
-                "screen_rect",
-                "kind",
-            )
-            if entry.get(k)
-        }
+            png_bytes = clean.getvalue()
+        crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        crop_file = crop_dir / f"crop-{idx}.png"
+        crop_file.write_bytes(png_bytes)
+
+        item: dict = {}
+        for k, limit in (
+            ("application", 100),
+            ("bundle_id", 160),
+            ("window", 200),
+            ("document", 500),
+            ("kind", 40),
+            ("ocr_text", 600),
+        ):
+            v = entry.get(k)
+            if isinstance(v, str) and v.strip():
+                item[k] = v.strip()[:limit]
+        if safe_url:
+            item["url"] = safe_url
+        for rk in ("screen_rect", "window_rect", "relative_box"):
+            rect = _clean_rect(entry.get(rk))
+            if rect:
+                item[rk] = rect
         elem = _sanitize_element(entry.get("element"))
         if elem:
             item["element"] = elem
+        item["crop_path"] = str(crop_file)
         item.update(type="desktop", box=[0, 0, 1, 1])
-        live.annotate(rid, item, text, clean.getvalue())
+        live.annotate(rid, item, text, png_bytes)
+        meta.update(
+            element=elem,
+            ocr_text=item.get("ocr_text"),
+            relative_box=item.get("relative_box"),
+            crop_path=str(crop_file),
+        )
+        rich_entries.append(meta)
 
     state = submit(rid, Submission(version=1, notify=bool(tid)))
     for entry in entries:
         if entry.get("video_path"):
             Path(entry["video_path"]).unlink(missing_ok=True)
-    return {
+    out = {
         "id": rid,
         "count": len(entries),
         "delivery": state.get("delivery", "local"),
         "message": messages.desktop_message(rid, state["batch"]),
+        "markdown": messages.desktop_markdown(rid, state["batch"], rich_entries),
     }
+    if state.get("delivery_error"):
+        out["delivery_error"] = state["delivery_error"]
+    return out
 
 
 def _render_app_icon(size: int) -> Image.Image:
@@ -342,6 +463,10 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                     "AVFoundation",
                     "-framework",
                     "CoreMedia",
+                    "-framework",
+                    "Vision",
+                    "-framework",
+                    "ServiceManagement",
                     str(src),
                     "-o",
                     str(out),
@@ -465,10 +590,17 @@ def build_dmg(output: Path | None = None) -> dict:
     }
 
 
+def _lock_path() -> Path:
+    env_home = os.getenv("AGENTREVIEW_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve() / "desktop.lock"
+    return Path.home() / "Library/Application Support/AgentReview/desktop.lock"
+
+
 def _lock_held() -> bool:
     import fcntl
 
-    lock_path = Path.home() / "Library/Application Support/AgentReview/desktop.lock"
+    lock_path = _lock_path()
     if not lock_path.exists():
         return False
     fd = os.open(lock_path, os.O_RDWR)

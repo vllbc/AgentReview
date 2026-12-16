@@ -5,6 +5,7 @@ desktop) share one continuous workspace session per (agent, project) unless
 explicitly reset.
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import discovery, messages, t3
@@ -93,18 +94,36 @@ def get_session(cfg: dict) -> dict:
     return entry
 
 
+@contextmanager
+def _sessions_lock():
+    home().mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    lock_file = home() / "sessions.lock"
+    with lock_file.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def record_turn(cfg: dict, session_id: str | None = None) -> dict:
     if cfg.get("agent") not in CLIENTS:
         return {}
     key = session_key(cfg)
-    sessions = _load_sessions()
-    entry = get_session(cfg)
-    if session_id:
-        entry["session_id"] = session_id
-    entry["turns"] = int(entry.get("turns", 0)) + 1
-    sessions[key] = entry
-    _save_sessions(sessions)
-    return entry
+    with _sessions_lock():
+        sessions = _load_sessions()
+        entry = get_session(cfg)
+        if session_id:
+            entry["session_id"] = session_id
+        entry["turns"] = int(entry.get("turns", 0)) + 1
+        sessions[key] = entry
+        _save_sessions(sessions)
+        return entry
 
 
 def reset_session(cfg: dict | None = None) -> dict:
@@ -112,11 +131,12 @@ def reset_session(cfg: dict | None = None) -> dict:
     if cfg.get("agent") not in CLIENTS:
         return {}
     key = session_key(cfg)
-    sessions = _load_sessions()
-    fresh = {"session_id": str(uuid.uuid4()), "turns": 0}
-    sessions[key] = fresh
-    _save_sessions(sessions)
-    return fresh
+    with _sessions_lock():
+        sessions = _load_sessions()
+        fresh = {"session_id": str(uuid.uuid4()), "turns": 0}
+        sessions[key] = fresh
+        _save_sessions(sessions)
+        return fresh
 
 
 def installed(name):
@@ -462,12 +482,16 @@ def _try_codex_queue(cfg: dict, prompt: str) -> bool:
             return True
         if res.returncode < 0:
             raise subprocess.TimeoutExpired("codex queue", 10)
-        if (
-            "unrecognized subcommand" not in res.stderr
-            and "unexpected argument" not in res.stderr
-        ):
-            raise ValueError("Codex 未确认入队，请核对目标会话")
+        # Fall back to interactive `codex resume` when queue daemon/subcommand isn't live.
+        return False
     return False
+
+
+def _pi_socket_key(sid: str) -> str:
+    try:
+        return "pi-" + uuid.UUID(str(sid)).hex
+    except ValueError:
+        return "pi-" + hashlib.sha256(str(sid).encode("utf-8")).hexdigest()[:32]
 
 
 def launch_terminal(cfg, prompt):
@@ -490,7 +514,7 @@ def launch_terminal(cfg, prompt):
         "AGENTREVIEW_PORT": os.getenv("AGENTREVIEW_PORT", "7823"),
     }
     if cfg["agent"] == "pi" and os.name == "posix":
-        result = inbox.send("pi-" + uuid.UUID(session["session_id"]).hex, prompt)
+        result = inbox.send(_pi_socket_key(session["session_id"]), prompt)
         if result != "blocked":
             if result == "sent":
                 record_turn(cfg, session["session_id"])
@@ -544,7 +568,7 @@ def launch_terminal(cfg, prompt):
     return "launched"
 
 
-def deliver(target, s, batch):
+def deliver_with_reason(target, s, batch):
     rid = s["id"]
     version = s["version"]
     if not is_cli(target):
@@ -555,15 +579,32 @@ def deliver(target, s, batch):
             if s.get("web")
             else t3.deliver
         )
-        return adapter(target, rid, version, batch)
+        res = adapter(target, rid, version, batch)
+        err = (
+            "目标 T3 会话忙碌、已归档或不可达"
+            if res == "blocked"
+            else ("T3 投递超时，请确认是否已收到" if res == "uncertain" else None)
+        )
+        return res, err
     cli = shlex.quote(_executable_path())
     prompt = messages.message(rid, version, batch, s.get("web"), s.get("desktop"), cli)
     try:
-        return launch_terminal(json.loads(target), prompt)
+        res = launch_terminal(json.loads(target), prompt)
+        err = (
+            "在线接收者已超时或未在等待，请在原对话重新运行 listen"
+            if res == "blocked"
+            else ("投递状态未确认，请检查目标会话是否已收到" if res == "uncertain" else None)
+        )
+        return res, err
     except subprocess.TimeoutExpired:
-        return "uncertain"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return "blocked"
+        return "uncertain", "投递超时，请先检查目标终端或会话是否已收到"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return "blocked", str(exc)[:200]
+
+
+def deliver(target, s, batch):
+    res, _ = deliver_with_reason(target, s, batch)
+    return res
 
 
 def bind(rid, path, tid):

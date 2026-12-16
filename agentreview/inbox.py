@@ -58,26 +58,51 @@ def listen(name, seconds=90, receiver=None):
     }
     path = folder() / f"{key}.sock"
     meta = path.with_suffix(".json")
+    if path.exists():
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(path))
+                raise ValueError("该接收者已在其他会话中等待")
+            except (FileNotFoundError, ConnectionRefusedError):
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ValueError("该接收者已在其他会话中等待") from exc
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         try:
-            server.listen(1)
-            server.settimeout(seconds)
+            server.listen(4)
+            deadline = time.monotonic() + seconds
             meta.write_text(json.dumps(data))
-            try:
-                conn, _ = server.accept()
-            except TimeoutError:
-                return {"receiver": key, "status": "timeout"}
-            with conn:
-                conn.settimeout(5)
-                with conn.makefile("rb") as stream:
-                    body = json.loads(stream.readline(65536))
-                conn.sendall(b"ok\n")
-                return {
-                    "receiver": key,
-                    "status": "received",
-                    "message": body["message"],
-                }
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"receiver": key, "status": "timeout"}
+                server.settimeout(remaining)
+                try:
+                    conn, _ = server.accept()
+                except TimeoutError:
+                    return {"receiver": key, "status": "timeout"}
+                with conn:
+                    conn.settimeout(5)
+                    try:
+                        with conn.makefile("rb") as stream:
+                            raw = stream.readline(65536)
+                        if not raw:
+                            continue
+                        body = json.loads(raw)
+                        if not isinstance(body, dict) or not isinstance(
+                            body.get("message"), str
+                        ):
+                            continue
+                        conn.sendall(b"ok\n")
+                        return {
+                            "receiver": key,
+                            "status": "received",
+                            "message": body["message"],
+                        }
+                    except (OSError, ValueError, KeyError):
+                        continue
         finally:
             meta.unlink(missing_ok=True)
             path.unlink(missing_ok=True)

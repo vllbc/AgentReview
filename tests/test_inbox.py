@@ -79,3 +79,27 @@ def test_expiry(tmp_path, monkeypatch):
     assert result["status"] == "timeout" and not inbox.available()
     assert inbox.send(result["receiver"], "late") == "blocked"
     assert not list(inbox.folder().glob("*.sock"))
+
+
+def test_stale_socket_and_malformed_payload_recovery(tmp_path, monkeypatch):
+    import socket
+    import uuid
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    key = uuid.uuid4().hex
+    stale = inbox.folder() / f"{key}.sock"
+    # Create an orphaned socket file with nobody listening
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(str(stale))
+    assert stale.exists()
+
+    with ThreadPoolExecutor() as pool:
+        fut = pool.submit(inbox.listen, "recover", 4, key)
+        wait_online()
+        # Send malformed garbage first; listener must survive and accept next valid message
+        with socket.socket(socket.AF_UNIX) as bad:
+            bad.connect(str(stale))
+            bad.sendall(b"not-json\n")
+        assert inbox.send(key, "valid-msg") == "sent"
+        res = fut.result(timeout=4)
+        assert res["status"] == "received" and res["message"] == "valid-msg"

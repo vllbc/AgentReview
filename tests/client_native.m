@@ -51,28 +51,67 @@
                 @{@"id" : @"manual", @"name" : @"手动复制", @"mode" : @"Zed、Gemini"}
             ]
         };
+    if ([info[@"client"] isEqual:@"history"])
+        return @{
+            @"items" : @[
+                @{
+                    @"id" : @"rev123",
+                    @"name" : @"Desktop · Brave Browser",
+                    @"kind" : @"desktop",
+                    @"status" : @"submitted",
+                    @"delivery" : @"sent",
+                    @"completed" : @NO,
+                    @"agent" : @"Codex",
+                    @"count" : @2,
+                    @"created" : @([[NSDate date] timeIntervalSince1970] - 120),
+                    @"preview" : @"把按钮改成浅蓝色并缩小间距",
+                    @"message" : @"[AgentReview Desktop] rev123",
+                    @"markdown" : @"# AgentReview 桌面批注\n- 把按钮改成浅蓝色并缩小间距"
+                },
+                @{
+                    @"id" : @"rev456",
+                    @"name" : @"Desktop · Keynote",
+                    @"kind" : @"desktop",
+                    @"status" : @"review",
+                    @"delivery" : @"sent",
+                    @"completed" : @YES,
+                    @"agent" : @"T3",
+                    @"count" : @1,
+                    @"created" : @([[NSDate date] timeIntervalSince1970] - 3600),
+                    @"preview" : @"第 3 页图表标题字号放大",
+                    @"message" : @"[AgentReview Desktop] rev456",
+                    @"markdown" : @"# AgentReview 桌面批注\n- 第 3 页图表标题字号放大"
+                }
+            ]
+        };
     if ([info[@"client"] isEqual:@"sessions"])
         return @{
             @"sessions" : @[
                 @{
                     @"id" : @"abc00112",
                     @"title" : @"优化工作台的数据面板",
-                    @"project" : @"/Projects/atlas"
+                    @"project" : @"/Projects/atlas",
+                    @"branch" : @"main",
+                    @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 180)
                 },
                 @{
                     @"id" : @"fce23809",
                     @"title" : @"AgentReview 客户端设计",
-                    @"project" : @"/Projects/agentreview"
+                    @"project" : @"/Projects/agentreview",
+                    @"branch" : @"feat/native-ui",
+                    @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 2400)
                 },
                 @{
                     @"id" : @"c9f56d81",
                     @"title" : @"Refine onboarding and keyboard shortcuts",
-                    @"project" : @"/Projects/studio"
+                    @"project" : @"/Projects/studio",
+                    @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 7200)
                 },
                 @{
                     @"id" : @"a3f96c08",
                     @"title" : @"调整年度报告的字体与图表间距",
-                    @"project" : @"/Projects/atlas"
+                    @"project" : @"/Projects/atlas",
+                    @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 90000)
                 }
             ]
         };
@@ -122,27 +161,54 @@ int main(void) {
                   exit(45);
               [desk general:nil];
               snapshot(desk.client.contentView, @"general");
-              [desk displayAgent:desk.agentRows[3]];
-              desk.loadID++;
-              desk.sessions = @[ @{
-                  @"id" : @"hosted",
-                  @"source" : @"t3",
-                  @"provider" : @"antigravity_2",
-                  @"title" : @"Example",
-                  @"project" : @"/tmp",
-                  @"settled" : @YES
-              } ];
-              [desk drawSessions];
-              [desk.conversations.documentView.subviews.firstObject performClick:nil];
-              [desk.connect performClick:nil];
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
-                             ^{
-                               if (![desk.target isEqual:@"hosted"] || ![desk.activeAgent isEqual:@"t3"])
-                                   exit(46);
-                               [desk testCaptureVisibility];
-                               [desk.client close];
-                               NSLog(@"Native client search, selection, binding and settings OK");
-                               exit(0);
+              [desk showHistory:nil];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+                             dispatch_get_main_queue(), ^{
+                               if (desk.historyItems.count != 2)
+                                   exit(53);
+                               snapshot(desk.client.contentView, @"history");
+                               // Verify ARMarkupCanvas compositing & undo
+                               ARMarkupCanvas *cv = [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
+                               cv.image = [NSImage imageWithSize:NSMakeSize(200, 120)
+                                                         flipped:NO
+                                                  drawingHandler:^BOOL(NSRect r) {
+                                                    [NSColor.whiteColor setFill];
+                                                    NSRectFill(r);
+                                                    return YES;
+                                                  }];
+                               ARMarkupShape *sh = [ARMarkupShape new];
+                               sh.tool = ARMarkupToolArrow;
+                               sh.startNorm = NSMakePoint(0.2, 0.2);
+                               sh.endNorm = NSMakePoint(0.8, 0.8);
+                               [cv.shapes addObject:sh];
+                               if (!pngFor([cv renderedImage]).length)
+                                   exit(54);
+                               [cv undoLast];
+                               if (cv.shapes.count != 0)
+                                   exit(55);
+                               [desk displayAgent:desk.agentRows[3]];
+                               desk.loadID++;
+                               desk.sessions = @[ @{
+                                   @"id" : @"hosted",
+                                   @"source" : @"t3",
+                                   @"provider" : @"antigravity_2",
+                                   @"title" : @"Example",
+                                   @"project" : @"/tmp",
+                                   @"settled" : @YES
+                               } ];
+                               [desk drawSessions];
+                               [desk.conversations.documentView.subviews.firstObject performClick:nil];
+                               [desk.connect performClick:nil];
+                               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                              dispatch_get_main_queue(), ^{
+                                                if (![desk.target isEqual:@"hosted"] ||
+                                                    ![desk.activeAgent isEqual:@"t3"])
+                                                    exit(46);
+                                                [desk testCaptureVisibility];
+                                                [desk.client close];
+                                                NSLog(@"Native client search, history, markup, binding and settings OK");
+                                                exit(0);
+                                              });
                              });
             });
           });

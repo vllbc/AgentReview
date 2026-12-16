@@ -70,17 +70,24 @@ For a walkthrough, choose **录制** (Record), point or draw, then click **完�
 
 ## macOS desktop annotations
 
-Drag the six dots on the left of the toolbar to reposition it. The saved position accounts for display and toolbar size. Select **通用设置 → 恢复自动定位** to follow the active window again.
+Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
+
+- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates.
+- **Built-in visual markup & PII redaction**: Draw **arrows**, **highlight boxes**, or **blackout redactions** directly on the crop before sending; use 1-click preset chips (`间距对齐`, `文案修改`, `颜色对比`, `交互 Bug`, `布局错位`) and IME-safe multi-line notes (`⇧↩` newline, `⌘↩` send, `⌥↩` queue).
+- **Rich AI context**: Automatically attaches window/URL/file context, AX element hierarchy breadcrumbs, relative window coordinates, and on-device **macOS Vision OCR** (computed post-redaction so redacted regions are never leaked). Manual copy mode generates **self-contained structured Markdown** with local screenshot paths so Cursor, Windsurf, ChatGPT, and any non-MCP agent work out of the box.
+- **Region recording (`Option+Shift+R`)**: Shows a live red boundary frame while recording, encodes even-dimension H.264 MP4s with evenly spaced keyframes across the full duration, and supports queuing alongside screenshots.
+- **Queue Manager & History**: Inspect or delete individual queued annotations from the menu bar, or open **最近发送** in the native Mac window to check delivery status and re-copy structured Markdown.
+- **Draggable toolbar & Launch at Login**: Drag the six dots on the left of the toolbar to reposition it; use the menu bar or **通用设置** to show/hide, reset automatic positioning, check `ffmpeg`/permissions, or enable Launch at Login.
 
 **Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **设为接收者** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
 
 ![Native macOS client with sample conversations](docs/client.png)
 
-1. Choose **打开 AgentReview…** in the menu bar. Pick an agent in the sidebar and search by chat title, project or ID. Check the directory and ID suffix, then click **设为接收者**. **通用设置** contains toolbar and permission settings.
-2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Send immediately or queue notes. Finish a batch before switching receivers. Mixed destinations fall back to a copied prompt.
-3. Check the selected chat or terminal for the result. The web dashboard is optional. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
+1. Run `agentreview desktop` (or double-click `Start AgentReview.command`) and choose **打开 AgentReview…** in the menu bar. Pick an agent in the sidebar, search by title, project, branch or ID, and double-click (or click **设为接收者**) to bind.
+2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Mark up or redact sensitive areas, then send immediately, queue, or click **仅复制 MD**.
+3. Check the selected chat or terminal for the result. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
 
-The Antigravity tab shows T3 main threads for the selected project, including settled threads, followed by the 60 most recent standalone agy conversations. T3 rows route back to the original T3 thread. If the provider changed, use the T3 Code tab to search across providers. Other local sources include the Codex index and Claude Code and Pi session metadata. Titles and paths may be sensitive. Missing tools and incompatible history formats can limit discovery. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations.
+The Antigravity tab shows T3 main threads across detected projects (including settled threads) followed by the 60 most recent standalone `agy` conversations. T3 rows route back to the original T3 thread. Other local sources include Codex (with git branch and timestamps), Claude Code, Pi, and Gemini CLI session metadata. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations. To build a local `.dmg` bundle on macOS, run `agentreview build-dmg`.
 
 ## Live web apps (experimental)
 
@@ -134,10 +141,14 @@ agentreview init --show                                    # inspect current bin
 
 | MCP | CLI |
 | --- | --- |
-| review_present | agentreview present FILE |
-| review_open (always unbound) | agentreview open FILE |
-| review_get_feedback | agentreview feedback ID --wait 45 |
-| review_submit_revision | agentreview revision ID VERSION NEW_FILE --batch BATCH |
+| `review_listen` | `agentreview listen --name LABEL --wait 120` |
+| `review_present` | `agentreview present FILE` |
+| `review_open` (always unbound) | `agentreview open FILE` |
+| `review_get_feedback` | `agentreview feedback ID --wait 45` |
+| `review_crop` | — |
+| `review_submit_revision` | `agentreview revision ID VERSION NEW_FILE --batch BATCH` |
+| `review_desktop_done` | `agentreview desktop-done ID BATCH` |
+| `review_web_open` / `review_web_done` | `agentreview web --detach URL` / `agentreview web-done ID BATCH` |
 
 Only edit submitted items. Use the returned editable_path as a read-only snapshot. Save to a new path, then submit with the same ID, version and batch. Old batches are rejected. The viewer reloads the result.
 

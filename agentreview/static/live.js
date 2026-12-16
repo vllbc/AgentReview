@@ -132,12 +132,34 @@
         path.unshift("#" + CSS.escape(e.id));
         break;
       }
+      const tid = e.getAttribute?.("data-testid") || e.getAttribute?.("data-test-id");
+      if (tid) {
+        path.unshift(`[data-testid="${CSS.escape(tid)}"]`);
+        break;
+      }
       const i = e.parentElement
         ? Array.from(e.parentElement.children).indexOf(e) + 1
         : 1;
       path.unshift(e.localName + ":nth-child(" + i + ")");
     }
     return path.join(" > ").slice(0, 800);
+  }
+  function reactComponentName(el) {
+    try {
+      const key = Object.keys(el).find(
+        (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
+      );
+      if (!key) return "";
+      let fiber = el[key];
+      for (let hops = 0; fiber && hops < 12; hops++, fiber = fiber.return) {
+        const t = fiber.type;
+        if (typeof t === "function" || (typeof t === "object" && t)) {
+          const name = t.displayName || t.name || t.render?.displayName || t.render?.name;
+          if (name && !name.startsWith("_")) return String(name).slice(0, 80);
+        }
+      }
+    } catch {}
+    return "";
   }
   function draw(e) {
     const x = Math.min(innerWidth, Math.max(0, e.clientX)),
@@ -189,11 +211,26 @@
       h / innerHeight,
     ];
     const style = getComputedStyle(el);
+    const compName = drag ? "" : reactComponentName(el);
     const details = drag
       ? {}
       : {
           selector: selector(el),
           tag: el.localName,
+          ...(el.id ? { dom_id: el.id.slice(0, 80) } : {}),
+          ...(el.classList?.length
+            ? { dom_classes: Array.from(el.classList).slice(0, 8) }
+            : {}),
+          ...(el.getAttribute("data-testid")
+            ? { testid: el.getAttribute("data-testid").slice(0, 80) }
+            : {}),
+          ...(el.getAttribute("aria-label")
+            ? { ariaLabel: el.getAttribute("aria-label").slice(0, 120) }
+            : {}),
+          ...(el.getAttribute("role")
+            ? { role: el.getAttribute("role").slice(0, 40) }
+            : {}),
+          ...(compName ? { component: compName } : {}),
           text:
             el.matches("input,textarea,select") ||
             el.isContentEditable ||
@@ -203,11 +240,16 @@
           color: style.color,
           background: style.backgroundColor,
           fontSize: style.fontSize,
+          display: style.display,
+          padding: style.padding,
+          margin: style.margin,
+          rectPx: [Math.round(w), Math.round(h)],
         };
     selected = {
       box,
       kind: drag ? "web_region" : "web_element",
       ...details,
+      title: (document.title || "").slice(0, 120),
       url: location.origin + location.pathname,
       viewport: [innerWidth, innerHeight],
       scroll: [scrollX, scrollY],

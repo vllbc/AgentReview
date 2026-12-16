@@ -18,7 +18,7 @@
 
 ## 一句话安装
 
-复制下面这条消息发给你的本地编程助手。私有测试期间，运行助手的电脑需要有仓库访问权限。
+复制下面这条消息发给你的本地编程助手，它会自动下载并验证安装。
 
 ```text
 帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并打开示例 PDF 验证。
@@ -75,17 +75,24 @@ uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
 
 ## Mac 桌面批注
 
-拖动悬浮条左侧的六个点即可换位置。队列变宽或切换录制状态时会保持相对位置。要重新跟随前台窗口，在客户端选择 **通用设置 → 恢复自动定位**。
+在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、隐私打码并直接发给正在工作的 AI 对话。
+
+- **跨多屏精准选取与冻结画面**：悬停自动识别网页与原生 App 控件，按 **Tab / ↑** 或滚动滚轮可向上扩展到父容器，按 **Space** 一键选中整个窗口，按住拖拽即自由框选；触发批注前自动冻结屏幕，下拉菜单、Hover 悬浮层不会在切换窗口时消失。
+- **内置视觉涂鸦与敏感打码**：在批注弹窗内直接画 **箭头**、**高亮框**、**黑色隐私打码**，支持一键快捷标签（`间距对齐` / `文案修改` / `颜色对比` / `交互 Bug` / `布局错位`）与中文输入法友好的多行编辑（`⇧↩` 换行、`⌘↩` 发送、`⌥↩` 加入队列）。
+- **高密度结构化上下文**：自动附带窗口/URL/文件路径、AX 层级路径、窗口内相对位置，以及**打码后**的本地 **macOS Vision OCR** 文字识别；手动复制或「仅复制 MD」会生成自带本地截图路径的结构化 Markdown，直接粘贴到 Cursor、Windsurf、ChatGPT 等无 MCP 工具也能立刻生效。
+- **选区录屏（⌥⇧R）**：录制时在屏幕上显示醒目的红色虚线边框，自动偶数分辨率转码为 H.264 MP4 并在全时长内均匀抽取关键帧。
+- **队列管理与最近发送**：菜单栏可随时打开「管理待发队列」逐条删除或清空，原生客户端新增 **最近发送** 标签页查看送达状态并一键重新复制 Markdown。
+- **可拖动悬浮条与开机自启**：拖动左侧六个点调整位置，菜单栏或 **通用设置** 可随时显示/隐藏悬浮条、恢复自动定位、查看权限与 FFmpeg 状态，或开启开机自启。
 
 **直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
 
 ![原生 Mac 客户端，图中为示例对话](docs/client.png)
 
-1. 在菜单栏选择 **打开 AgentReview…**。左侧选择 Agent，右侧按标题、项目或编号搜索对话。核对项目目录和编号末尾，确认可信后点击 **设为接收者**。悬浮条和权限都在左下角的 **通用设置**。
-2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。写下意见，直接发送或加入队列。建议先发完队列再切换接收者。混合目标的批次会改为复制指令。
-3. 在所选对话或打开的终端中查看结果。无需打开网页工作台。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
+1. 运行 `agentreview desktop`（或双击 `Start AgentReview.command`），在菜单栏选择 **打开 AgentReview…**。左侧选择 Agent，右侧按标题、项目、分支或编号搜索对话，双击或点击 **设为接收者** 完成绑定。
+2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。可先用箭头/框选/打码标注重点，再直接发送、加入队列或点 **仅复制 MD**。
+3. 在所选对话或打开的终端中查看结果。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
-会话列表仅在本机生成。Antigravity 页优先显示当前项目的 T3 对话，包括已结束但未归档的主对话，随后列出最近 60 条独立 agy 记录。标有 T3 Code 的记录通过原线程接收批注。列表按线程当前使用的 Agent 归类，切换过模型的线程可在 T3 Code 页搜索。Codex 读取本地索引，Claude Code 和 Pi 读取会话文件中的元数据，T3 与 Antigravity 使用各自的列表命令。标题和路径可能敏感。未安装 CLI、记录格式不兼容或没有可用对话时，可以选择目录或复制指令。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话。
+会话列表仅在本机生成。Antigravity 页优先显示各项目的 T3 对话（含已结束未归档主对话），随后列出最近 60 条独立 `agy` 记录。标有 T3 Code 的记录通过原线程接收批注。其他本机来源支持 Codex（含分支与更新时间）、Claude Code、Pi 与 Gemini CLI。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话；运行 `agentreview build-dmg` 可重新构建本地 macOS `.dmg` 安装包。
 
 ## 动态网页批注（实验功能）
 
@@ -138,10 +145,14 @@ T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后�
 
 | MCP 工具 | 命令行 |
 | --- | --- |
-| review_present | `agentreview present FILE` |
-| review_open（不绑定会话） | `agentreview open FILE` |
-| review_get_feedback | `agentreview feedback ID --wait 45` |
-| review_submit_revision | `agentreview revision ID VERSION NEW_FILE --batch BATCH` |
+| `review_listen` | `agentreview listen --name 标签 --wait 120` |
+| `review_present` | `agentreview present FILE` |
+| `review_open`（不绑定会话） | `agentreview open FILE` |
+| `review_get_feedback` | `agentreview feedback ID --wait 45` |
+| `review_crop` | — |
+| `review_submit_revision` | `agentreview revision ID VERSION NEW_FILE --batch BATCH` |
+| `review_desktop_done` | `agentreview desktop-done ID BATCH` |
+| `review_web_open` / `review_web_done` | `agentreview web --detach URL` / `agentreview web-done ID BATCH` |
 
 助手只处理已提交的意见，保留原始副本，另存新稿后使用同一审阅编号、版本和批次回传。过期批次会被拒绝。
 

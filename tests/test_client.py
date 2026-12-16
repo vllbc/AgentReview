@@ -76,3 +76,26 @@ def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
     )
     assert discovery.t3.deliver_desktop("e", "review", 1, "batch") == "blocked"
     assert sent == ["a"]
+
+
+def test_client_history(monkeypatch, tmp_path):
+    import base64
+
+    from test_review import img
+
+    from agentreview import desktop
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    res = desktop.send(
+        {
+            "application": "Brave",
+            "text": "调整按钮圆角",
+            "png": base64.b64encode(img()[1]).decode(),
+        },
+        None,
+    )
+    hist = client.request({"client": "history", "limit": 10})["items"]
+    assert len(hist) == 1
+    assert hist[0]["id"] == res["id"]
+    assert hist[0]["preview"] == "调整按钮圆角"
+    assert "# AgentReview 桌面批注" in hist[0]["markdown"]

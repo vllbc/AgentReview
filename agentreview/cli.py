@@ -56,7 +56,11 @@ def ensure_server():
                     )
                 time.sleep(0.1)
                 continue
-            if response.status_code != 200 or response.json() != {"agentreview": 4}:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if response.status_code != 200 or body != {"agentreview": 4}:
                 raise ValueError(
                     f"{BASE} 端口被占用或服务版本过旧，请重启 AgentReview 或更换端口"
                 )
@@ -118,24 +122,24 @@ def feedback(rid, wait=0, include_accepted=False):
     ensure_server()
     end = time.monotonic() + max(0, min(wait, 120))
     params = {"include_accepted": "1"} if include_accepted else {}
-    while True:
-        data = (
-            httpx.get(
-                API + "/" + valid(rid) + "/feedback",
-                params=params,
-                trust_env=False,
+    with httpx.Client(trust_env=False, timeout=15) as client:
+        while True:
+            data = (
+                client.get(
+                    API + "/" + valid(rid) + "/feedback",
+                    params=params,
+                )
+                .raise_for_status()
+                .json()
             )
-            .raise_for_status()
-            .json()
-        )
-        if (
-            data["status"] == "approved"
-            or any(c["status"] == "submitted" for c in data["comments"])
-            or any(r["status"] == "submitted" for r in data.get("recordings", []))
-            or time.monotonic() >= end
-        ):
-            break
-        time.sleep(1)
+            if (
+                data["status"] == "approved"
+                or any(c["status"] == "submitted" for c in data["comments"])
+                or any(r["status"] == "submitted" for r in data.get("recordings", []))
+                or time.monotonic() >= end
+            ):
+                break
+            time.sleep(1)
     for c in data["comments"]:
         for key in ("crop", "original_page", "current_crop"):
             if c.get(key):
@@ -144,15 +148,6 @@ def feedback(rid, wait=0, include_accepted=False):
         if r.get("url"):
             r["url"] = BASE + r["url"]
         r["keyframes"] = [BASE + u for u in r.get("keyframes", [])]
-    if data.get("batch") and not data.get("web") and not data.get("desktop"):
-        from .server import db
-
-        with db() as con:
-            row = con.execute(
-                "SELECT path FROM bindings WHERE id=? AND v=?", (rid, data["version"])
-            ).fetchone()
-            if row:
-                data["editable_path"] = row[0]
     return data
 
 
@@ -253,6 +248,13 @@ def mcp_server():
 
         return complete(valid(id), batch)
 
+    @m.tool()
+    def review_desktop_done(id: str, batch: str) -> dict[str, Any]:
+        """Acknowledge completed desktop annotation edits after verification. Never submit a file revision for desktop feedback."""
+        from .live import complete
+
+        return complete(valid(id), batch, "desktop")
+
     m.run()
 
 
@@ -268,7 +270,9 @@ def main():
     scan = cmd.add_parser(
         "agents", help="List local receivers or their recent conversations"
     )
-    scan.add_argument("--sessions", choices=["codex", "claude", "pi", "agy", "t3"])
+    scan.add_argument(
+        "--sessions", choices=["codex", "claude", "pi", "agy", "t3", "gemini"]
+    )
     scan.add_argument("--project")
     init = cmd.add_parser("init", help="Choose the default agent")
     init.add_argument("--agent", choices=agents.LABELS)
