@@ -51,16 +51,9 @@ def deliver(tid, rid, version, batch, web=False, desktop=False):
             return "blocked"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return "blocked"
-    from .messages import message
+    from .messages import cli_command, message
 
-    msg = message(
-        rid,
-        version,
-        batch,
-        web,
-        desktop,
-        "agentreview" if web or desktop else "~/.local/bin/agentreview",
-    )
+    msg = message(rid, version, batch, web, desktop, cli_command())
     try:
         command("thread", "send", tid, msg, "--json", timeout=25)
     except (OSError, subprocess.SubprocessError):

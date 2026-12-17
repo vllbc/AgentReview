@@ -75,8 +75,11 @@ def browser_ready():
 def _has_codex_mcp(toml_path: Path) -> bool:
     if not toml_path.exists():
         return False
-    text = toml_path.read_text(encoding="utf-8", errors="ignore")
-    return "[mcp_servers.agentreview]" in text
+    try:
+        data = tomllib.loads(toml_path.read_text(encoding="utf-8", errors="ignore"))
+        return "agentreview" in (data.get("mcp_servers") or {})
+    except (OSError, ValueError):
+        return False
 
 
 def _has_claude_mcp(json_path: Path) -> bool:
@@ -131,6 +134,14 @@ def status(port: int = 7823) -> dict:
             "pptx_and_docx_render": bool(soffice),
             "pptx_structure": importlib.util.find_spec("pptx") is not None,
             "html_reports": browser_ready(),
+            "ffmpeg": bool(shutil.which("ffmpeg")),
+            "desktop_app": (
+                sys.platform == "darwin"
+                and (
+                    Path("/Applications/AgentReview.app").is_dir()
+                    or (Path.home() / "Applications/AgentReview.app").is_dir()
+                )
+            ),
         },
         "integrations": {
             "agents_skill": (home / ".agents/skills/agentreview/SKILL.md").exists(),
