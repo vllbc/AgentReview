@@ -56,6 +56,8 @@ static void testDock(Desk *desk) {
     [panel orderOut:nil];
     NSLog(@"dock drag, refresh, clamp and reset OK");
 }
+static Desk *gTestDesk = nil;
+
 static void respond(NSInteger response) {
     NSTimer *timer = [NSTimer
         timerWithTimeInterval:0.2
@@ -66,6 +68,36 @@ static void respond(NSInteger response) {
                               exit(11);
                           [NSApp.modalWindow makeFirstResponder:nil];
                           field.stringValue = @"shorten the title";
+                          if (getenv("AR_TEST_SHOTS") && response == NSAlertFirstButtonReturn) {
+                              Desk *d = gTestDesk;
+                              if (d.activeCanvas) {
+                                  ARMarkupShape *arr = [ARMarkupShape new];
+                                  arr.tool = ARMarkupToolArrow;
+                                  arr.startNorm = NSMakePoint(0.18, 0.25);
+                                  arr.endNorm = NSMakePoint(0.48, 0.62);
+                                  [d.activeCanvas.shapes addObject:arr];
+                                  ARMarkupShape *p1 = [ARMarkupShape new];
+                                  p1.tool = ARMarkupToolPin;
+                                  p1.startNorm = NSMakePoint(0.54, 0.66);
+                                  p1.stepNumber = 1;
+                                  p1.color = [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
+                                  [d.activeCanvas.shapes addObject:p1];
+                                  ARMarkupShape *red = [ARMarkupShape new];
+                                  red.tool = ARMarkupToolRedact;
+                                  red.startNorm = NSMakePoint(0.60, 0.14);
+                                  red.endNorm = NSMakePoint(0.92, 0.34);
+                                  [d.activeCanvas.shapes addObject:red];
+                                  [d.activeCanvas setNeedsDisplay:YES];
+                              }
+                              NSView *v = NSApp.modalWindow.contentView;
+                              [v displayIfNeeded];
+                              NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+                              [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+                              [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                                  writeToFile:[NSString stringWithFormat:@"%s/compose.png",
+                                                                         getenv("AR_TEST_SHOTS")]
+                                   atomically:YES];
+                          }
                           [NSApp stopModalWithCode:response];
                         }];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSModalPanelRunLoopMode];
@@ -75,6 +107,7 @@ int main(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         Desk *desk = [Desk new];
+        gTestDesk = desk;
         dispatch_async(dispatch_get_main_queue(), ^{
           testDock(desk);
           mouse(NSEventTypeRightMouseDown, NSZeroPoint);
@@ -86,11 +119,23 @@ int main(void) {
           NSRect r = [desk selectRegion];
           if (r.size.width != 100 || r.size.height != 80)
               exit(5);
-          NSImage *img = [NSImage imageWithSize:NSMakeSize(250, 150)
+          NSImage *img = [NSImage imageWithSize:NSMakeSize(360, 200)
                                         flipped:NO
                                  drawingHandler:^BOOL(NSRect rect) {
-                                   [NSColor.systemBlueColor setFill];
+                                   [[NSColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:1] setFill];
                                    NSRectFill(rect);
+                                   [[NSColor whiteColor] setFill];
+                                   [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(16, 16, 328, 168)
+                                                                    xRadius:12
+                                                                    yRadius:12] fill];
+                                   [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1] setFill];
+                                   [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(32, 128, 130, 32)
+                                                                    xRadius:8
+                                                                    yRadius:8] fill];
+                                   [[NSColor colorWithRed:0.86 green:0.88 blue:0.92 alpha:1] setFill];
+                                   NSRectFill(NSMakeRect(32, 92, 260, 14));
+                                   NSRectFill(NSMakeRect(32, 68, 210, 12));
+                                   NSRectFill(NSMakeRect(32, 34, 180, 18));
                                    return YES;
                                  }];
           NSLog(@"selection ok");

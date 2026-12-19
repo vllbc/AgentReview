@@ -280,6 +280,7 @@ def send(data, tid):
             ("document", 500),
             ("kind", 40),
             ("ocr_text", 600),
+            ("cursor_hex", 16),
         ):
             v = entry.get(k)
             if isinstance(v, str) and v.strip():
@@ -299,6 +300,7 @@ def send(data, tid):
         meta.update(
             element=elem,
             ocr_text=item.get("ocr_text"),
+            cursor_hex=item.get("cursor_hex"),
             relative_box=item.get("relative_box"),
             crop_path=str(crop_file),
         )
@@ -438,8 +440,8 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                     "CFBundleIdentifier": "local.agentreview.desktop",
                     "CFBundleName": "AgentReview",
                     "CFBundleDisplayName": "AgentReview",
-                    "CFBundleShortVersionString": "0.4.0",
-                    "CFBundleVersion": "4",
+                    "CFBundleShortVersionString": "0.4.1",
+                    "CFBundleVersion": "5",
                     "CFBundlePackageType": "APPL",
                     "CFBundleIconFile": "AppIcon",
                     "LSUIElement": True,
@@ -467,6 +469,8 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                     "Vision",
                     "-framework",
                     "ServiceManagement",
+                    "-framework",
+                    "QuartzCore",
                     str(src),
                     "-o",
                     str(out),

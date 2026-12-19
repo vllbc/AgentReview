@@ -68,6 +68,8 @@ def desktop_markdown(rid, batch, entries, cli=None):
             lines.append(
                 f"- **窗口内相对位置**: `x={rb[0]:.2f}, y={rb[1]:.2f}, w={rb[2]:.2f}, h={rb[3]:.2f}`"
             )
+        if entry.get("cursor_hex"):
+            lines.append(f"- **取色色值**: `{entry['cursor_hex']}`")
         if entry.get("ocr_text"):
             lines.append(f"- **截图文字 (OCR)**: {entry['ocr_text'][:240]}")
         if entry.get("crop_path"):
@@ -80,6 +82,57 @@ def desktop_markdown(rid, batch, entries, cli=None):
         lines.append("")
     lines.append("---")
     lines.append(desktop_message(rid, batch, cli))
+    return "\n".join(lines)
+
+
+def web_markdown(rid, batch, comments, recordings=(), cli=None):
+    """Self-contained structured Markdown prompt for unlinked Live Web copy mode."""
+    cli = cli or cli_command()
+    lines = ["# AgentReview 网页批注", ""]
+    idx = 0
+    for entry in comments:
+        idx += 1
+        lines.append(f"## {idx}. 视觉批注")
+        text = (entry.get("text") or "").strip()
+        if text:
+            indented = text.replace("\r\n", "\n").replace("\n", "\n  ")
+            lines.append(f"- **修改意见**: {indented}")
+        if entry.get("url"):
+            lines.append(f"- **页面**: {entry['url']}")
+        if entry.get("component"):
+            lines.append(f"- **React 组件**: {_code_span(entry['component'])}")
+        if entry.get("selector"):
+            lines.append(f"- **CSS 选择器**: {_code_span(entry['selector'])}")
+        if entry.get("testid"):
+            lines.append(f"- **data-testid**: {_code_span(entry['testid'])}")
+        if entry.get("ariaLabel"):
+            lines.append(f"- **aria-label**: {_code_span(entry['ariaLabel'])}")
+        style_bits = []
+        for k in ("display", "fontSize", "color", "background", "padding", "margin"):
+            if entry.get(k):
+                style_bits.append(f"{k}:{entry[k]}")
+        if style_bits:
+            lines.append(f"- **样式**: {_code_span('; '.join(style_bits))}")
+        if entry.get("console_errors"):
+            errs = "; ".join(_code_span(e) for e in entry["console_errors"][:3])
+            lines.append(f"- **Console 报错**: {errs}")
+        if entry.get("failed_requests"):
+            reqs = ", ".join(_code_span(r) for r in entry["failed_requests"][:3])
+            lines.append(f"- **失败请求**: {reqs}")
+        lines.append("")
+    for rec in recordings:
+        idx += 1
+        lines.append(f"## {idx}. 网页交互录屏")
+        if rec.get("note"):
+            lines.append(f"- **说明**: {rec['note']}")
+        if rec.get("path"):
+            lines.append(f"- **录屏文件**: {_code_span(rec['path'])}")
+        if rec.get("keyframe_paths"):
+            kfs = ", ".join(_code_span(p) for p in rec["keyframe_paths"][:4])
+            lines.append(f"- **关键帧**: {kfs}")
+        lines.append("")
+    lines.append("---")
+    lines.append(message(rid, 1, batch, web=True, cli=cli))
     return "\n".join(lines)
 
 

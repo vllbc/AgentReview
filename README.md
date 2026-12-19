@@ -72,16 +72,18 @@ For a walkthrough, choose **录制** (Record), point or draw, then click **完�
 
 Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
 
-- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates.
-- **Built-in visual markup & PII redaction**: Draw **arrows**, **highlight boxes**, or **blackout redactions** directly on the crop before sending; use 1-click preset chips (`间距对齐`, `文案修改`, `颜色对比`, `交互 Bug`, `布局错位`) and IME-safe multi-line notes (`⇧↩` newline, `⌘↩` send, `⌥↩` queue).
-- **Rich AI context**: Automatically attaches window/URL/file context, AX element hierarchy breadcrumbs, relative window coordinates, and on-device **macOS Vision OCR** (computed post-redaction so redacted regions are never leaked). Manual copy mode generates **self-contained structured Markdown** with local screenshot paths so Cursor, Windsurf, ChatGPT, and any non-MCP agent work out of the box.
-- **Region recording (`Option+Shift+R`)**: Shows a live red boundary frame while recording, encodes even-dimension H.264 MP4s with evenly spaced keyframes across the full duration, and supports queuing alongside screenshots.
-- **Queue Manager & History**: Inspect or delete individual queued annotations from the menu bar, or open **最近发送** in the native Mac window to check delivery status and re-copy structured Markdown.
-- **Draggable toolbar & Launch at Login**: Drag the six dots on the left of the toolbar to reposition it; use the menu bar or **通用设置** to show/hide, reset automatic positioning, check `ffmpeg`/permissions, or enable Launch at Login.
+- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe** and **`#HEX` color picker** (press **C** to copy the exact hex color, and automatically attach sampled colors to context).
+- **Built-in visual markup & security mosaic redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** with 4 color swatches (`⌘1`–`⌘6` tool shortcuts) directly on the crop before sending; use 1-click preset chips (`间距对齐`, `文案修改`, `颜色对比`, `交互 Bug`, `布局错位`) and IME-safe multi-line notes (`⇧↩` newline, `⌘↩` send, `⌥↩` queue).
+- **Rich AI context**: Automatically attaches window/URL/file context, AX element hierarchy breadcrumbs, relative window coordinates, sampled hex colors, and on-device **macOS Vision OCR** (computed post-redaction so redacted regions are never leaked). Manual copy mode generates **self-contained structured Markdown** with local screenshot paths so Cursor, Windsurf, ChatGPT, and any non-MCP agent work out of the box.
+- **Region recording (`Option+Shift+R`)**: Shows a live red boundary frame while recording with a 10-second countdown warning before the 60s limit, embeds **in-modal video playback preview**, encodes even-dimension H.264 MP4s with evenly spaced keyframes across the full duration, and supports queuing alongside screenshots.
+- **Persistent Queue Manager & History**: Queued items persist cleanly across restarts (`0600` local store). Inspect or delete individual queued annotations from the menu bar or dock right-click menu, or open **最近发送** in the native Mac window to check delivery status and re-copy structured Markdown.
+- **Diagnostics & Launch at Login**: Run `agentreview doctor` anytime to diagnose Python, local server, SQLite WAL, `ffmpeg`, LibreOffice, Chrome, macOS TCC permissions, and detected coding agents. Drag the six dots on the left of the toolbar to reposition it, or right-click the dock for quick controls.
 
 **Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **设为接收者** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
 
 ![Native macOS client with sample conversations](docs/client.png)
+
+![macOS annotation composer with arrow, step pin, and security mosaic redaction](docs/compose.png)
 
 1. Run `agentreview desktop` (or double-click `Start AgentReview.command`) and choose **打开 AgentReview…** in the menu bar. Pick an agent in the sidebar, search by title, project, branch or ID, and double-click (or click **设为接收者**) to bind.
 2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Mark up or redact sensitive areas, then send immediately, queue, or click **仅复制 MD**.
@@ -93,9 +95,9 @@ The Antigravity tab shows T3 main threads across detected projects (including se
 
 Ask your agent to open a trusted HTTP(S) app with AgentReview, or run `agentreview web --detach http://localhost:3000`. A separate Chrome window opens with a temporary session. Sign in there and navigate normally.
 
-- Click **批注** or press Alt+A to select an element or drag a region. Add a note with **添加**. Esc cancels. **↔** moves the toolbar.
+- Click **批注** or press Alt+A to select an element (press **Tab / ↑ / ↓** to walk parent/child elements) or drag a region. Click **⏸ 动画** to freeze CSS animations, Web Animations, and `<video>` elements mid-transition. Add a note with **添加**. Esc cancels. **↔** moves the toolbar.
 - **录制** and **停止** capture a short silent walkthrough (FFmpeg required, low frame rate, up to 60 seconds). **撤回** removes the last draft.
-- **发给 AI** notifies the original T3 thread. Otherwise use **提交意见** and copy the follow-up prompt if the agent stopped waiting. Use `--local` to disable thread binding.
+- **发给 AI** notifies the original T3 thread. Otherwise use **提交意见** and click **复制给 AI** to copy a structured Markdown report (selector, React component, styles, console errors, and failed requests). Use `--local` to disable thread binding.
 
 MCP clients use `review_web_open(url)`, `review_get_feedback` and `review_web_done(id,batch)`. After verifying code changes, CLI clients run `agentreview web-done ID BATCH`. Live updates depend on the target dev server. AgentReview does not deploy code.
 

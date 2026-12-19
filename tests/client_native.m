@@ -167,7 +167,7 @@ int main(void) {
                                if (desk.historyItems.count != 2)
                                    exit(53);
                                snapshot(desk.client.contentView, @"history");
-                               // Verify ARMarkupCanvas compositing & undo
+                               // Verify ARMarkupCanvas compositing (arrow, rect, pin, pen, mosaic redact) & undo
                                ARMarkupCanvas *cv = [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
                                cv.image = [NSImage imageWithSize:NSMakeSize(200, 120)
                                                          flipped:NO
@@ -181,11 +181,44 @@ int main(void) {
                                sh.startNorm = NSMakePoint(0.2, 0.2);
                                sh.endNorm = NSMakePoint(0.8, 0.8);
                                [cv.shapes addObject:sh];
+                               ARMarkupShape *pin = [ARMarkupShape new];
+                               pin.tool = ARMarkupToolPin;
+                               pin.startNorm = NSMakePoint(0.35, 0.65);
+                               pin.stepNumber = 1;
+                               [cv.shapes addObject:pin];
+                               ARMarkupShape *red = [ARMarkupShape new];
+                               red.tool = ARMarkupToolRedact;
+                               red.startNorm = NSMakePoint(0.55, 0.15);
+                               red.endNorm = NSMakePoint(0.90, 0.35);
+                               [cv.shapes addObject:red];
                                if (!pngFor([cv renderedImage]).length)
                                    exit(54);
+                               NSImage *renderedSample = [cv renderedImage];
                                [cv undoLast];
-                               if (cv.shapes.count != 0)
+                               if (cv.shapes.count != 2)
                                    exit(55);
+                               // Capture Queue Manager visual snapshot when AR_TEST_SHOTS is set
+                               if (getenv("AR_TEST_SHOTS")) {
+                                   NSString *b64 =
+                                       [pngFor(renderedSample) base64EncodedStringWithOptions:0];
+                                   [desk.queue addObject:[@{
+                                       @"text" : @"把导航栏按钮圆角改成 8px，并加大左右内边距",
+                                       @"application" : @"Brave Browser",
+                                       @"element_label" : @"按钮 #submit-btn",
+                                       @"png" : b64
+                                   } mutableCopy]];
+                                   [desk.queue addObject:[@{
+                                       @"text" : @"这里卡片标题和副标题行距太紧，建议调宽 4px",
+                                       @"application" : @"Brave Browser",
+                                       @"url" : @"http://localhost:3000/dashboard",
+                                       @"png" : b64
+                                   } mutableCopy]];
+                                   [desk manageQueue:nil];
+                                   snapshot(desk.queueWindow.contentView, @"queue");
+                                   [desk.queueWindow orderOut:nil];
+                                   [desk.queue removeAllObjects];
+                                   [desk saveQueueToDisk];
+                               }
                                [desk displayAgent:desk.agentRows[3]];
                                desk.loadID++;
                                desk.sessions = @[ @{

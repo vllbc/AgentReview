@@ -116,6 +116,7 @@ class Session:
         self.rec = False
         self.next_sync = 0
         self.last_done = None
+        self.copy_cache = (None, None)
         self.msg = ""
         self.done = ""
         self.console_errors = []
@@ -399,7 +400,28 @@ class Session:
         )
         copy = None
         if s.get("batch") and not s["linked"] and not drafts(s):
-            copy = f"请读取 AgentReview 网页反馈 {self.rid}，核对批次 {s['batch']}，在授权的项目中修改并验证，完成后调用 review_web_done。"
+            if self.copy_cache[0] == s["batch"]:
+                copy = self.copy_cache[1]
+            else:
+                from . import messages
+                from .server import page_elements
+
+                web_entries = []
+                with db() as con:
+                    for c in s.get("comments", []):
+                        if c.get("status") == "submitted":
+                            elems = page_elements(con, self.rid, 1, c["page"])
+                            el = elems[0] if elems else {}
+                            web_entries.append({**el, "text": c.get("text", "")})
+                sub_recs = [
+                    r for r in s.get("recordings", []) if r.get("status") == "submitted"
+                ]
+                copy = (
+                    messages.web_markdown(self.rid, s["batch"], web_entries, sub_recs)
+                    if (web_entries or sub_recs)
+                    else f"请读取 AgentReview 网页反馈 {self.rid}，核对批次 {s['batch']}，在授权的项目中修改并验证，完成后调用 review_web_done。"
+                )
+                self.copy_cache = (s["batch"], copy)
         state = {
             "count": len(drafts(s)),
             "retry": retry,

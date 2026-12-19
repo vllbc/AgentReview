@@ -33,7 +33,7 @@
   #save{background:#18181b;color:#ffffff}
   #save:hover{background:#27272a}
   </style><div id="shield" hidden></div><div id="rect" hidden><span id="tag"></span></div>
-  <div id="laser" hidden></div><div id="bar"><button id="move" title="移到另一侧">↔</button><span id="status">AgentReview</span><button id="pick" title="Alt + A">◎ 批注</button><button id="record">● 录制</button><button id="undo" hidden>撤回</button><button id="send" hidden>发送</button></div>
+  <div id="laser" hidden></div><div id="bar"><button id="move" title="移到另一侧">↔</button><span id="status">AgentReview</span><button id="pick" title="Alt + A">◎ 批注</button><button id="pause" title="冻结 CSS 动画与视频">⏸ 动画</button><button id="record">● 录制</button><button id="undo" hidden>撤回</button><button id="send" hidden>发送</button></div>
   <form hidden><div class="fh">这里想怎么改？<span>⌘↵ 保存</span></div><textarea rows="3" maxlength="4000" placeholder="写下修改意见，支持直接描述效果…"></textarea><footer><button type="button" id="cancel">取消</button><button id="save">添加</button></footer></form>`;
   const $ = (id) => root.getElementById(id);
   const form = root.querySelector("form"),
@@ -42,6 +42,11 @@
     rect = $("rect");
   let start,
     selected,
+    hoverEl = null,
+    walkStack = [],
+    lockedPt = null,
+    paused = false,
+    pausedAnims = [],
     recording = false,
     busy = false,
     pending = null,
@@ -61,7 +66,8 @@
     rect.hidden = true;
     form.hidden = true;
     $("pick").classList.toggle("on", on);
-    start = selected = null;
+    start = selected = hoverEl = lockedPt = null;
+    walkStack = [];
     input.value = "";
   }
   window.addEventListener("resize", () => {
@@ -87,6 +93,52 @@
     true,
   );
   click("pick", () => mode(shield.hidden));
+  click("pause", () => {
+    paused = !paused;
+    let st = document.getElementById("ar-pause-anim");
+    if (paused) {
+      if (!st) {
+        st = document.createElement("style");
+        st.id = "ar-pause-anim";
+        st.textContent =
+          "*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }";
+        (document.head || document.documentElement).appendChild(st);
+      }
+      document.querySelectorAll("video").forEach((v) => {
+        if (!v.paused) {
+          v.dataset.arWasPlaying = "1";
+          v.pause();
+        }
+      });
+      pausedAnims = [];
+      try {
+        for (const anim of document.getAnimations()) {
+          if (anim.playState === "running") {
+            anim.pause();
+            pausedAnims.push(anim);
+          }
+        }
+      } catch {}
+      $("pause").classList.add("on");
+      $("pause").textContent = "▶ 动画";
+      tell("已冻结页面动画与视频");
+    } else {
+      st?.remove();
+      document.querySelectorAll("video[data-ar-was-playing]").forEach((v) => {
+        delete v.dataset.arWasPlaying;
+        v.play().catch(() => {});
+      });
+      for (const anim of pausedAnims) {
+        try {
+          anim.play();
+        } catch {}
+      }
+      pausedAnims = [];
+      $("pause").classList.remove("on");
+      $("pause").textContent = "⏸ 动画";
+      tell("已恢复页面动画");
+    }
+  });
   click("cancel", () => mode(false));
   click("undo", () => enqueue("undo"));
   click("record", () => {
@@ -161,19 +213,53 @@
     } catch {}
     return "";
   }
-  function draw(e) {
+  function drawEl(el) {
+    if (!el || el === host || el === document.documentElement) return null;
+    const r = el.getBoundingClientRect();
+    const l = Math.max(0, r.left),
+      t = Math.max(0, r.top);
+    const w = Math.min(innerWidth, r.right) - l;
+    const h = Math.min(innerHeight, r.bottom) - t;
+    if (w < 1 || h < 1) return null;
+    Object.assign(rect.style, {
+      left: l + "px",
+      top: t + "px",
+      width: w + "px",
+      height: h + "px",
+    });
+    rect.hidden = false;
+    $("tag").style.top = t > 28 ? "-25px" : "2px";
+    $("tag").textContent =
+      el.localName + (el.id ? "#" + el.id : "") + " · Tab 扩父级";
+    hoverEl = el;
+    return { el, drag: false, l, t, w, h };
+  }
+  function draw(e, { preserveWalk = false } = {}) {
     const x = Math.min(innerWidth, Math.max(0, e.clientX)),
       y = Math.min(innerHeight, Math.max(0, e.clientY));
     const drag = start && Math.hypot(x - start.x, y - start.y) > 5;
-    const el = target(x, y);
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    const l = drag ? Math.min(x, start.x) : Math.max(0, r.left),
-      t = drag ? Math.min(y, start.y) : Math.max(0, r.top);
-    const w = drag ? Math.abs(x - start.x) : Math.min(innerWidth, r.right) - l;
-    const h = drag
-      ? Math.abs(y - start.y)
-      : Math.min(innerHeight, r.bottom) - t;
+    if (!drag) {
+      if (preserveWalk && hoverEl) return drawEl(hoverEl);
+      if (
+        lockedPt &&
+        hoverEl &&
+        Math.hypot(x - lockedPt.x, y - lockedPt.y) <= 4
+      ) {
+        return drawEl(hoverEl);
+      }
+      lockedPt = null;
+      walkStack = [];
+      const el = target(x, y);
+      if (!el) return;
+      return drawEl(el);
+    }
+    hoverEl = null;
+    lockedPt = null;
+    walkStack = [];
+    const l = Math.min(x, start.x),
+      t = Math.min(y, start.y),
+      w = Math.abs(x - start.x),
+      h = Math.abs(y - start.y);
     if (w < 1 || h < 1) return;
     Object.assign(rect.style, {
       left: l + "px",
@@ -183,16 +269,14 @@
     });
     rect.hidden = false;
     $("tag").style.top = t > 28 ? "-25px" : "2px";
-    $("tag").textContent = drag
-      ? "自由选区"
-      : el.localName + (el.id ? "#" + el.id : "");
-    return { el, drag, l, t, w, h };
+    $("tag").textContent = `自由选区 ${Math.round(w)}×${Math.round(h)}`;
+    return { el: target(x, y), drag: true, l, t, w, h };
   }
   shield.onpointerdown = (e) => {
     if (e.button !== 0 || busy || !form.hidden || !e.isTrusted) return;
     shield.setPointerCapture(e.pointerId);
     start = { x: e.clientX, y: e.clientY };
-    draw(e);
+    draw(e, { preserveWalk: true });
   };
   shield.onpointermove = (e) => {
     if (!busy && form.hidden) draw(e);
@@ -200,7 +284,7 @@
   shield.onpointercancel = () => mode(false);
   shield.onpointerup = (e) => {
     if (!start || !e.isTrusted) return;
-    const r = draw(e);
+    const r = draw(e, { preserveWalk: true });
     start = null;
     if (!r) return;
     const { el, drag, l, t, w, h } = r;
@@ -282,6 +366,32 @@
       if (e.composedPath().includes(host)) {
         e.stopImmediatePropagation();
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") form.requestSubmit();
+      }
+      if (
+        !shield.hidden &&
+        form.hidden &&
+        !start &&
+        hoverEl &&
+        (e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown")
+      ) {
+        const up = e.key === "ArrowUp" || (e.key === "Tab" && !e.shiftKey);
+        if (up) {
+          const next = hoverEl.parentElement;
+          if (next && next !== document.body && next !== document.documentElement) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            walkStack.push(hoverEl);
+            const r = hoverEl.getBoundingClientRect();
+            if (!lockedPt) lockedPt = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            drawEl(next);
+            return;
+          }
+        } else if (walkStack.length) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          drawEl(walkStack.pop());
+          return;
+        }
       }
       if (
         !recording &&

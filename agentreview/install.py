@@ -3,7 +3,10 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -216,19 +219,58 @@ def install(target: str = "auto", dry_run: bool = False) -> dict:
     if want_codex:
         codex_cfg = home / ".codex/config.toml"
         existing = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""
-        already = "agentreview" in tomllib.loads(existing).get("mcp_servers", {})
-        actions.append(
-            {"action": "codex_mcp", "path": str(codex_cfg), "changed": not already}
+        parsed = tomllib.loads(existing) if existing.strip() else {}
+        current_codex = (parsed.get("mcp_servers") or {}).get("agentreview")
+        already_exact = (
+            isinstance(current_codex, dict)
+            and current_codex.get("command") == exe
+            and current_codex.get("args") == ["mcp"]
         )
-        if not dry_run and not already:
+        actions.append(
+            {
+                "action": "codex_mcp",
+                "path": str(codex_cfg),
+                "changed": not already_exact,
+            }
+        )
+        if not dry_run and not already_exact:
             codex_cfg.parent.mkdir(parents=True, exist_ok=True)
-            block = (
-                "\n[mcp_servers.agentreview]\n"
-                f"command = {json.dumps(exe, ensure_ascii=False)}\n"
-                'args = ["mcp"]\n'
-            )
-            prefix = existing.rstrip() + "\n" if existing.strip() else ""
-            merged = prefix + block.lstrip("\n")
+            cmd_line = f"command = {json.dumps(exe, ensure_ascii=False)}"
+            args_line = 'args = ["mcp"]'
+            if current_codex is not None:
+                sec_re = re.compile(
+                    r'(?ms)^\[mcp_servers\.(?:agentreview|"agentreview")\]\s*(?:#[^\n]*)?\n.*?(?=^\[|\Z)'
+                )
+                m = sec_re.search(existing)
+                if m:
+                    section = m.group(0)
+                    if re.search(r"(?m)^\s*command\s*=", section):
+                        section = re.sub(
+                            r"(?m)^(\s*)command\s*=.*$",
+                            lambda _: cmd_line,
+                            section,
+                            count=1,
+                        )
+                    else:
+                        section = section.rstrip("\n") + "\n" + cmd_line + "\n"
+                    if re.search(r"(?m)^\s*args\s*=", section):
+                        section = re.sub(
+                            r"(?m)^(\s*)args\s*=.*$",
+                            lambda _: args_line,
+                            section,
+                            count=1,
+                        )
+                    else:
+                        section = section.rstrip("\n") + "\n" + args_line + "\n"
+                    merged = existing[: m.start()] + section + existing[m.end() :]
+                else:
+                    raise ValueError(
+                        f"无法定位 {codex_cfg} 中的 [mcp_servers.agentreview] 区块，请手动更新 command"
+                    )
+            else:
+                block = f"[mcp_servers.agentreview]\n{cmd_line}\n{args_line}\n"
+                prefix = existing.rstrip() + "\n\n" if existing.strip() else ""
+                merged = prefix + block
             tomllib.loads(merged)
             atomic_write(codex_cfg, merged)
 
@@ -246,4 +288,160 @@ def install(target: str = "auto", dry_run: bool = False) -> dict:
             }
         },
         "next": "Reload your agent, then call review_present or run agentreview present FILE. The viewer starts on demand.",
+    }
+
+
+def doctor(port: int = 7823) -> dict:
+    """Run comprehensive local diagnostics for AgentReview."""
+    from . import agents, discovery
+
+    st = status(port=port)
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str, fix: str | None = None):
+        item = {"name": name, "ok": ok, "detail": detail}
+        if fix and not ok:
+            item["fix"] = fix
+        checks.append(item)
+
+    add(
+        "python",
+        sys.version_info >= (3, 11),
+        f"Python {sys.version.split()[0]} ({sys.executable})",
+    )
+    add(
+        "server",
+        st["server"]["running"],
+        f"运行中 ({st['server']['url']}，{st['server']['reviews']} 条记录)"
+        if st["server"]["running"]
+        else f"未运行（按需自动启动于 {st['server']['url']}）",
+        "运行 agentreview serve 或 agentreview desktop 启动",
+    )
+
+    db_file = agents.home() / "review.db"
+    if db_file.exists():
+        wal_ok = False
+        db_msg = "无法读取数据库"
+        with suppress(sqlite3.Error):
+            con = sqlite3.connect(db_file, timeout=3)
+            try:
+                mode = con.execute("PRAGMA journal_mode").fetchone()[0]
+                cnt = con.execute("SELECT count(*) FROM reviews").fetchone()[0]
+                wal_ok = True
+                db_msg = f"{db_file}（{cnt} 条审阅，mode={mode}）"
+            finally:
+                con.close()
+        add("database", wal_ok, db_msg)
+    else:
+        add("database", True, f"尚未初始化（首次使用时创建于 {db_file}）")
+
+    ff = shutil.which("ffmpeg")
+    add(
+        "ffmpeg",
+        bool(ff),
+        ff or "未安装（选区录屏将保存原始 .mov，无法抽关键帧）",
+        "brew install ffmpeg",
+    )
+    add(
+        "libreoffice",
+        st["capabilities"]["pptx_and_docx_render"],
+        "已就绪（支持 PPTX / DOCX 审阅）"
+        if st["capabilities"]["pptx_and_docx_render"]
+        else "未安装（仅影响 PPTX / DOCX，桌面批注不受影响）",
+        "brew install --cask libreoffice",
+    )
+    add(
+        "browser",
+        st["capabilities"]["html_reports"],
+        "已就绪（支持 HTML 与动态网页批注）"
+        if st["capabilities"]["html_reports"]
+        else "未检测到 Chrome / Playwright Chromium",
+        "uv run playwright install chromium",
+    )
+
+    if sys.platform == "darwin":
+        bundle = Path("/Applications/AgentReview.app")
+        if not bundle.is_dir():
+            bundle = Path.home() / "Applications/AgentReview.app"
+        binary = bundle / "Contents/MacOS/AgentReview"
+        if binary.is_file():
+            try:
+                # Run --check-out via LaunchServices so macOS TCC reports AgentReview.app's
+                # own Screen Recording / Accessibility grants instead of the parent terminal's.
+                info = None
+                with tempfile.TemporaryDirectory() as td:
+                    out_file = Path(td) / "check.json"
+                    res = subprocess.run(
+                        [
+                            "/usr/bin/open",
+                            "-W",
+                            "-n",
+                            "-g",
+                            str(bundle),
+                            "--args",
+                            "--check-out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    if res.returncode == 0 and out_file.is_file():
+                        info = json.loads(out_file.read_text(encoding="utf-8"))
+                if info is None:
+                    info = json.loads(
+                        subprocess.check_output([str(binary), "--check"], timeout=5)
+                    )
+                add(
+                    "mac_app",
+                    True,
+                    f"{bundle}（检测到 {info.get('displays', 1)} 块显示器）",
+                )
+                add(
+                    "screen_recording",
+                    bool(info.get("screen")),
+                    "已授权" if info.get("screen") else "未授权（截图与录屏需要此权限）",
+                    "系统设置 → 隐私与安全性 → 录屏与系统录音 → 开启 AgentReview",
+                )
+                add(
+                    "accessibility",
+                    bool(info.get("accessibility")),
+                    "已授权"
+                    if info.get("accessibility")
+                    else "未授权（点选元素、抓 URL 与悬浮条吸附需要此权限）",
+                    "系统设置 → 隐私与安全性 → 辅助功能 → 开启 AgentReview",
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                add("mac_app", False, f"自检失败：{exc}", "运行 agentreview desktop 重建")
+        else:
+            add(
+                "mac_app",
+                False,
+                "尚未构建 AgentReview.app",
+                "运行 agentreview desktop 自动编译安装",
+            )
+
+    detected = discovery.scan()
+    add(
+        "agents",
+        bool(detected),
+        "、".join(f"{r['name']}({r['mode']})" for r in detected)
+        if detected
+        else "未检测到已知本机 Coding Agent（可使用手动复制 Markdown 模式）",
+    )
+    cfg = st["agent"]["configured"]
+    add(
+        "receiver",
+        "error" not in cfg,
+        f"当前配置：{cfg.get('agent', 'auto')}"
+        + (f" ({cfg.get('session_id', '')[-8:]})" if cfg.get("session_id") else ""),
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    return {
+        "ok": passed == len(checks),
+        "passed": passed,
+        "total": len(checks),
+        "checks": checks,
+        "integrations": st["integrations"],
     }

@@ -1,6 +1,6 @@
 [project]
 name = "agentreview-local"
-version = "0.4.0"
+version = "0.4.1"
 license = "MIT"
 readme = "README.md"
 description = "Native macOS visual annotations, markup/redaction, screen recording, and multi-agent routing (T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor) for apps, live web, and documents."

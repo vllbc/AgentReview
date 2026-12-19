@@ -142,18 +142,23 @@ static NSString *relativeTimeText(double ts) {
 }
 @end
 
-// Interactive visual markup canvas for arrows, highlight rectangles, and PII redaction.
+// Interactive visual markup canvas for arrows, boxes, step pins, freehand pen, and security mosaic redaction.
 typedef NS_ENUM(NSInteger, ARMarkupTool) {
     ARMarkupToolNone = 0,
     ARMarkupToolArrow = 1,
     ARMarkupToolRect = 2,
-    ARMarkupToolRedact = 3,
+    ARMarkupToolPin = 3,
+    ARMarkupToolPen = 4,
+    ARMarkupToolRedact = 5,
 };
 
 @interface ARMarkupShape : NSObject
 @property ARMarkupTool tool;
 @property NSPoint startNorm; // normalized [0..1] in image space (bottom-left origin)
 @property NSPoint endNorm;
+@property(strong) NSColor *color;
+@property NSInteger stepNumber;
+@property(strong) NSMutableArray<NSValue *> *points;
 @end
 @implementation ARMarkupShape
 @end
@@ -161,6 +166,7 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
 @interface ARMarkupCanvas : NSView
 @property(strong) NSImage *image;
 @property ARMarkupTool tool;
+@property(strong) NSColor *strokeColor;
 @property(strong) NSMutableArray<ARMarkupShape *> *shapes;
 @property(strong) ARMarkupShape *activeShape;
 @property(copy) void (^onChange)(NSUInteger count);
@@ -176,6 +182,7 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     if (self) {
         _shapes = [NSMutableArray array];
         _tool = ARMarkupToolArrow;
+        _strokeColor = [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
     }
     return self;
 }
@@ -203,16 +210,42 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     CGFloat ny = MIN(1.0, MAX(0.0, (pt.y - ir.origin.y) / ir.size.height));
     return NSMakePoint(nx, ny);
 }
+- (NSInteger)nextPinNumber {
+    NSInteger maxN = 0;
+    for (ARMarkupShape *sh in self.shapes) {
+        if (sh.tool == ARMarkupToolPin && sh.stepNumber > maxN)
+            maxN = sh.stepNumber;
+    }
+    return maxN + 1;
+}
 - (void)mouseDown:(NSEvent *)event {
     if (self.tool == ARMarkupToolNone || !self.image)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (!NSPointInRect(p, [self imageDrawRect]))
         return;
+    NSPoint norm = [self normFromViewPoint:p];
+    if (self.tool == ARMarkupToolPin) {
+        ARMarkupShape *pin = [ARMarkupShape new];
+        pin.tool = ARMarkupToolPin;
+        pin.startNorm = norm;
+        pin.endNorm = norm;
+        pin.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        pin.stepNumber = [self nextPinNumber];
+        [self.shapes addObject:pin];
+        [self setNeedsDisplay:YES];
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+        return;
+    }
     ARMarkupShape *s = [ARMarkupShape new];
     s.tool = self.tool;
-    s.startNorm = [self normFromViewPoint:p];
-    s.endNorm = s.startNorm;
+    s.startNorm = norm;
+    s.endNorm = norm;
+    s.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+    if (self.tool == ARMarkupToolPen) {
+        s.points = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:norm]];
+    }
     self.activeShape = s;
     [self setNeedsDisplay:YES];
 }
@@ -220,17 +253,31 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     if (!self.activeShape)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    self.activeShape.endNorm = [self normFromViewPoint:p];
+    NSPoint norm = [self normFromViewPoint:p];
+    self.activeShape.endNorm = norm;
+    if (self.activeShape.tool == ARMarkupToolPen) {
+        NSPoint last = [self.activeShape.points.lastObject pointValue];
+        if (hypot(norm.x - last.x, norm.y - last.y) > 0.004)
+            [self.activeShape.points addObject:[NSValue valueWithPoint:norm]];
+    }
     [self setNeedsDisplay:YES];
 }
 - (void)mouseUp:(NSEvent *)event {
     if (!self.activeShape)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    self.activeShape.endNorm = [self normFromViewPoint:p];
-    CGFloat dx = fabs(self.activeShape.endNorm.x - self.activeShape.startNorm.x);
-    CGFloat dy = fabs(self.activeShape.endNorm.y - self.activeShape.startNorm.y);
-    if (hypot(dx, dy) > 0.015) {
+    NSPoint norm = [self normFromViewPoint:p];
+    self.activeShape.endNorm = norm;
+    BOOL keep = NO;
+    if (self.activeShape.tool == ARMarkupToolPen) {
+        [self.activeShape.points addObject:[NSValue valueWithPoint:norm]];
+        keep = self.activeShape.points.count >= 2;
+    } else {
+        CGFloat dx = fabs(self.activeShape.endNorm.x - self.activeShape.startNorm.x);
+        CGFloat dy = fabs(self.activeShape.endNorm.y - self.activeShape.startNorm.y);
+        keep = hypot(dx, dy) > 0.015;
+    }
+    if (keep) {
         [self.shapes addObject:self.activeShape];
         if (self.onChange)
             self.onChange(self.shapes.count);
@@ -259,18 +306,76 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
                             ir.origin.y + s.startNorm.y * ir.size.height);
     NSPoint b = NSMakePoint(ir.origin.x + s.endNorm.x * ir.size.width,
                             ir.origin.y + s.endNorm.y * ir.size.height);
+    NSColor *accent = s.color ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+
     if (s.tool == ARMarkupToolRedact) {
         NSRect r = NSMakeRect(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
-        [[NSColor colorWithRed:0.10 green:0.11 blue:0.13 alpha:1.0] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:3 * scale yRadius:3 * scale] fill];
-        // Subtle diagonal hatch so the AI explicitly knows this region was redacted by the user.
-        [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
-        NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:r xRadius:3 * scale yRadius:3 * scale];
-        border.lineWidth = MAX(1.0, 1.0 * scale);
-        [border stroke];
+        if (r.size.width < 1 || r.size.height < 1)
+            return;
+        [NSGraphicsContext saveGraphicsState];
+        NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:r xRadius:3 * scale yRadius:3 * scale];
+        [clip addClip];
+        // Irreversible 2-tone security mosaic tiles (100% destroys underlying PII pixels).
+        NSColor *dark = [NSColor colorWithRed:0.094 green:0.098 blue:0.114 alpha:1.0];
+        NSColor *mid = [NSColor colorWithRed:0.165 green:0.173 blue:0.196 alpha:1.0];
+        [dark setFill];
+        NSRectFill(r);
+        CGFloat tile = MAX(6.0, 7.0 * scale);
+        [mid setFill];
+        NSInteger cols = (NSInteger)ceil(r.size.width / tile);
+        NSInteger rows = (NSInteger)ceil(r.size.height / tile);
+        for (NSInteger row = 0; row < rows; row++) {
+            for (NSInteger col = 0; col < cols; col++) {
+                if ((row + col) % 2 == 0) {
+                    NSRectFill(NSMakeRect(r.origin.x + col * tile, r.origin.y + row * tile, tile, tile));
+                }
+            }
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        [[NSColor colorWithWhite:1.0 alpha:0.22] setStroke];
+        clip.lineWidth = MAX(1.0, 1.0 * scale);
+        [clip stroke];
         return;
     }
-    NSColor *accent = [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+    if (s.tool == ARMarkupToolPin) {
+        CGFloat dia = MAX(20.0, 22.0 * scale);
+        NSRect circle = NSMakeRect(a.x - dia * 0.5, a.y - dia * 0.5, dia, dia);
+        NSBezierPath *oval = [NSBezierPath bezierPathWithOvalInRect:circle];
+        [accent setFill];
+        [oval fill];
+        [NSColor.whiteColor setStroke];
+        oval.lineWidth = MAX(1.6, 1.8 * scale);
+        [oval stroke];
+        NSString *num = [NSString stringWithFormat:@"%ld", (long)MAX(1, s.stepNumber)];
+        NSFont *font = [NSFont systemFontOfSize:MAX(11.0, 12.0 * scale) weight:NSFontWeightBold];
+        NSDictionary *attrs = @{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize sz = [num sizeWithAttributes:attrs];
+        [num drawAtPoint:NSMakePoint(a.x - sz.width * 0.5,
+                                     a.y - sz.height * 0.5 - font.descender * 0.25)
+          withAttributes:attrs];
+        return;
+    }
+    if (s.tool == ARMarkupToolPen && s.points.count >= 2) {
+        NSBezierPath *stroke = [NSBezierPath bezierPath];
+        stroke.lineWidth = MAX(2.4, 3.0 * scale);
+        stroke.lineCapStyle = NSLineCapStyleRound;
+        stroke.lineJoinStyle = NSLineJoinStyleRound;
+        for (NSUInteger i = 0; i < s.points.count; i++) {
+            NSPoint np = [s.points[i] pointValue];
+            NSPoint pt = NSMakePoint(ir.origin.x + np.x * ir.size.width,
+                                     ir.origin.y + np.y * ir.size.height);
+            if (i == 0)
+                [stroke moveToPoint:pt];
+            else
+                [stroke lineToPoint:pt];
+        }
+        [accent setStroke];
+        [stroke stroke];
+        return;
+    }
     if (s.tool == ARMarkupToolRect) {
         NSRect r = NSMakeRect(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
         [[accent colorWithAlphaComponent:0.10] setFill];

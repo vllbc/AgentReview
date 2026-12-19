@@ -496,6 +496,7 @@
         self.label = reply[@"label"];
         for (NSMutableDictionary *entry in self.queue)
             entry[@"target"] = self.target;
+        [self saveQueueToDisk];
         [self updateLabel];
         self.activeAgent = route;
         self.activeSession = session;

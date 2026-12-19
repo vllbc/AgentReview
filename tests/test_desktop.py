@@ -144,3 +144,84 @@ def test_delete_recording_removes_disk_files(client, tmp_path, monkeypatch):  # 
         f"/api/reviews/{rid}/recordings/{rec['id']}", headers={"X-Review": "1"}
     ).raise_for_status()
     assert not vid_path.exists() and not kf_path.exists()
+
+
+def test_desktop_recording_odd_dimensions_ffmpeg_keyframes(client, tmp_path, monkeypatch):  # noqa: F811
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg not installed")
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    odd_mov = tmp_path / "odd.mov"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3.2:size=321x181:rate=10",
+            "-c:v",
+            "mpeg4",
+            str(odd_mov),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    res = desktop.send(
+        {
+            "video_path": str(odd_mov),
+            "duration_ms": 3200,
+            "application": "Brave Browser",
+            "text": "奇数分辨率录屏测试",
+        },
+        None,
+    )
+    fb = client.get(f"/api/reviews/{res['id']}/feedback").json()
+    rec = fb["recordings"][0]
+    assert rec["file_path"].endswith(".mp4")
+    assert len(rec["keyframe_paths"]) >= 3
+    for kf in rec["keyframe_paths"]:
+        assert Path(kf).is_file()
+
+
+def test_doctor_and_codex_install_update_and_web_markdown(tmp_path, monkeypatch):
+    from agentreview import install as installer
+    from agentreview import messages
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path / "ar"))
+    monkeypatch.setenv("AGENTREVIEW_CONFIG_HOME", str(tmp_path / "cfg"))
+    codex_dir = tmp_path / "cfg" / ".codex"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "config.toml").write_text(
+        '[mcp_servers.agentreview]\ncommand = "/old/path/agentreview"\nargs = ["mcp"]\n',
+        encoding="utf-8",
+    )
+    res = installer.install(target="codex")
+    assert any(a["action"] == "codex_mcp" and a["changed"] for a in res["actions"])
+    updated = (codex_dir / "config.toml").read_text(encoding="utf-8")
+    assert "/old/path/agentreview" not in updated and installer._executable_path() in updated
+
+    report = installer.doctor(port=19998)
+    assert report["total"] >= 6
+    assert any(c["name"] == "python" and c["ok"] for c in report["checks"])
+
+    md = messages.web_markdown(
+        "abcd" * 8,
+        "1234" * 8,
+        [
+            {
+                "text": "把按钮对齐\n并增大字号",
+                "url": "http://localhost:3000/dashboard",
+                "component": "SubmitButton",
+                "selector": "#submit-btn",
+                "console_errors": ["TypeError: x is undefined"],
+                "failed_requests": ["500 /api/save"],
+            }
+        ],
+    )
+    assert "SubmitButton" in md and "#submit-btn" in md and "500 /api/save" in md
+    assert "  并增大字号" in md

@@ -299,6 +299,8 @@ def main():
     cmd.add_parser("serve")
     cmd.add_parser("mcp")
     cmd.add_parser("status")
+    doc = cmd.add_parser("doctor", help="Diagnose local AgentReview environment")
+    doc.add_argument("--json", action="store_true", dest="as_json")
     inst = cmd.add_parser("install")
     inst.add_argument(
         "--target",
@@ -361,6 +363,18 @@ def main():
             else:
                 result = agents.choose(a.gui) or {"cancelled": True}
             print(json.dumps(result, ensure_ascii=False))
+            return
+        if a.cmd == "doctor":
+            report = installer.doctor(PORT)
+            if a.as_json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print(f"AgentReview Doctor ({report['passed']}/{report['total']} 通过)\n")
+                for c in report["checks"]:
+                    mark = "✓" if c["ok"] else "!"
+                    print(f"  [{mark}] {c['name']:16s} {c['detail']}")
+                    if c.get("fix"):
+                        print(f"      -> 修复建议: {c['fix']}")
             return
         if a.cmd == "desktop":
             from .desktop import launch
