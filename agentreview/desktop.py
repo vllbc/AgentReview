@@ -703,25 +703,6 @@ if __name__ == "__main__":
                     }
                 )
             )
-        elif data.get("reset_session"):
-            current = data.get("target")
-            if (
-                not agents.is_cli(current)
-                or json.loads(current).get("agent") not in agents.CLIENTS
-            ):
-                raise ValueError("请在接收端开启新对话，再从菜单选择该对话。")
-            previous = json.loads(current)
-            cfg = agents.configure(previous["agent"], previous["project"], reset=True)
-            target = agents.resolve(cfg=cfg)
-            print(
-                json.dumps(
-                    {
-                        "reset": True,
-                        "target": target,
-                        "label": agents.desktop_label(target),
-                    }
-                )
-            )
         else:
             ensure_server()
             print(

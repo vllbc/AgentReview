@@ -138,13 +138,6 @@ def history(limit: int = 30):
     return {"items": items}
 
 
-def _recent_sessions(name, folder):
-    try:
-        return discovery.recent(name, folder, include_meta=True)
-    except TypeError:
-        return discovery.recent(name, folder)
-
-
 def request(data):
     op = data["client"]
     if op == "catalog":
@@ -162,9 +155,9 @@ def request(data):
                 for r in discovery.t3_sessions(folder, history=True)
                 if r["provider"].lower().startswith("antigravity")
             ]
-            rows = hosted + _recent_sessions(name, folder)
+            rows = hosted + discovery.recent(name, folder, include_meta=True)
         else:
-            rows = _recent_sessions(name, folder)
+            rows = discovery.recent(name, folder, include_meta=True)
         tid = os.getenv("T3CODE_THREAD_ID")
         if name == "t3" and tid and not folder:
             current = next((r for r in rows if r["id"] == tid), None)

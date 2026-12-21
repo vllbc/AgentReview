@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import site
 import sqlite3
 import subprocess
 import sys
@@ -22,10 +23,14 @@ def _config_home() -> Path:
 
 def _skill_source() -> Path:
     here = Path(__file__).resolve().parent
-    for candidate in (
-        here / "SKILL.md",
+    rel = Path("share") / "agentreview" / "skills" / "agentreview" / "SKILL.md"
+    candidates = [
         here.parent / "skills" / "agentreview" / "SKILL.md",
-    ):
+        Path(sys.prefix) / rel,
+    ]
+    if site.USER_BASE:
+        candidates.append(Path(site.USER_BASE) / rel)
+    for candidate in candidates:
         if candidate.exists():
             return candidate
     raise FileNotFoundError("找不到内置 SKILL.md 文件")

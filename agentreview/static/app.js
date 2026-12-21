@@ -21,7 +21,6 @@
     elementsCache: new Map(), // "rid:v:p" -> elements[]
     hoveredElement: null,
     draftBox: null, // [x, y, w, h]
-    draftLabel: '',
     recording: null, // active canvas recorder session
     pendingRecording: null, // { blob, url, mime, durationMs, page, keyframes, transcript }
     pollTimer: null,
@@ -743,7 +742,7 @@
       showError(err.message);
     } finally {
       el.webLaunchBtn.disabled = false;
-      el.webLaunchBtn.textContent = '启动';
+      el.webLaunchBtn.textContent = '打开';
     }
   }
 
@@ -1757,7 +1756,6 @@
   function openComposerForBox(box, label = '') {
     setHoveredElement(null);
     store.draftBox = box;
-    store.draftLabel = label;
     el.draftBox.hidden = false;
     applyBoxStyles(el.draftBox, box);
     renderCanvasGuide();
@@ -1794,7 +1792,6 @@
 
   function closeComposer() {
     store.draftBox = null;
-    store.draftLabel = '';
     el.draftBox.hidden = true;
     el.commentComposer.hidden = true;
     el.commentInput.value = '';

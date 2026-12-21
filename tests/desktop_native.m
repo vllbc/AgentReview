@@ -111,12 +111,12 @@ int main(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
           testDock(desk);
           mouse(NSEventTypeRightMouseDown, NSZeroPoint);
-          if (!NSIsEmptyRect([desk selectRegion]))
+          if (!NSIsEmptyRect([desk selectRegionForApp:nil info:nil allowHover:NO]))
               exit(4);
           mouse(NSEventTypeLeftMouseDown, NSMakePoint(250, 180));
           mouse(NSEventTypeLeftMouseDragged, NSMakePoint(150, 100));
           mouse(NSEventTypeLeftMouseUp, NSMakePoint(150, 100));
-          NSRect r = [desk selectRegion];
+          NSRect r = [desk selectRegionForApp:nil info:nil allowHover:NO];
           if (r.size.width != 100 || r.size.height != 80)
               exit(5);
           NSImage *img = [NSImage imageWithSize:NSMakeSize(360, 200)

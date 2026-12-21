@@ -166,4 +166,4 @@ AgentReview 无需单独的模型密钥。编程助手可能将文档内容发�
 
 ## 开发与测试
 
-运行 `uv sync --frozen`，再执行 `uv run python -m pytest -q`、`uv run python tests/browser.py`、`uv run python tests/t3_browser.py` 和 `uv build`。浏览器测试需要 Chrome 和 LibreOffice。T3 测试模拟消息发送，实际修改 PPTX 副本。
+运行 `uv sync --frozen`，再执行 `uv run python -m pytest -q`、`uv run python tests/browser.py`、`uv run python tests/t3_browser.py` 和 `uv build`。更多开发、macOS 原生测试与发布记录见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [CHANGELOG.md](CHANGELOG.md)。

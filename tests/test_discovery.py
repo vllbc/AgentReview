@@ -38,11 +38,10 @@ def test_local_metadata(tmp_path, monkeypatch):
 
 
 def test_t3_picker_without_inherited_thread(tmp_path, monkeypatch):
+    from agentreview import client as client_api
+
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
-    monkeypatch.setattr(
-        discovery, "scan", lambda: [{"id": "t3", "name": "T3", "mode": "原对话"}]
-    )
 
     def command(*args, **kwargs):
         if args[1] == "list":
@@ -56,8 +55,9 @@ def test_t3_picker_without_inherited_thread(tmp_path, monkeypatch):
         return json.dumps({"thread": {"threadId": "chosen"}})
 
     monkeypatch.setattr(t3, "command", command)
-    monkeypatch.setattr(agents, "pick", lambda *a: 1)
-    agents.choose_receiver()
+    rows = client_api.request({"client": "sessions", "agent": "t3"})["sessions"]
+    assert any(r["id"] == "chosen" for r in rows)
+    client_api.request({"client": "bind", "agent": "t3", "session": "chosen"})
     monkeypatch.setenv("T3CODE_THREAD_ID", "different")
     assert agents.resolve() == "chosen"
 

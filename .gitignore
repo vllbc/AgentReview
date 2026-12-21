@@ -1,7 +1,13 @@
 .venv/
 __pycache__/
+*.pyc
 .pytest_cache/
-dist/
-*.egg-info/
-build/
 .ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+*.dmg
+*.app/
+.DS_Store

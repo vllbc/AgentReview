@@ -16,48 +16,6 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(browser, base):
-    page = browser.new_page(viewport={"width": 1360, "height": 875})
-    errors = []
-    console_errors = []
-    page.on("pageerror", lambda exc: errors.append(str(exc)))
-    page.on(
-        "console",
-        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-    )
-    page.set_default_timeout(6500)
-    page.goto(base + "/panel.html")
-    page.locator("input[type=file]").first.set_input_files(
-        ROOT / "examples/demo-v1.pptx"
-    )
-    page.wait_for_function("location.hash.length>3")
-    rid = page.url.split("#")[-1]
-    url = base + "/api/reviews/" + rid
-
-    def state():
-        return httpx.get(url, trust_env=False).raise_for_status().json()
-
-    page.wait_for_function(
-        "Array.from(document.images).some(i=>i.complete&&i.width>300)"
-    )
-    assert state()["versions"][0]["pages"] == 3
-    im = page.locator(".sheet img").first.bounding_box()
-    page.mouse.move(im["x"] + 0.2 * im["width"], im["y"] + 0.32 * im["height"])
-    page.mouse.down()
-    page.mouse.move(
-        im["x"] + 0.35 * im["width"], im["y"] + 0.92 * im["height"], steps=4
-    )
-    page.mouse.up()
-    page.fill("textarea", "提高中间柱")
-    page.get_by_text("保存批注").click()
-    page.click("#send")
-    page.wait_for_selector('#statusText:has-text("未发送给 AI")')
-    assert state()["status"] == "submitted"
-    assert not errors, errors
-    assert not console_errors, console_errors
-    page.close()
-
-
 def wide(browser, base):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = []
@@ -76,11 +34,9 @@ def wide(browser, base):
     assert page.locator("#upload-revision-btn").count() == 0
     assert page.locator("#agent-pill-btn").is_visible()
     assert page.locator("#web-launch-form").is_visible()
-    page.screenshot(path="/tmp/ar-home.png")
     page.click("#agent-pill-btn")
     page.wait_for_selector("#agent-modal:not([hidden])")
     assert page.locator(".agent-option-card").count() >= 5
-    page.screenshot(path="/tmp/ar-agent-modal.png")
     page.keyboard.press("Escape")
     page.wait_for_selector("#agent-modal[hidden]", state="attached")
     with open(ROOT / "examples/demo-v1.pptx", "rb") as f:
@@ -168,7 +124,6 @@ def wide(browser, base):
     page.fill("#recording-note-input", "按我划线的方向微调")
     page.click("#recording-save-btn")
     page.wait_for_selector('#comments-list:has-text("按我划线的方向微调")')
-    page.screenshot(path="/tmp/ar-before.png")
 
     # Check single-row topbar across narrow viewports (820, 490, 390)
     for w, h in [(820, 800), (490, 760), (390, 820)]:
@@ -177,8 +132,6 @@ def wide(browser, base):
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         tb = page.locator("#topbar").bounding_box()
         assert tb["height"] <= 48, (w, tb)
-        if w == 490:
-            page.screenshot(path="/tmp/ar-mobile.png")
     page.set_viewport_size({"width": 1400, "height": 900})
     page.wait_for_timeout(120)
 
@@ -210,7 +163,6 @@ def wide(browser, base):
         "document.querySelector('#page-image').src.includes('/pages/2/')"
     )
     assert page.locator("#comments-panel").is_hidden()
-    page.screenshot(path="/tmp/ar-compare.png")
 
     # Verify HTML report hover-to-pick element + click snap + custom drag both work smoothly
     with open(ROOT / "examples/sample-report.html", "rb") as f:
@@ -234,7 +186,6 @@ def wide(browser, base):
     page.wait_for_selector("#hover-box:not([hidden])")
     hover_label = page.inner_text("#hover-label").strip()
     assert hover_label, "Expected hover label on HTML element"
-    page.screenshot(path="/tmp/ar-hover.png")
     # Single click snaps directly to the hovered element
     page.mouse.click(
         hbox["x"] + 0.35 * hbox["width"], hbox["y"] + 0.11 * hbox["height"]
@@ -309,7 +260,6 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(channel="chrome")
                 wide(browser, base)
-                check(browser, base)
                 browser.close()
         finally:
             server.terminate()

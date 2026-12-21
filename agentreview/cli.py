@@ -279,7 +279,6 @@ def main():
     init.add_argument("--project")
     init.add_argument("--session-id")
     init.add_argument("--new-session", action="store_true")
-    init.add_argument("--gui", action="store_true")
     init.add_argument("--show", action="store_true")
     desk = cmd.add_parser("desktop", help="macOS floating annotations")
     desk.add_argument("--local", action="store_true")
@@ -361,7 +360,7 @@ def main():
                     reset=a.new_session,
                 )
             else:
-                result = agents.choose(a.gui) or {"cancelled": True}
+                result = agents.choose() or {"cancelled": True}
             print(json.dumps(result, ensure_ascii=False))
             return
         if a.cmd == "doctor":

@@ -240,11 +240,6 @@ def render_document(
     raise ValueError("支持 PPTX、PDF、Word (DOCX)、HTML 及 PNG/JPG/WebP 图片")
 
 
-def render(name, data):
-    images, _ = render_document(name, data)
-    yield from images
-
-
 def coords(box, w, h):
     x, y, a, b = box
     return (

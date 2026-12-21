@@ -2,6 +2,9 @@ name: AgentReview
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -10,9 +13,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg libreoffice-impress libreoffice-writer fonts-liberation
+      - run: uv lock --check
       - run: uv sync --frozen --python 3.13
       - run: uv run --frozen ruff check agentreview tests
       - run: uv run --frozen python -m pytest -q
       - run: uv run --frozen python tests/browser.py
       - run: uv run --frozen python tests/t3_browser.py
       - run: uv build
+  macos-native:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --python 3.13
+      - run: uv run --frozen python -c "from agentreview.desktop import build; build(force=True)"
+      - run: uv run --frozen python -m pytest -q tests/test_desktop.py tests/test_client.py tests/test_discovery.py tests/test_inbox.py

@@ -316,6 +316,21 @@ def elements(rid: str, v: int, p: int):
     )
 
 
+def _check_revision(s, batch):
+    if s.get("desktop"):
+        raise HTTPException(409, "桌面批注请使用 desktop-done")
+    if s.get("web"):
+        raise HTTPException(409, "网页请使用 web-done 确认完成")
+    if batch != s.get("batch"):
+        raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
+    pending = any(c["status"] == "submitted" for c in s["comments"]) or any(
+        r["status"] == "submitted" for r in s.get("recordings", [])
+    )
+    if batch and not pending:
+        raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+    return pending
+
+
 def add(file, rid=None, version=None, batch=None, managed=False, target=None):
     data = file.file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
@@ -325,18 +340,7 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
     # Validate before rendering so bad revisions fail fast without invoking LibreOffice.
     if rid:
         with db() as con:
-            s_pre = get(con, rid, version)
-            if s_pre.get("desktop"):
-                raise HTTPException(409, "桌面批注请使用 desktop-done")
-            if s_pre.get("web"):
-                raise HTTPException(409, "网页请使用 web-done 确认完成")
-            if batch != s_pre.get("batch"):
-                raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
-            pending_pre = any(
-                c["status"] == "submitted" for c in s_pre["comments"]
-            ) or any(r["status"] == "submitted" for r in s_pre.get("recordings", []))
-            if batch and not pending_pre:
-                raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+            _check_revision(get(con, rid, version), batch)
 
     # Render outside the SQLite write lock so concurrent desktop/web requests never stall.
     try:
@@ -363,17 +367,7 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
                 "status": "draft",
             }
         )
-        if s.get("desktop"):
-            raise HTTPException(409, "桌面批注请使用 desktop-done")
-        if s.get("web"):
-            raise HTTPException(409, "网页请使用 web-done 确认完成")
-        if batch != s.get("batch"):
-            raise HTTPException(409, "批注批次已变更，请重新读取反馈再回传")
-        pending = any(c["status"] == "submitted" for c in s["comments"]) or any(
-            r["status"] == "submitted" for r in s.get("recordings", [])
-        )
-        if batch and not pending:
-            raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+        pending = _check_revision(s, batch)
         v = s["version"] + 1
         old = s["versions"][-1]["pages"] if rid else 0
         changes = []

@@ -1231,12 +1231,6 @@ button, input, select, textarea {
   z-index: 9;
 }
 
-.draft-box.is-screenshot {
-  border-color: var(--accent);
-  border-style: dashed;
-  background: rgba(37, 99, 235, 0.10);
-}
-
 /* Floating Comment Popover */
 .comment-composer {
   position: absolute;
@@ -1511,7 +1505,7 @@ button, input, select, textarea {
   display: block;
 }
 
-/* Modals (Screenshot & Recording Preview) */
+/* Modals (Recording & Agent Settings) */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1754,7 +1748,6 @@ button, input, select, textarea {
   background: var(--bg-canvas);
 }
 
-.media-preview-img,
 .media-preview-video {
   max-width: 100%;
   max-height: 46vh;

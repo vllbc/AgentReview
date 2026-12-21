@@ -17,7 +17,7 @@ import uuid
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import discovery, messages, t3
+from . import messages, t3
 from .install import _executable_path, atomic_write
 
 CLIENTS = {
@@ -240,114 +240,24 @@ def pick_folder_gui() -> str | None:
     return out or None
 
 
-def pick(title, labels):
-    # Keep local conversation titles out of process arguments and script source.
-    script = """on run args
-set names to paragraphs of (read (POSIX file (item 1 of args)) as «class utf8»)
-set picked to choose from list names with title "AgentReview" with prompt (item 2 of args) OK button name "选择" cancel button name "取消"
-if picked is false then return ""
-return item 1 of picked
-end run"""
-    labels = [" ".join(item.splitlines()) for item in labels]
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
-        f.write("\n".join(labels))
-        f.flush()
-        answer = subprocess.run(
-            ["/usr/bin/osascript", "-e", script, "--", f.name, title],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.rstrip("\n")
-    return labels.index(answer) if answer else None
-
-
-def choose_receiver():
-    from . import inbox
-
-    online = inbox.available()
-    rows = discovery.scan()
-    options = [("auto", LABELS["auto"])]
-    if os.getenv("T3CODE_THREAD_ID"):
-        options.append(("current", "当前 T3 对话"))
-    for row in rows:
-        key = row["id"]
-        if row["mode"] != "复制":
-            options.append((key, row["name"] + " · " + row["mode"]))
-    copies = "、".join(row["name"] for row in rows if row["mode"] == "复制")
-    options.append(("manual", "复制给其他 AI" + (" · " + copies if copies else "")))
-    for receiver in online:
-        options.append(
-            (
-                receiver,
-                "在线 · " + receiver["name"] + " · " + receiver["session_id"][-6:],
-            )
-        )
-    index = pick("把批注交给谁？", [label for _, label in options])
-    if index is None:
-        return None
-    name = options[index][0]
-    if isinstance(name, dict):
-        return name
-    if name in ("manual", "auto", "current"):
-        return configure("t3" if name == "current" else name)
-    folder = None
-    while True:
-        rows = discovery.recent(name, folder)
-        labels = ["选择项目目录…"] if not folder else []
-        if folder and name != "t3":
-            labels.append("在此项目中启动 · " + str(folder))
-        if not rows and folder and name == "t3":
-            raise ValueError("此项目中没有可用的 T3 对话")
-        for n, row in enumerate(rows, 1):
-            prefix = "" if name == "agy" else Path(row["project"]).name + " · "
-            labels.append(f"{n}. {prefix}{row['title'][:32]}  ·  {row['id'][-8:]}")
-        index = pick(
-            "选择已有对话，或指定可信项目目录"
-            if name != "agy"
-            else "选择 Antigravity 对话，下一步确认工作目录",
-            labels,
-        )
-        if index is None:
-            return None
-        if index == 0:
-            if folder:
-                return configure(name, folder)
-            folder = pick_folder_gui()
-            if not folder:
-                return None
-            continue
-        row = rows[index - 1]
-        project = row["project"]
-        if name == "agy" and not folder:
-            project = pick_folder_gui()
-            if not project:
-                return None
-        if name != "t3" and pick("确认允许 Agent 在此目录工作", [str(project)]) is None:
-            return None
-        return configure(name, project, session_id=row["id"])
-
-
-def choose(gui=False):
+def choose():
     options = [
         "auto",
         *(["t3"] if os.getenv("T3CODE_THREAD_ID") else []),
         *[k for k, v in available().items() if v],
         "manual",
     ]
-    if gui and sys.platform == "darwin":
-        return choose_receiver()
-    else:
-        if not sys.stdin.isatty():
-            raise ValueError(
-                "请使用 agentreview init --agent auto|t3|codex|claude|gemini|manual"
-            )
-        for i, key in enumerate(options, 1):
-            print(f"{i}. {LABELS[key]}")
-        idx = int(input("默认接收者（独立 CLI 将在同一项目中持续会话）> "))
-        if not 1 <= idx <= len(options):
-            raise ValueError("无效选项")
-        name = options[idx - 1]
-        project = input("可信项目目录 > ").strip() if name in CLIENTS else None
+    if not sys.stdin.isatty():
+        raise ValueError(
+            "请使用 agentreview init --agent auto|t3|codex|claude|gemini|manual"
+        )
+    for i, key in enumerate(options, 1):
+        print(f"{i}. {LABELS[key]}")
+    idx = int(input("默认接收者（独立 CLI 将在同一项目中持续会话）> "))
+    if not 1 <= idx <= len(options):
+        raise ValueError("无效选项")
+    name = options[idx - 1]
+    project = input("可信项目目录 > ").strip() if name in CLIENTS else None
     return configure(name, project)
 
 

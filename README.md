@@ -119,7 +119,7 @@ The viewer is in Chinese. Font substitution, grouped or rotated shapes, repeated
 
 ## Choose your default agent
 
-AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI, `--gui` on macOS, or `--agent` flags), or switch anytime from the macOS menu bar **AR → 打开 AgentReview…**:
+AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI or `--agent` flags), or switch anytime from the macOS menu bar **AR → 打开 AgentReview…**:
 
 ```sh
 agentreview init                                           # interactive picker
@@ -162,4 +162,4 @@ AgentReview requires no model key. Your agent may send document data to its prov
 
 ## Development
 
-Run `uv sync --frozen`, then `uv run python -m pytest -q`, `uv run python tests/browser.py`, `uv run python tests/t3_browser.py` and `uv build`. Browser tests require Chrome and LibreOffice. The T3 test uses a fake message transport and edits a real PPTX copy. Client config tests use a temporary home. Native client behavior depends on tool permissions and timeout settings.
+Run `uv sync --frozen`, then `uv run python -m pytest -q`, `uv run python tests/browser.py`, `uv run python tests/t3_browser.py` and `uv build`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for contributor workflows and release notes.

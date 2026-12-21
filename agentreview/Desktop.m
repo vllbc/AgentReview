@@ -683,6 +683,18 @@ static NSImage *statusIcon(void) {
     clip.lineWidth = 1.2;
     [clip stroke];
 }
+static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
+    if (!backdrop) {
+        NSRectFillUsingOperation(r, NSCompositingOperationClear);
+        return;
+    }
+    NSRect src = NSMakeRect(r.origin.x / MAX(1, bounds.size.width) * backdrop.size.width,
+                            r.origin.y / MAX(1, bounds.size.height) * backdrop.size.height,
+                            r.size.width / MAX(1, bounds.size.width) * backdrop.size.width,
+                            r.size.height / MAX(1, bounds.size.height) * backdrop.size.height);
+    [backdrop drawInRect:r fromRect:src operation:NSCompositingOperationCopy fraction:1.0];
+}
+
 - (void)drawRect:(NSRect)dirty {
     BOOL hasDrag = !NSIsEmptyRect(self.hole);
     BOOL hasHover = !hasDrag && !NSIsEmptyRect(self.hoverRect);
@@ -697,19 +709,7 @@ static NSImage *statusIcon(void) {
     NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
 
     if (hasDrag) {
-        if (self.backdrop) {
-            NSRect src = NSMakeRect(
-                self.hole.origin.x / MAX(1, self.bounds.size.width) * self.backdrop.size.width,
-                self.hole.origin.y / MAX(1, self.bounds.size.height) * self.backdrop.size.height,
-                self.hole.size.width / MAX(1, self.bounds.size.width) * self.backdrop.size.width,
-                self.hole.size.height / MAX(1, self.bounds.size.height) * self.backdrop.size.height);
-            [self.backdrop drawInRect:self.hole
-                             fromRect:src
-                            operation:NSCompositingOperationCopy
-                             fraction:1.0];
-        } else {
-            NSRectFillUsingOperation(self.hole, NSCompositingOperationClear);
-        }
+        drawBackdropSlice(self.backdrop, self.bounds, self.hole);
         NSBezierPath *outer = [NSBezierPath bezierPathWithRect:NSInsetRect(self.hole, -1, -1)];
         outer.lineWidth = 2.0;
         [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0] setStroke];
@@ -741,19 +741,7 @@ static NSImage *statusIcon(void) {
     }
 
     if (hasHover) {
-        if (self.backdrop) {
-            NSRect src = NSMakeRect(
-                self.hoverRect.origin.x / MAX(1, self.bounds.size.width) * self.backdrop.size.width,
-                self.hoverRect.origin.y / MAX(1, self.bounds.size.height) * self.backdrop.size.height,
-                self.hoverRect.size.width / MAX(1, self.bounds.size.width) * self.backdrop.size.width,
-                self.hoverRect.size.height / MAX(1, self.bounds.size.height) * self.backdrop.size.height);
-            [self.backdrop drawInRect:self.hoverRect
-                             fromRect:src
-                            operation:NSCompositingOperationCopy
-                             fraction:1.0];
-        } else {
-            NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationClear);
-        }
+        drawBackdropSlice(self.backdrop, self.bounds, self.hoverRect);
         [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:0.13] setFill];
         NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationSourceOver);
         NSBezierPath *border =
@@ -845,7 +833,6 @@ static NSImage *statusIcon(void) {
 @property(strong) NSTimer *recTimer;
 @property(weak) ARMarkupCanvas *activeCanvas;
 @property(weak) NSTextField *activeField;
-@property(weak) NSTextField *activeValidation;
 @property(strong) NSArray<NSButton *> *colorSwatchBtns;
 @property(strong) AVPlayer *previewPlayer;
 @property(weak) NSButton *previewPlayBtn;
@@ -881,7 +868,7 @@ static NSString *resolvePythonPath(void) {
     return @"/usr/bin/python3";
 }
 
-static NSString *queueStorePath(void) {
+static NSString *supportDir(void) {
     NSString *envHome = NSProcessInfo.processInfo.environment[@"AGENTREVIEW_HOME"];
     NSString *dir =
         envHome.length
@@ -892,7 +879,30 @@ static NSString *queueStorePath(void) {
                             withIntermediateDirectories:YES
                                              attributes:@{NSFilePosixPermissions : @(0700)}
                                                   error:nil];
-    return [dir stringByAppendingPathComponent:@"queue.json"];
+    return dir;
+}
+
+static NSString *queueStorePath(void) {
+    return [supportDir() stringByAppendingPathComponent:@"queue.json"];
+}
+
+static NSArray<NSColor *> *markupPalette(void) {
+    return @[
+        [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0],
+        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
+        [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0],
+        [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:1.0],
+    ];
+}
+
+static NSImage *cropShadeLocalRect(Shade *dsh, NSRect lr) {
+    if (!dsh.backdrop || lr.size.width < 4 || lr.size.height < 4)
+        return nil;
+    NSRect norm = NSMakeRect(lr.origin.x / MAX(1, dsh.bounds.size.width),
+                             lr.origin.y / MAX(1, dsh.bounds.size.height),
+                             lr.size.width / MAX(1, dsh.bounds.size.width),
+                             lr.size.height / MAX(1, dsh.bounds.size.height));
+    return cropImageProportional(dsh.backdrop, norm);
 }
 
 static void openPrivacyPane(NSString *anchor) {
@@ -1892,6 +1902,25 @@ static void flushWindowServer(void) {
     [self syncFloatingDock];
 }
 
+- (NSString *)composeSendTitleForLinked:(BOOL)linked {
+    NSUInteger queued = self.queue.count;
+    if (linked)
+        return queued > 0 ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
+                          : @"立即发送";
+    return queued > 0 ? [NSString stringWithFormat:@"复制全部 (%lu)", (unsigned long)(queued + 1)]
+                      : @"复制 Markdown";
+}
+
+- (void)flashDockToast:(NSString *)text {
+    self.dockToast = text;
+    self.item.button.title = @" ✓";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      self.dockToast = nil;
+      [self updateBadgeTitle];
+      [self syncFloatingDock];
+    });
+}
+
 - (void)toggleVideoPreview:(NSButton *)btn {
     if (!self.previewPlayer)
         return;
@@ -2027,15 +2056,7 @@ static void flushWindowServer(void) {
     field.action = @selector(submitComposer:);
     [bg addSubview:field];
 
-    NSUInteger queued = self.queue.count;
-    NSString *sendTitle =
-        linked
-            ? (queued > 0
-                   ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
-                   : @"立即发送")
-            : (queued > 0
-                   ? [NSString stringWithFormat:@"复制全部 (%lu)", (unsigned long)(queued + 1)]
-                   : @"复制 Markdown");
+    NSString *sendTitle = [self composeSendTitleForLinked:linked];
 
     NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
                                            target:self
@@ -2097,10 +2118,6 @@ static void flushWindowServer(void) {
     [self saveQueueToDisk];
     [self.queueWindow orderOut:nil];
     [self dispatchItems:batch];
-}
-
-- (NSRect)selectRegion {
-    return [self selectRegionForApp:nil info:nil allowHover:NO];
 }
 
 - (NSRect)selectRegionForApp:(NSRunningApplication *)targetApp
@@ -2384,13 +2401,8 @@ static void flushWindowServer(void) {
                             if (ds.deviceDescription[@"NSScreenNumber"])
                                 info[@"_display_id"] = ds.deviceDescription[@"NSScreenNumber"];
                             info[@"_crop_rect"] = [NSValue valueWithRect:dsh.hole];
-                        } else if (dsh.backdrop && dsh.hole.size.width >= 4 && dsh.hole.size.height >= 4) {
-                            NSRect norm = NSMakeRect(
-                                dsh.hole.origin.x / MAX(1, dsh.bounds.size.width),
-                                dsh.hole.origin.y / MAX(1, dsh.bounds.size.height),
-                                dsh.hole.size.width / MAX(1, dsh.bounds.size.width),
-                                dsh.hole.size.height / MAX(1, dsh.bounds.size.height));
-                            NSImage *cropped = cropImageProportional(dsh.backdrop, norm);
+                        } else {
+                            NSImage *cropped = cropShadeLocalRect(dsh, dsh.hole);
                             if (cropped)
                                 info[@"_cropped_img"] = cropped;
                         }
@@ -2411,16 +2423,9 @@ static void flushWindowServer(void) {
                             NSRect ar = NSMakeRect(qr.origin.x, primaryTop - NSMaxY(qr),
                                                    qr.size.width, qr.size.height);
                             NSRect lr = NSIntersectionRect([dp convertRectFromScreen:ar], dsh.bounds);
-                            if (lr.size.width >= 4 && lr.size.height >= 4) {
-                                NSRect norm = NSMakeRect(
-                                    lr.origin.x / MAX(1, dsh.bounds.size.width),
-                                    lr.origin.y / MAX(1, dsh.bounds.size.height),
-                                    lr.size.width / MAX(1, dsh.bounds.size.width),
-                                    lr.size.height / MAX(1, dsh.bounds.size.height));
-                                NSImage *cropped = cropImageProportional(dsh.backdrop, norm);
-                                if (cropped)
-                                    info[@"_cropped_img"] = cropped;
-                            }
+                            NSImage *cropped = cropShadeLocalRect(dsh, lr);
+                            if (cropped)
+                                info[@"_cropped_img"] = cropped;
                         }
                     }
                 }
@@ -2540,14 +2545,7 @@ static void flushWindowServer(void) {
                         : @"请检查接收端，未收到时可直接粘贴已复制的结构化 Markdown。";
                 alert(@"自动发送未确认，已复制 Markdown", detail);
             } else {
-                self.dockToast = @"✓ 已复制";
-                self.item.button.title = @" ✓";
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC),
-                               dispatch_get_main_queue(), ^{
-                                 self.dockToast = nil;
-                                 [self updateBadgeTitle];
-                                 [self syncFloatingDock];
-                               });
+                [self flashDockToast:@"✓ 已复制"];
             }
         } else if (!reply[@"message"]) {
             [self.queue
@@ -2557,14 +2555,7 @@ static void flushWindowServer(void) {
             [self updateBadgeTitle];
             alert(@"未能提交，已放回队列", reply[@"error"] ?: @"请检查本地服务。");
         } else {
-            self.dockToast = @"✓ 已发送";
-            self.item.button.title = @" ✓";
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC),
-                           dispatch_get_main_queue(), ^{
-                             self.dockToast = nil;
-                             [self updateBadgeTitle];
-                             [self syncFloatingDock];
-                           });
+            [self flashDockToast:@"✓ 已发送"];
         }
         self.busy = NO;
         [self syncFloatingDock];
@@ -2577,12 +2568,7 @@ static void flushWindowServer(void) {
     [self.activeCanvas.window invalidateCursorRectsForView:self.activeCanvas];
 }
 - (void)markupColorChanged:(NSButton *)btn {
-    NSArray<NSColor *> *palette = @[
-        [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0],
-        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
-        [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0],
-        [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:1.0],
-    ];
+    NSArray<NSColor *> *palette = markupPalette();
     if (btn.tag >= 0 && btn.tag < (NSInteger)palette.count) {
         self.activeCanvas.strokeColor = palette[btn.tag];
         for (NSButton *b in self.colorSwatchBtns) {
@@ -2716,12 +2702,7 @@ static void flushWindowServer(void) {
       [weakSelf markupToolChanged:weakTools];
     };
 
-    NSArray<NSColor *> *palette = @[
-        [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0],
-        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
-        [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0],
-        [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:1.0],
-    ];
+    NSArray<NSColor *> *palette = markupPalette();
     NSMutableArray<NSButton *> *swatches = [NSMutableArray array];
     CGFloat sx = 316;
     for (NSUInteger i = 0; i < palette.count; i++) {
@@ -2821,17 +2802,8 @@ static void flushWindowServer(void) {
     valLabel.font = [NSFont systemFontOfSize:11.5];
     valLabel.textColor = NSColor.systemRedColor;
     [bg addSubview:valLabel];
-    self.activeValidation = valLabel;
 
-    NSUInteger queued = self.queue.count;
-    NSString *sendTitle =
-        linked
-            ? (queued > 0
-                   ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
-                   : @"立即发送")
-            : (queued > 0
-                   ? [NSString stringWithFormat:@"复制全部 (%lu)", (unsigned long)(queued + 1)]
-                   : @"复制 Markdown");
+    NSString *sendTitle = [self composeSendTitleForLinked:linked];
 
     NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
                                            target:self
@@ -2883,7 +2855,6 @@ static void flushWindowServer(void) {
             [panel orderOut:nil];
             self.activeCanvas = nil;
             self.activeField = nil;
-            self.activeValidation = nil;
             return;
         }
         NSString *text = [field.stringValue
@@ -2905,7 +2876,6 @@ static void flushWindowServer(void) {
         [panel orderOut:nil];
         self.activeCanvas = nil;
         self.activeField = nil;
-        self.activeValidation = nil;
 
         info[@"text"] = text;
         info[@"png"] = [pngData base64EncodedStringWithOptions:0];
@@ -3113,17 +3083,7 @@ int main(int argc, const char **argv) {
             }
             return 0;
         }
-        NSString *envHome = NSProcessInfo.processInfo.environment[@"AGENTREVIEW_HOME"];
-        NSString *lockDir =
-            envHome.length
-                ? [envHome stringByExpandingTildeInPath]
-                : [NSHomeDirectory()
-                      stringByAppendingPathComponent:@"Library/Application Support/AgentReview"];
-        [NSFileManager.defaultManager createDirectoryAtPath:lockDir
-                                withIntermediateDirectories:YES
-                                                 attributes:nil
-                                                      error:nil];
-        NSString *lock = [lockDir stringByAppendingPathComponent:@"desktop.lock"];
+        NSString *lock = [supportDir() stringByAppendingPathComponent:@"desktop.lock"];
         int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0)
             return 3;

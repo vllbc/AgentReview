@@ -63,7 +63,7 @@ def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
         sent.append(args[2])
 
     monkeypatch.setattr(discovery.t3, "command", command)
-    monkeypatch.setattr(discovery, "recent", lambda *_: [{"id": "local"}])
+    monkeypatch.setattr(discovery, "recent", lambda *_, **__: [{"id": "local"}])
     items = client.request({"client": "sessions", "agent": "agy"})["sessions"]
     assert [i["id"] for i in items] == ["a", "b", "local"]
     row = items[0]

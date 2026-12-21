@@ -239,26 +239,6 @@ def test_desktop_multi_item_batch_and_ax_element(client, project):  # noqa: F811
     assert m0["element"]["role"] == "AXButton"
 
 
-def test_choose_cancel_and_bind(project, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "darwin")
-    from agentreview import discovery
-
-    monkeypatch.setattr(
-        discovery,
-        "scan",
-        lambda: [{"id": "claude", "name": "Claude Code", "mode": "终端续接"}],
-    )
-    monkeypatch.setattr(discovery, "recent", lambda *a: [])
-    results = iter([2, 0, 2, 0, 0])
-    folders = iter([None, str(project)])
-    monkeypatch.setattr(agents, "pick", lambda *a: next(results))
-    monkeypatch.setattr(agents, "pick_folder_gui", lambda: next(folders))
-    assert agents.choose(True) is None
-    assert agents.settings() == {"agent": "auto"}
-    assert agents.choose(True) == agents.settings()
-    assert agents.label(agents.resolve()) == "Claude Code"
-
-
 def test_status_reports_configured_agent(project, monkeypatch):
     from agentreview import install as installer
 

@@ -23,15 +23,9 @@ def wait_online():
 
 
 def test_cli_current_chat(tmp_path, monkeypatch):
+    from agentreview import client as client_api
+
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
-    monkeypatch.setattr(agents.discovery, "scan", list)
-    monkeypatch.setattr(
-        agents,
-        "pick",
-        lambda title, labels: next(
-            i for i, l in enumerate(labels) if l.startswith("在线 · test")
-        ),
-    )
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -48,9 +42,12 @@ def test_cli_current_chat(tmp_path, monkeypatch):
     )
     try:
         row = wait_online()
-        cfg = agents.choose_receiver()
-        assert cfg == row
-        target = agents.resolve(cfg=cfg)
+        bound = client_api.request(
+            {"client": "bind", "agent": "online:" + row["session_id"]}
+        )
+        target = bound["target"]
+        cfg = json.loads(target)
+        assert cfg["session_id"] == row["session_id"]
         result = desktop.send(
             {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
         )
