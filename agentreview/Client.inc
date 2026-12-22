@@ -136,8 +136,14 @@
     [self refreshCatalog:nil];
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
-    if (note.object == self.client && self.showingSettings)
+    if (note.object != self.client)
+        return;
+    if (self.showingSettings) {
         [self general:nil];
+    } else if (!self.showingHistory && self.selectedAgent) {
+        [self refreshLiveSessionsSilently];
+        [self ensureLiveSessionsTimer];
+    }
 }
 - (void)windowDidEndLiveResize:(NSNotification *)note {
     if (note.object != self.client)
@@ -151,8 +157,87 @@
         [self layoutDetailForSessions];
 }
 - (void)windowWillClose:(NSNotification *)note {
-    if (note.object == self.client)
+    if (note.object == self.client) {
         self.loadID++;
+        [self stopLiveSessionsTimer];
+    }
+}
+- (void)stopLiveSessionsTimer {
+    if (self.liveSessionsTimer) {
+        [self.liveSessionsTimer invalidate];
+        self.liveSessionsTimer = nil;
+    }
+}
+- (void)ensureLiveSessionsTimer {
+    if (self.liveSessionsTimer || !self.client.isVisible || self.showingSettings ||
+        self.showingHistory)
+        return;
+    NSString *key = self.selectedAgent[@"id"] ?: @"";
+    if (!key.length || [key isEqual:@"manual"] || [key hasPrefix:@"online:"])
+        return;
+    self.liveSessionsTimer =
+        [NSTimer scheduledTimerWithTimeInterval:1.2
+                                         target:self
+                                       selector:@selector(refreshLiveSessionsSilently)
+                                       userInfo:nil
+                                        repeats:YES];
+}
+static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
+    if (a.count != b.count)
+        return YES;
+    NSUInteger check = MIN(a.count, 40);
+    for (NSUInteger i = 0; i < check; i++) {
+        NSDictionary *da = a[i], *db = b[i];
+        if (![(da[@"id"] ?: @"") isEqual:(db[@"id"] ?: @"")] ||
+            ![(da[@"title"] ?: @"") isEqual:(db[@"title"] ?: @"")] ||
+            ![(da[@"project"] ?: @"") isEqual:(db[@"project"] ?: @"")])
+            return YES;
+    }
+    return NO;
+}
+- (void)refreshLiveSessionsSilently {
+    if (!self.client.isVisible || self.showingSettings || self.showingHistory || self.binding)
+        return;
+    NSString *agentKey = self.selectedAgent[@"id"] ?: @"";
+    if (!agentKey.length || [agentKey isEqual:@"manual"] || [agentKey hasPrefix:@"online:"])
+        return;
+    NSString *folderCopy = self.folder ?: @"";
+    NSString *cacheKey = [NSString stringWithFormat:@"%@::%@", agentKey, folderCopy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{
+          @"client" : @"sessions",
+          @"agent" : agentKey,
+          @"folder" : folderCopy
+      }];
+      NSArray *fresh = [reply[@"sessions"] isKindOfClass:NSArray.class] ? reply[@"sessions"] : nil;
+      if (!fresh)
+          return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.client.isVisible || self.showingSettings || self.showingHistory || self.binding)
+            return;
+        if (![(self.selectedAgent[@"id"] ?: @"") isEqualToString:agentKey])
+            return;
+        if (![(self.folder ?: @"") isEqualToString:folderCopy])
+            return;
+        self.sessionMemCache[cacheKey] = fresh;
+        if (!sessionsListChanged(self.sessions, fresh))
+            return;
+        NSString *chosenID = self.chosen[@"id"];
+        self.sessions = fresh;
+        if (chosenID.length) {
+            NSDictionary *still = nil;
+            for (NSDictionary *item in fresh) {
+                if ([(item[@"id"] ?: @"") isEqualToString:chosenID]) {
+                    still = item;
+                    break;
+                }
+            }
+            self.chosen = still;
+            self.connect.enabled = (still != nil);
+        }
+        [self drawSessions];
+      });
+    });
 }
 - (void)clientRequest:(NSDictionary *)payload done:(void (^)(NSDictionary *))done {
     NSUInteger generation = ++self.loadID;
@@ -552,11 +637,14 @@
                    done:^(NSDictionary *reply) {
                      NSArray *fresh = reply[@"sessions"] ?: @[];
                      self.sessionMemCache[cacheKey] = fresh;
-                     if ([self.sessions isEqualToArray:fresh] && cached.count)
+                     if (!sessionsListChanged(self.sessions, fresh) && cached.count) {
+                         [self ensureLiveSessionsTimer];
                          return;
+                     }
                      self.sessions = fresh;
                      [self updateSessionNoticeWithMatchCount:self.sessions.count];
                      [self drawSessions];
+                     [self ensureLiveSessionsTimer];
                    }];
 }
 - (void)updateSessionNoticeWithMatchCount:(NSUInteger)count {

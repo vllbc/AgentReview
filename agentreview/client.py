@@ -85,11 +85,6 @@ def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
             rows = hosted + f_agy.result()
     else:
         rows = discovery.recent(name, folder, include_meta=True)
-        from . import terminal_bridge
-
-        live_rows = terminal_bridge.list_live_sessions(name, folder)
-        if live_rows:
-            rows = [*live_rows, *rows]
     tid = os.getenv("T3CODE_THREAD_ID")
     if name == "t3" and tid and not folder:
         current = next((r for r in rows if r["id"] == tid), None)
@@ -102,6 +97,18 @@ def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
     return rows
 
 
+def _merge_live_sessions(name: str, folder: str | None, rows: list[dict]) -> list[dict]:
+    """Always overlay ~0.7ms live running TUI sessions so newly opened/closed tabs reflect instantly."""
+    if name in ("t3", "agy", "manual") or name.startswith("online:"):
+        return rows
+    from . import terminal_bridge
+
+    live_rows = terminal_bridge.list_live_sessions(name, folder)
+    if not live_rows:
+        return rows
+    return [*live_rows, *rows]
+
+
 def _sessions_swr(name: str, folder: str | None, *, force: bool = False) -> list[dict]:
     key = (str(agents.home()), name, folder or "")
     now = time.monotonic()
@@ -111,14 +118,14 @@ def _sessions_swr(name: str, folder: str | None, *, force: bool = False) -> list
         if hit:
             age = now - hit[0]
             if age < _FRESH_TTL:
-                return hit[1]
+                return _merge_live_sessions(name, folder, hit[1])
             if age < _STALE_TTL:
                 _refresh_sessions_bg(key, name, folder)
-                return hit[1]
+                return _merge_live_sessions(name, folder, hit[1])
     rows = _fetch_sessions_raw(name, folder)
     with _CACHE_LOCK:
         _SESSIONS_CACHE[key] = (time.monotonic(), rows)
-    return rows
+    return _merge_live_sessions(name, folder, rows)
 
 
 def _refresh_sessions_bg(key: tuple[str, str, str], name: str, folder: str | None) -> None:

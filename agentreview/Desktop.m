@@ -940,6 +940,7 @@ static NSImage *statusIcon(void) {
 @property(strong) NSDictionary *verifyReport;
 @property(strong) NSDictionary *pendingVerifyInfo;
 @property(strong) NSTimer *verifyTimer;
+@property(strong) NSTimer *liveSessionsTimer;
 @property(copy) NSString *lastNotifiedVerifyId;
 @property BOOL hasUnverifiedDesktopBatch;
 @property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
