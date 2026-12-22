@@ -418,8 +418,213 @@ end run
     return False
 
 
+def _detect_terminal_hosts(ttys: list[str], pids: list[int]) -> dict[str, str]:
+    """Best-effort map of tty -> friendly terminal host name (Ghostty/tmux/WezTerm/Kitty/iTerm2/Terminal)."""
+    hosts: dict[str, str] = {}
+    tty_set = set(ttys)
+    if not tty_set:
+        return hosts
+
+    tmux = shutil.which("tmux")
+    if tmux:
+        rc, out = _exec_cmd([tmux, "list-panes", "-a", "-F", "#{pane_tty}"], timeout=1.0)
+        if rc == 0:
+            for ln in out.splitlines():
+                t = _norm_tty(ln)
+                if t in tty_set:
+                    hosts[t] = "tmux"
+
+    if len(hosts) < len(tty_set) and _is_macos_app_running("ghostty"):
+        rc, out = _exec_cmd(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                """tell application "Ghostty"
+  set res to ""
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with term in terminals of t
+        try
+          set res to res & ((tty of term) as text) & linefeed
+        end try
+      end repeat
+    end repeat
+  end repeat
+  return res
+end tell""",
+            ],
+            timeout=1.5,
+        )
+        if rc == 0:
+            for ln in out.splitlines():
+                t = _norm_tty(ln)
+                if t in tty_set and t not in hosts:
+                    hosts[t] = "Ghostty"
+
+    wez = shutil.which("wezterm")
+    if len(hosts) < len(tty_set) and wez:
+        rc, out = _exec_cmd([wez, "cli", "list", "--format", "json"], timeout=1.0)
+        if rc == 0 and out.strip():
+            with suppress(ValueError, TypeError):
+                for p in json.loads(out):
+                    t = _norm_tty(str(p.get("tty_name") or ""))
+                    if t in tty_set and t not in hosts:
+                        hosts[t] = "WezTerm"
+
+    kitty = shutil.which("kitty")
+    if len(hosts) < len(tty_set) and kitty and pids:
+        rc, out = _exec_cmd([kitty, "@", "ls"], timeout=1.0)
+        if rc == 0 and out.strip():
+            pid_to_tty = dict(zip(pids, ttys, strict=False))
+            with suppress(ValueError, TypeError):
+                for ow in json.loads(out):
+                    for tab in ow.get("tabs") or ():
+                        for win in tab.get("windows") or ():
+                            for fp in win.get("foreground_processes") or ():
+                                p = int(fp.get("pid", 0))
+                                if p in pid_to_tty and pid_to_tty[p] not in hosts:
+                                    hosts[pid_to_tty[p]] = "Kitty"
+
+    if len(hosts) < len(tty_set) and _is_macos_app_running("iTerm2"):
+        rc, out = _exec_cmd(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                """tell application "iTerm2"
+  set res to ""
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        try
+          set res to res & (tty of s) & linefeed
+        end try
+      end repeat
+    end repeat
+  end repeat
+  return res
+end tell""",
+            ],
+            timeout=1.5,
+        )
+        if rc == 0:
+            for ln in out.splitlines():
+                t = _norm_tty(ln)
+                if t in tty_set and t not in hosts:
+                    hosts[t] = "iTerm2"
+
+    if len(hosts) < len(tty_set) and _is_macos_app_running("Terminal"):
+        rc, out = _exec_cmd(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                """tell application "Terminal"
+  set res to ""
+  repeat with w in windows
+    repeat with t in tabs of w
+      try
+        set res to res & (tty of t) & linefeed
+      end try
+    end repeat
+  end repeat
+  return res
+end tell""",
+            ],
+            timeout=1.5,
+        )
+        if rc == 0:
+            for ln in out.splitlines():
+                t = _norm_tty(ln)
+                if t in tty_set and t not in hosts:
+                    hosts[t] = "Terminal"
+
+    return hosts
+
+
+def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
+    """List currently running TUI sessions for an agent (even brand-new chats with 0 messages)."""
+    if os.environ.get("AGENTREVIEW_NO_LIVE_TERMINAL") == "1":
+        return []
+    if os.name != "posix" or agent not in _AGENT_TOKENS:
+        return []
+    rc, out = _exec_cmd(["/bin/ps", "-eo", "pid=,tty=,args="], timeout=1.5)
+    if rc != 0:
+        return []
+    candidates: list[tuple[int, str]] = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid_s, tty_s, cmd = parts
+        tty = _norm_tty(tty_s)
+        if not tty or not _match_agent_cmdline(agent, cmd):
+            continue
+        with suppress(ValueError):
+            candidates.append((int(pid_s), tty))
+    if not candidates:
+        return []
+
+    lsof = shutil.which("lsof") or (
+        "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else None
+    )
+    if not lsof:
+        return []
+    pid_arg = ",".join(str(p) for p, _ in candidates)
+    rc2, out2 = _exec_cmd([lsof, "-a", "-d", "cwd", "-Fn", "-p", pid_arg], timeout=1.8)
+    if rc2 != 0:
+        return []
+    cwds: dict[int, str] = {}
+    cur_pid = 0
+    for raw in out2.splitlines():
+        if raw.startswith("p"):
+            with suppress(ValueError):
+                cur_pid = int(raw[1:])
+        elif raw.startswith("n") and cur_pid:
+            cwds[cur_pid] = raw[1:].strip()
+
+    live: list[tuple[int, str, str]] = []
+    seen_ttys: set[str] = set()
+    for pid, tty in candidates:
+        cwd = cwds.get(pid, "")
+        if not cwd or not Path(cwd).is_dir():
+            continue
+        if folder and not _same_project(cwd, folder):
+            continue
+        if tty in seen_ttys:
+            continue
+        seen_ttys.add(tty)
+        live.append((pid, tty, cwd))
+    if not live:
+        return []
+
+    hosts = _detect_terminal_hosts([t for _, t, _ in live], [p for p, _, _ in live])
+    now = time.time()
+    home_dir = Path.home().resolve()
+    rows: list[dict] = []
+    for _pid, tty, cwd in live:
+        host = hosts.get(tty, "Terminal")
+        tty_short = Path(tty).name
+        cwd_path = Path(cwd).resolve()
+        proj_name = "~" if cwd_path == home_dir else cwd_path.name
+        rows.append(
+            {
+                "id": f"live-tty:{tty}",
+                "title": f"● 运行中 · {proj_name} ({host} · {tty_short})",
+                "project": str(cwd_path),
+                "branch": host,
+                "updated_at": now,
+                "live_tty": tty,
+            }
+        )
+    return rows
+
+
 def deliver_live_terminal(
-    agent: str, project: str, prompt: str, *, session_id: str | None = None
+    agent: str,
+    project: str,
+    prompt: str,
+    *,
+    session_id: str | None = None,
+    preferred_tty: str | None = None,
 ) -> str | None:
     """Try delivering directly into a matching live terminal TUI session.
 
@@ -434,6 +639,9 @@ def deliver_live_terminal(
     procs = _running_agent_ttys(agent, project, session_id=session_id)
     if not procs:
         return None
+    pref = _norm_tty(preferred_tty or "")
+    if pref:
+        procs.sort(key=lambda x: (x.get("tty") == pref, x["rank"]), reverse=True)
     ttys = [p["tty"] for p in procs if p.get("tty")]
     pids = [int(p["pid"]) for p in procs if p.get("pid")]
     if _try_tmux(ttys, prompt):

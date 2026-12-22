@@ -85,6 +85,11 @@ def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
             rows = hosted + f_agy.result()
     else:
         rows = discovery.recent(name, folder, include_meta=True)
+        from . import terminal_bridge
+
+        live_rows = terminal_bridge.list_live_sessions(name, folder)
+        if live_rows:
+            rows = [*live_rows, *rows]
     tid = os.getenv("T3CODE_THREAD_ID")
     if name == "t3" and tid and not folder:
         current = next((r for r in rows if r["id"] == tid), None)

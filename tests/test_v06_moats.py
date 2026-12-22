@@ -403,3 +403,18 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "Terminal")
     assert terminal_bridge.deliver_live_terminal("codex", str(proj), "fix border") == "terminal"
     assert any('do script "" in t' in " ".join(c) and "fix border" in c for c, _ in sent)
+
+    # 7) Preferred exact TTY binding (e.g. brand-new 0-message Claude tab `live-tty:/dev/ttys003`)
+    from agentreview import agents
+
+    cfg = {
+        "agent": "claude",
+        "binary": "/bin/sh",
+        "project": str(proj),
+        "session_id": "live-tty:/dev/ttys003",
+    }
+    assert agents.desktop_label(agents.resolve(cfg=cfg)) == "Claude Code · ttys003"
+    # Fallback argv must never pass synthetic live-tty id to --resume
+    argv = agents.build_cli_argv(cfg, "hello", {"session_id": "live-tty:/dev/ttys003", "turns": 0})
+    assert "--resume" not in argv
+    assert argv[-1] == "hello"

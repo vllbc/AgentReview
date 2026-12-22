@@ -305,6 +305,8 @@ def desktop_label(target):
     if not target:
         return label(target)
     sid = json.loads(target).get("session_id") if is_cli(target) else target
+    if isinstance(sid, str) and sid.startswith("live-tty:"):
+        return f"{label(target)} · {Path(sid[9:]).name}"
     return label(target) + (f" · {sid[-6:]}" if sid else "")
 
 
@@ -322,21 +324,25 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
     agent = cfg["agent"]
     binary = cfg["binary"]
     turns = int(session.get("turns", 0))
-    sid = cfg.get("session_id") or session.get("session_id")
+    raw_cfg_sid = cfg.get("session_id")
+    cfg_sid = None if (isinstance(raw_cfg_sid, str) and raw_cfg_sid.startswith("live-tty:")) else raw_cfg_sid
+    raw_sess_sid = session.get("session_id")
+    sess_sid = None if (isinstance(raw_sess_sid, str) and raw_sess_sid.startswith("live-tty:")) else raw_sess_sid
+    sid = cfg_sid or sess_sid
     cont = bool(cfg.get("continue_existing", True))
 
     if agent == "claude":
         if turns > 0 and sid:
             return [binary, "--resume", sid, prompt]
-        if cfg.get("session_id"):
-            return [binary, "--resume", cfg["session_id"], prompt]
+        if cfg_sid:
+            return [binary, "--resume", cfg_sid, prompt]
         if sid:
             return [binary, "--session-id", sid, prompt]
         return [binary, *(["--continue"] if cont else []), prompt]
 
     if agent == "codex":
-        if cfg.get("session_id"):
-            return [binary, "resume", cfg["session_id"], prompt]
+        if cfg_sid:
+            return [binary, "resume", cfg_sid, prompt]
         if turns > 0:
             raise ValueError("请先选择具体的 Codex 对话")
         return [binary, prompt]
@@ -419,7 +425,12 @@ def launch_terminal(cfg, prompt):
     project = cfg["project"]
     session = get_session(cfg)
 
-    if _try_codex_queue(cfg, prompt):
+    raw_sid = cfg.get("session_id")
+    preferred_tty = (
+        raw_sid[9:] if isinstance(raw_sid, str) and raw_sid.startswith("live-tty:") else None
+    )
+
+    if not preferred_tty and _try_codex_queue(cfg, prompt):
         record_turn(cfg, session.get("session_id"))
         return "sent"
 
@@ -427,7 +438,11 @@ def launch_terminal(cfg, prompt):
     from . import terminal_bridge
 
     if terminal_bridge.deliver_live_terminal(
-        cfg["agent"], project, prompt, session_id=session.get("session_id")
+        cfg["agent"],
+        project,
+        prompt,
+        session_id=session.get("session_id"),
+        preferred_tty=preferred_tty,
     ):
         record_turn(cfg, session.get("session_id"))
         return "sent"
