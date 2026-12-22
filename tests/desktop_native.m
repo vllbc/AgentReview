@@ -68,8 +68,36 @@ static void respond(NSInteger response) {
                               exit(11);
                           [NSApp.modalWindow makeFirstResponder:nil];
                           field.stringValue = @"shorten the title";
+                          Desk *d = gTestDesk;
+                          if (d.activeCanvas) {
+                              if ([d.activeCanvas mouseDownCanMoveWindow])
+                                  exit(16);
+                              if (![d.activeCanvas acceptsFirstMouse:nil])
+                                  exit(17);
+                              NSWindow *mw = NSApp.modalWindow;
+                              NSPoint winOrig = mw.frame.origin;
+                              NSRect ir = [d.activeCanvas imageDrawRect];
+                              NSPoint p0 = [d.activeCanvas
+                                  convertPoint:NSMakePoint(ir.origin.x + ir.size.width * 0.2,
+                                                           ir.origin.y + ir.size.height * 0.3)
+                                        toView:nil];
+                              NSPoint p1 = [d.activeCanvas
+                                  convertPoint:NSMakePoint(ir.origin.x + ir.size.width * 0.7,
+                                                           ir.origin.y + ir.size.height * 0.7)
+                                        toView:nil];
+                              d.activeCanvas.tool = ARMarkupToolPen;
+                              [d.activeCanvas mouseDown:dragEvent(mw, NSEventTypeLeftMouseDown, p0.x, p0.y)];
+                              [d.activeCanvas mouseDragged:dragEvent(mw, NSEventTypeLeftMouseDragged,
+                                                                     (p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)];
+                              [d.activeCanvas mouseUp:dragEvent(mw, NSEventTypeLeftMouseUp, p1.x, p1.y)];
+                              if (d.activeCanvas.shapes.count != 1)
+                                  exit(18);
+                              if (fabs(mw.frame.origin.x - winOrig.x) > 0.5 ||
+                                  fabs(mw.frame.origin.y - winOrig.y) > 0.5)
+                                  exit(19);
+                              [d.activeCanvas clearAll];
+                          }
                           if (getenv("AR_TEST_SHOTS") && response == NSAlertFirstButtonReturn) {
-                              Desk *d = gTestDesk;
                               if (d.activeCanvas) {
                                   ARMarkupShape *arr = [ARMarkupShape new];
                                   arr.tool = ARMarkupToolArrow;

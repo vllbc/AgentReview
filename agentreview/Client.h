@@ -186,6 +186,12 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     }
     return self;
 }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
 - (void)resetCursorRects {
     NSCursor *c = self.tool == ARMarkupToolNone ? NSCursor.arrowCursor : NSCursor.crosshairCursor;
     [self addCursorRect:self.bounds cursor:c];
@@ -222,7 +228,7 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     if (self.tool == ARMarkupToolNone || !self.image)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!NSPointInRect(p, [self imageDrawRect]))
+    if (!NSPointInRect(p, NSInsetRect([self imageDrawRect], -10, -10)))
         return;
     NSPoint norm = [self normFromViewPoint:p];
     if (self.tool == ARMarkupToolPin) {
