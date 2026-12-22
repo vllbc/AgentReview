@@ -7,7 +7,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import agents, desktop, discovery, inbox, messages, updater
+from . import agents, desktop, discovery, inbox, messages, server, updater
 from . import install as installer
 
 
@@ -56,6 +56,7 @@ def catalog(target):
         "version": updater.current_version(),
         "integrations": installer.integration_status(),
         "signing_stable": desktop.has_stable_signing(),
+        "storage": server.storage_stats(),
     }
 
 
@@ -291,6 +292,10 @@ def request(data):
         return installer.disconnect(target=t)
     if op == "setup_signing":
         return desktop.setup_local_signing()
+    if op == "set_retention":
+        return server.set_retention_days(int(data.get("days", 30)))
+    if op == "prune_history":
+        return server.prune_expired(clear_all=bool(data.get("clear_all")), vacuum=True)
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":

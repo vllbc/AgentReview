@@ -131,3 +131,52 @@ def test_client_history(monkeypatch, tmp_path):
     restored = hist2[0]["entries"][0]["crop_path"]
     assert restored and Path(restored).is_file()
     assert hist2[0]["thumb_path"] == restored
+
+
+def test_retention_and_auto_prune(monkeypatch, tmp_path):
+    import base64
+    import time
+
+    from test_review import img
+
+    from agentreview import desktop, server
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    old = desktop.send(
+        {"application": "Brave", "text": "旧批注", "png": base64.b64encode(img()[1]).decode()},
+        None,
+    )
+    recent = desktop.send(
+        {"application": "Brave", "text": "新批注", "png": base64.b64encode(img()[1]).decode()},
+        None,
+    )
+    # Backdate the old review by 45 days in SQLite
+    old_ts = time.time() - 45 * 86400
+    with server.db(True) as con:
+        s = server.get(con, old["id"])
+        for c in s["comments"]:
+            c["created"] = old_ts
+        server.save(con, s)
+
+    # Create an orphan artifact directory that should also be swept
+    orphan = tmp_path / "artifacts" / "orphaned-id"
+    orphan.mkdir(parents=True)
+    (orphan / "junk.png").write_bytes(b"x" * 1024)
+
+    # Setting retention=0 disables pruning
+    r0 = client.request({"client": "set_retention", "days": 0})
+    assert r0["retention_days"] == 0 and r0["review_count"] == 2
+
+    # Setting retention=30 immediately deletes old review + its artifacts + orphan, keeping recent
+    r30 = client.request({"client": "set_retention", "days": 30})
+    assert r30["retention_days"] == 30
+    assert r30["deleted"] == 1
+    assert r30["orphans_deleted"] >= 1
+    assert r30["review_count"] == 1
+    assert not (tmp_path / "artifacts" / old["id"]).exists()
+    assert not orphan.exists()
+    assert (tmp_path / "artifacts" / recent["id"]).exists()
+
+    # Clear all wipes remaining review
+    r_all = client.request({"client": "prune_history", "clear_all": True})
+    assert r_all["deleted"] == 1 and r_all["review_count"] == 0

@@ -20,7 +20,7 @@ from starlette.datastructures import Headers
 
 from . import agents, live, messages
 from .cli import ensure_server
-from .server import Submission, add_recording, db, get, save, submit
+from .server import Submission, add_recording, db, get, maybe_auto_prune, save, submit
 
 
 def _sanitize_url(raw):
@@ -907,6 +907,7 @@ if __name__ == "__main__":
             print(json.dumps(request(data)))
         elif data.get("bootstrap"):
             ensure_server()
+            maybe_auto_prune()
             tid = None
             try:
                 tid = agents.resolve()
@@ -923,6 +924,7 @@ if __name__ == "__main__":
             )
         else:
             ensure_server()
+            maybe_auto_prune()
             print(
                 json.dumps(
                     send(

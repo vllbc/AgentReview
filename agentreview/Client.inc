@@ -93,6 +93,8 @@
                          self.appVersion = data[@"version"];
                      if ([data[@"integrations"] isKindOfClass:NSDictionary.class])
                          self.integrations = data[@"integrations"];
+                     if ([data[@"storage"] isKindOfClass:NSDictionary.class])
+                         self.storageStats = data[@"storage"];
                      self.signingStable = [data[@"signing_stable"] boolValue];
                      if (self.showingSettings || self.showingHistory) {
                          [self drawSidebar];
@@ -1117,6 +1119,62 @@
 
     rule(body, pad, y, bw, 1);
     y += 16;
+    caption(body, L(@"存储与自动清理", @"Storage & Auto-Cleanup"), NSMakeRect(pad, y, 260, 20), 14,
+            YES);
+    y += 28;
+    NSString *usedStr = self.storageStats[@"formatted_size"] ?: @"--";
+    NSInteger recCnt = [self.storageStats[@"review_count"] integerValue];
+    NSInteger retDays =
+        self.storageStats[@"retention_days"] ? [self.storageStats[@"retention_days"] integerValue]
+                                             : 30;
+    NSString *storageLine = [NSString
+        stringWithFormat:L(@"本地缓存：%@ · %ld 条历史记录", @"Local storage: %@ · %ld record(s)"),
+                         usedStr, (long)recCnt];
+    caption(body, storageLine, NSMakeRect(pad, y + 2, bw - 210, 20), 13, NO).textColor =
+        NSColor.labelColor;
+    NSButton *clearAllBtn = control(body, L(@"清空全部", @"Clear All"),
+                                    NSMakeRect(W - pad - 84, y - 2, 84, 26), self,
+                                    @selector(clearAllHistoryNow:));
+    clearAllBtn.enabled = !self.pruningStorage && recCnt > 0;
+    NSButton *pruneBtn = control(body,
+                                 self.pruningStorage ? L(@"清理中…", @"Cleaning…")
+                                                     : L(@"立即清理", @"Clean Expired"),
+                                 NSMakeRect(W - pad - 186, y - 2, 96, 26), self,
+                                 @selector(pruneExpiredNow:));
+    pruneBtn.enabled = !self.pruningStorage;
+    y += 34;
+
+    caption(body, L(@"自动清理过时记录", @"Auto-delete expired after"),
+            NSMakeRect(pad, y + 2, 190, 20), 13, NO)
+        .textColor = NSColor.labelColor;
+    NSArray<NSString *> *retLabels = arUseEnglish()
+                                         ? @[ @"7d", @"14d", @"30d", @"90d", @"Never" ]
+                                         : @[ @"7 天", @"14 天", @"30 天", @"90 天", @"从不" ];
+    NSSegmentedControl *retSeg = [NSSegmentedControl
+        segmentedControlWithLabels:retLabels
+                      trackingMode:NSSegmentSwitchTrackingSelectOne
+                            target:self
+                            action:@selector(retentionChanged:)];
+    retSeg.controlSize = NSControlSizeSmall;
+    retSeg.enabled = !self.pruningStorage;
+    NSInteger retIdx = 2; // 30d default
+    if (retDays == 7)
+        retIdx = 0;
+    else if (retDays == 14)
+        retIdx = 1;
+    else if (retDays == 30)
+        retIdx = 2;
+    else if (retDays == 90)
+        retIdx = 3;
+    else if (retDays == 0)
+        retIdx = 4;
+    retSeg.selectedSegment = retIdx;
+    retSeg.frame = NSMakeRect(W - pad - 244, y, 244, 22);
+    [body addSubview:retSeg];
+    y += 34;
+
+    rule(body, pad, y, bw, 1);
+    y += 16;
     caption(body, L(@"版本与更新", @"Version & Updates"), NSMakeRect(pad, y, 240, 20), 14, YES);
     y += 28;
     NSString *curVer =
@@ -1369,6 +1427,85 @@
             self.notice.textColor = NSColor.systemGreenColor;
         }
         [self layoutDetailForSessions];
+      });
+    });
+}
+- (void)retentionChanged:(NSSegmentedControl *)seg {
+    static const NSInteger kDays[] = {7, 14, 30, 90, 0};
+    NSInteger idx = seg.selectedSegment;
+    if (idx < 0 || idx > 4 || self.pruningStorage)
+        return;
+    NSInteger days = kDays[idx];
+    self.pruningStorage = YES;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"set_retention", @"days" : @(days)}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.pruningStorage = NO;
+        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
+            self.storageStats = reply;
+        } else if (reply[@"error"]) {
+            alert(L(@"更新保留周期失败", @"Retention Update Failed"), reply[@"error"]);
+        }
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
+- (void)pruneExpiredNow:(id)sender {
+    if (self.pruningStorage)
+        return;
+    self.pruningStorage = YES;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"prune_history", @"clear_all" : @NO}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.pruningStorage = NO;
+        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
+            self.storageStats = reply;
+            NSInteger del = [reply[@"deleted"] integerValue];
+            NSString *freed = reply[@"freed_formatted"] ?: @"0 B";
+            alert(L(@"清理完成", @"Cleanup Complete"),
+                  del > 0 ? [NSString
+                                stringWithFormat:L(@"已清理 %ld 条过时记录，释放 %@ 空间。",
+                                                   @"Deleted %ld expired record(s), freed %@."),
+                                                 (long)del, freed]
+                          : L(@"当前没有超出保留期的过时记录。", @"No expired records to delete."));
+        }
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
+- (void)clearAllHistoryNow:(id)sender {
+    if (self.pruningStorage)
+        return;
+    NSAlert *confirm = [NSAlert new];
+    confirm.messageText = L(@"清空全部历史记录？", @"Clear All History?");
+    confirm.informativeText =
+        L(@"这将永久删除所有历史批注、本地截图和录屏缓存，且无法恢复。",
+          @"This permanently deletes all saved batches, screenshots, and recordings.");
+    confirm.alertStyle = NSAlertStyleWarning;
+    [confirm addButtonWithTitle:L(@"清空全部", @"Clear All")];
+    [confirm addButtonWithTitle:L(@"取消", @"Cancel")];
+    if ([confirm runModal] != NSAlertFirstButtonReturn)
+        return;
+    self.pruningStorage = YES;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"prune_history", @"clear_all" : @YES}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.pruningStorage = NO;
+        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
+            self.storageStats = reply;
+            self.historyItems = @[];
+            self.selectedHistoryIndex = -1;
+        }
+        if (self.showingSettings)
+            [self general:nil];
       });
     });
 }

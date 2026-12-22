@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -771,3 +772,199 @@ def crop(rid: str, cid: str, version: int | None = None):
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True))
+
+
+DEFAULT_RETENTION_DAYS = 30
+_AUTO_PRUNE_INTERVAL = 6 * 3600
+
+
+def _retention_path() -> Path:
+    return agents.home() / "retention.json"
+
+
+def retention_config() -> dict:
+    p = _retention_path()
+    days = DEFAULT_RETENTION_DAYS
+    last_prune = 0.0
+    if p.is_file():
+        with suppress(OSError, ValueError, TypeError):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_days = int(data.get("days", DEFAULT_RETENTION_DAYS))
+                if 0 <= raw_days <= 3650:
+                    days = raw_days
+                last_prune = float(data.get("last_prune") or 0.0)
+    return {"days": days, "last_prune": last_prune}
+
+
+def _save_retention_config(days: int, last_prune: float) -> None:
+    p = _retention_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        json.dumps({"days": int(days), "last_prune": float(last_prune)}),
+        encoding="utf-8",
+    )
+
+
+def _format_bytes(num: int) -> str:
+    n = float(max(0, int(num)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return "0 B"
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            with suppress(OSError):
+                total += (Path(root) / fn).stat().st_size
+    return total
+
+
+def storage_stats() -> dict:
+    """Return local review count, disk usage (DB + crops/recordings), and retention setting."""
+    home = agents.home()
+    cfg = retention_config()
+    total = 0
+    db_file = home / "review.db"
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_file}{suffix}")
+        if p.is_file():
+            with suppress(OSError):
+                total += p.stat().st_size
+    total += _dir_bytes(home / "artifacts")
+    count = 0
+    if db_file.is_file():
+        with suppress(sqlite3.Error), db() as con:
+            count = int(con.execute("SELECT count(*) FROM reviews").fetchone()[0])
+    return {
+        "retention_days": cfg["days"],
+        "review_count": count,
+        "total_bytes": total,
+        "formatted_size": _format_bytes(total),
+    }
+
+
+def _review_timestamp(s: dict, rid: str) -> float:
+    times = [
+        float(x.get("created") or 0)
+        for x in (s.get("comments") or []) + (s.get("recordings") or [])
+    ]
+    if s.get("created"):
+        times.append(float(s["created"]))
+    latest = max(times) if times else 0.0
+    if latest > 0:
+        return latest
+    art = agents.home() / "artifacts" / rid
+    if art.exists():
+        with suppress(OSError):
+            return art.stat().st_mtime
+    return 0.0
+
+
+def prune_expired(
+    days: int | None = None, *, clear_all: bool = False, vacuum: bool = True
+) -> dict:
+    """Delete expired (or all) reviews along with their SQLite blobs and on-disk artifacts."""
+    cfg = retention_config()
+    target_days = cfg["days"] if days is None else int(days)
+    if target_days < 0 or target_days > 3650:
+        raise ValueError("保留天数必须在 0 到 3650 之间")
+
+    before = storage_stats()["total_bytes"]
+    if not clear_all and target_days == 0:
+        return {
+            "ok": True,
+            "deleted": 0,
+            "orphans_deleted": 0,
+            "freed_bytes": 0,
+            "freed_formatted": "0 B",
+            **storage_stats(),
+        }
+
+    cutoff = time.time() - target_days * 86400
+    home = agents.home()
+    db_file = home / "review.db"
+    deleted_ids: list[str] = []
+    live_ids: set[str] = set()
+
+    if db_file.is_file():
+        with db(True) as con:
+            rows = con.execute("SELECT id, data FROM reviews").fetchall()
+            for rid, raw in rows:
+                try:
+                    s = json.loads(raw)
+                except ValueError:
+                    s = {}
+                ts = _review_timestamp(s, rid)
+                if clear_all or (ts > 0 and ts < cutoff):
+                    deleted_ids.append(rid)
+                else:
+                    live_ids.add(rid)
+            for rid in deleted_ids:
+                for table in ("reviews", "images", "bindings", "structures"):
+                    con.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
+
+    art_root = home / "artifacts"
+    orphans = 0
+    for rid in deleted_ids:
+        target_dir = art_root / rid
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+    if art_root.is_dir():
+        for child in list(art_root.iterdir()):
+            if child.is_dir() and child.name not in live_ids:
+                shutil.rmtree(child, ignore_errors=True)
+                orphans += 1
+
+    if vacuum and db_file.is_file() and (deleted_ids or clear_all):
+        with suppress(sqlite3.Error):
+            con = sqlite3.connect(db_file, timeout=10)
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                con.execute("VACUUM")
+            finally:
+                con.close()
+
+    if not clear_all:
+        with suppress(OSError):
+            _save_retention_config(cfg["days"], time.time())
+
+    after_stats = storage_stats()
+    freed = max(0, before - after_stats["total_bytes"])
+    return {
+        "ok": True,
+        "deleted": len(deleted_ids),
+        "orphans_deleted": orphans,
+        "freed_bytes": freed,
+        "freed_formatted": _format_bytes(freed),
+        **after_stats,
+    }
+
+
+def set_retention_days(days: int) -> dict:
+    """Persist auto-cleanup retention days (0 = never) and immediately prune if > 0."""
+    days = int(days)
+    if days < 0 or days > 3650:
+        raise ValueError("保留天数必须在 0 到 3650 之间")
+    cfg = retention_config()
+    _save_retention_config(days, cfg["last_prune"])
+    if days > 0:
+        return prune_expired(days=days, vacuum=True)
+    return {"ok": True, "deleted": 0, "freed_bytes": 0, "freed_formatted": "0 B", **storage_stats()}
+
+
+def maybe_auto_prune() -> None:
+    """Throttled automatic cleanup invoked on app launch / send (at most once per 6h)."""
+    cfg = retention_config()
+    if cfg["days"] <= 0:
+        return
+    if (time.time() - cfg["last_prune"]) < _AUTO_PRUNE_INTERVAL:
+        return
+    with suppress(OSError, ValueError, sqlite3.Error):
+        prune_expired(days=cfg["days"], vacuum=True)

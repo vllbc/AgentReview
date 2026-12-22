@@ -812,8 +812,10 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSMenuItem *updateMenuItem;
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
+@property(strong) NSDictionary *storageStats;
 @property(copy) NSString *appVersion;
-@property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent;
+@property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent,
+    pruningStorage;
 @property EventHotKeyRef hotKeyRefA, hotKeyRefR;
 @property(strong) NSArray<NSValue *> *pendingSecretRects;
 @property(weak) NSView *secretBanner;

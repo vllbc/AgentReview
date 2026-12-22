@@ -292,6 +292,11 @@ def main():
     upd = cmd.add_parser("update", help="Check for or apply an AgentReview update")
     upd.add_argument("--check", action="store_true", help="Only check for updates")
     upd.add_argument("--force", action="store_true", help="Bypass local update cache")
+    prn = cmd.add_parser("prune", help="Delete expired review records and reclaim disk space")
+    prn.add_argument("--days", type=int, help="Override retention days (default: saved setting)")
+    prn.add_argument(
+        "--all", action="store_true", dest="clear_all", help="Delete all review history"
+    )
     finish = cmd.add_parser("desktop-done")
     finish.add_argument("id")
     finish.add_argument("batch")
@@ -412,6 +417,17 @@ def main():
             print(
                 json.dumps(
                     installer.uninstall(purge=a.purge, dry_run=a.dry_run),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        if a.cmd == "prune":
+            from .server import prune_expired
+
+            print(
+                json.dumps(
+                    prune_expired(days=a.days, clear_all=a.clear_all, vacuum=True),
                     ensure_ascii=False,
                     indent=2,
                 )
