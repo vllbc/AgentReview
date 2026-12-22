@@ -289,6 +289,9 @@ def main():
         "setup-signing",
         help="Create a persistent local macOS code-signing cert so updates keep permissions",
     )
+    upd = cmd.add_parser("update", help="Check for or apply an AgentReview update")
+    upd.add_argument("--check", action="store_true", help="Only check for updates")
+    upd.add_argument("--force", action="store_true", help="Bypass local update cache")
     finish = cmd.add_parser("desktop-done")
     finish.add_argument("id")
     finish.add_argument("batch")
@@ -397,6 +400,16 @@ def main():
             from .desktop import setup_local_signing
 
             print(json.dumps(setup_local_signing(), ensure_ascii=False, indent=2))
+            return
+        if a.cmd == "update":
+            from . import updater
+
+            res = (
+                updater.check_update(force=True if a.check else a.force)
+                if a.check
+                else updater.apply_update()
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return
         if a.cmd == "desktop-done":
             from .live import complete

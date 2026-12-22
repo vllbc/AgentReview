@@ -6,7 +6,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import agents, discovery, inbox, messages
+from . import agents, discovery, inbox, messages, updater
 
 
 def catalog(target):
@@ -51,6 +51,7 @@ def catalog(target):
         "session": sid,
         "project": project,
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "version": updater.current_version(),
     }
 
 
@@ -144,6 +145,10 @@ def request(data):
         return catalog(data.get("target"))
     if op == "history":
         return history(int(data.get("limit") or 30))
+    if op == "check_update":
+        return updater.check_update(force=bool(data.get("force")))
+    if op == "apply_update":
+        return updater.apply_update(data.get("tag") or None)
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":

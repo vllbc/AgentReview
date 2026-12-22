@@ -802,6 +802,10 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSMenuItem *dockToggleItem;
 @property(strong) NSMenuItem *dockResetItem;
 @property(strong) NSMenuItem *dockMenuQueueItem;
+@property(strong) NSMenuItem *updateMenuItem;
+@property(strong) NSDictionary *updateInfo;
+@property(copy) NSString *appVersion;
+@property BOOL checkingUpdate, updatingApp;
 @property(strong) NSWindow *client;
 @property(strong) ARSidebar *sidebar;
 @property(strong) ARSheet *detail;
@@ -1089,6 +1093,10 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.targetStatusItem.enabled = NO;
     [menu addItemWithTitle:@"打开 AgentReview…" action:@selector(showClient:) keyEquivalent:@","].target =
         self;
+    self.updateMenuItem =
+        [menu addItemWithTitle:@"发现新版本…" action:@selector(openUpdateSettings:) keyEquivalent:@""];
+    self.updateMenuItem.target = self;
+    self.updateMenuItem.hidden = YES;
     [menu addItem:NSMenuItem.separatorItem];
 
     NSMenuItem *capItem =
@@ -1189,6 +1197,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [self performSelector:@selector(showClient:) withObject:nil afterDelay:0.2];
     }
     [self syncFloatingDock];
+    [self performSelector:@selector(checkUpdateSilent) withObject:nil afterDelay:3.0];
 }
 
 - (void)setupFloatingDock {
@@ -3076,7 +3085,8 @@ static void flushWindowServer(void) {
       [task waitUntilExit];
       dispatch_semaphore_signal(sem);
     });
-    int64_t timeoutSec = info[@"client"] ? 15 : 48;
+    int64_t timeoutSec =
+        [info[@"client"] isEqual:@"apply_update"] ? 180 : (info[@"client"] ? 15 : 48);
     if (dispatch_semaphore_wait(
             sem, dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC)) != 0) {
         if (task.isRunning)

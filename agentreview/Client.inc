@@ -89,6 +89,8 @@
                      self.activeAgent = data[@"active"];
                      self.activeSession = data[@"session"];
                      self.hasFfmpeg = [data[@"ffmpeg"] boolValue];
+                     if ([data[@"version"] isKindOfClass:NSString.class])
+                         self.appVersion = data[@"version"];
                      if (self.showingSettings || self.showingHistory) {
                          [self drawSidebar];
                          return;
@@ -182,8 +184,12 @@
         self.showingSettings ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
     [general addSubview:gear];
     NSTextField *genLbl =
-        caption(general, @"通用设置", NSMakeRect(36, 9, 130, 19), 13, self.showingSettings);
+        caption(general, @"通用设置", NSMakeRect(36, 9, 96, 19), 13, self.showingSettings);
     genLbl.textColor = NSColor.labelColor;
+    if ([self.updateInfo[@"has_update"] boolValue]) {
+        pillBadge(general, @"新版本", NSMakeRect(132, 9, 46, 19), NSColor.controlAccentColor,
+                  [NSColor.controlAccentColor colorWithAlphaComponent:0.16]);
+    }
 }
 - (void)selectAgent:(NSButton *)btn {
     if (!self.binding && btn.tag >= 0 && btn.tag < (NSInteger)self.agentRows.count)
@@ -711,6 +717,76 @@
         [body addSubview:loginSw];
         y += 34;
     }
+
+    rule(body, pad, y, bw, 1);
+    y += 16;
+    caption(body, @"版本与更新", NSMakeRect(pad, y, 240, 20), 14, YES);
+    y += 28;
+    NSString *curVer =
+        self.updateInfo[@"current"] ?: self.appVersion
+            ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
+            ?: @"0.4.1";
+    BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
+    BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
+    NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
+    NSString *updErr = self.updateInfo[@"error"] ?: @"";
+    NSString *verLine = [NSString stringWithFormat:@"当前版本 v%@", curVer];
+    caption(body, verLine, NSMakeRect(pad, y + 1, 138, 20), 13.5, NO).textColor =
+        NSColor.labelColor;
+    if (self.updatingApp) {
+        pillBadge(body, @"正在更新…", NSMakeRect(pad + 142, y + 1, 78, 20),
+                  NSColor.controlAccentColor,
+                  [NSColor.controlAccentColor colorWithAlphaComponent:0.15]);
+    } else if (self.checkingUpdate) {
+        pillBadge(body, @"检查中…", NSMakeRect(pad + 142, y + 1, 68, 20),
+                  NSColor.secondaryLabelColor,
+                  [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20]);
+    } else if (hasUpd && latestVer.length) {
+        NSString *badgeTxt = [NSString stringWithFormat:@"新版本 v%@", latestVer];
+        pillBadge(body, badgeTxt, NSMakeRect(pad + 142, y + 1, 96, 20),
+                  NSColor.controlAccentColor,
+                  [NSColor.controlAccentColor colorWithAlphaComponent:0.16]);
+    } else if (updErr.length) {
+        pillBadge(body, @"检查失败", NSMakeRect(pad + 142, y + 1, 68, 20),
+                  NSColor.systemOrangeColor,
+                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.15]);
+    } else if (self.updateInfo) {
+        pillBadge(body, @"已是最新", NSMakeRect(pad + 142, y + 1, 68, 20),
+                  NSColor.systemGreenColor,
+                  [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
+    }
+    CGFloat rx = W - pad;
+    if (hasUpd) {
+        NSButton *actBtn = control(body, canAuto ? @"立即更新" : @"打开发布页",
+                                   NSMakeRect(rx - 96, y - 3, 96, 28), self,
+                                   canAuto ? @selector(performUpdate:) : @selector(openReleasePage:));
+        actBtn.bezelColor = NSColor.controlAccentColor;
+        actBtn.enabled = !self.updatingApp && !self.checkingUpdate;
+        rx -= 104;
+        if (canAuto) {
+            NSButton *relBtn = control(body, @"发布页", NSMakeRect(rx - 68, y - 3, 68, 28), self,
+                                       @selector(openReleasePage:));
+            relBtn.enabled = !self.updatingApp;
+            rx -= 76;
+        }
+    }
+    NSButton *chkBtn = control(body, @"检查更新", NSMakeRect(rx - 86, y - 3, 86, 28), self,
+                               @selector(checkUpdateNow:));
+    chkBtn.enabled = !self.checkingUpdate && !self.updatingApp;
+    y += 32;
+    NSString *updHint = @"从 GitHub Releases 检测新版本，支持原地自动更新与重启。";
+    if (self.updatingApp) {
+        updHint = @"正在拉取最新代码、同步依赖并重编应用，请稍候…";
+    } else if (updErr.length) {
+        updHint = updErr;
+    } else if (hasUpd && [self.updateInfo[@"dirty"] boolValue]) {
+        updHint = @"检测到本地仓库有未提交修改，为保护改动请手动 git pull 或打开发布页。";
+    } else if (hasUpd && canAuto) {
+        updHint = [NSString stringWithFormat:@"发现 v%@，点击「立即更新」将原地升级并自动重启。",
+                                             latestVer];
+    }
+    caption(body, updHint, NSMakeRect(pad, y, bw, 18), 12, NO);
+    y += 28;
     body.frame = NSMakeRect(0, 0, W, MAX(scroll.bounds.size.height, y + 10));
 
     rule(v, 0, footY, W, 1);
@@ -735,4 +811,85 @@
             alert(@"无法修改开机自启", err.localizedDescription ?: @"请在系统设置 → 登录项中手动调整。");
         }
     }
+}
+- (void)openUpdateSettings:(id)sender {
+    [self showClient:nil];
+    [self general:nil];
+}
+- (void)checkUpdateSilent {
+    [self runUpdateCheckForce:NO];
+}
+- (void)checkUpdateNow:(id)sender {
+    [self runUpdateCheckForce:YES];
+}
+- (void)runUpdateCheckForce:(BOOL)force {
+    if (self.checkingUpdate || self.updatingApp)
+        return;
+    self.checkingUpdate = YES;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"check_update", @"force" : @(force)}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.checkingUpdate = NO;
+        if ([reply isKindOfClass:NSDictionary.class]) {
+            self.updateInfo = reply;
+            BOOL hasUpd = [reply[@"has_update"] boolValue];
+            NSString *latest = reply[@"latest"] ?: @"";
+            if (hasUpd && latest.length) {
+                self.updateMenuItem.title =
+                    [NSString stringWithFormat:@"发现新版本 v%@…", latest];
+                self.updateMenuItem.hidden = NO;
+            } else {
+                self.updateMenuItem.hidden = YES;
+            }
+        }
+        [self drawSidebar];
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
+- (void)performUpdate:(id)sender {
+    if (self.updatingApp)
+        return;
+    NSString *tag = self.updateInfo[@"tag"] ?: @"";
+    self.updatingApp = YES;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSMutableDictionary *req = [@{@"client" : @"apply_update"} mutableCopy];
+      if (tag.length)
+          req[@"tag"] = tag;
+      NSDictionary *reply = [self bridge:req];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.updatingApp = NO;
+        if ([reply[@"ok"] boolValue]) {
+            self.updateMenuItem.hidden = YES;
+            self.updateInfo = @{
+                @"current" : reply[@"updated_to"] ?: (self.appVersion ?: @"0.4.1"),
+                @"latest" : reply[@"updated_to"] ?: (self.appVersion ?: @"0.4.1"),
+                @"has_update" : @NO,
+            };
+            if ([reply[@"relaunch_required"] boolValue]) {
+                [self relaunch:nil];
+                return;
+            }
+            alert(@"更新完成", @"AgentReview 已是最新版本。");
+        } else {
+            alert(@"自动更新失败",
+                  reply[@"error"] ?: @"无法完成自动更新，请点击「发布页」手动下载或终端更新。");
+        }
+        [self drawSidebar];
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
+- (void)openReleasePage:(id)sender {
+    NSString *urlStr = self.updateInfo[@"release_url"]
+                           ?: @"https://github.com/vllbc/AgentReview/releases";
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (u)
+        [NSWorkspace.sharedWorkspace openURL:u];
 }
