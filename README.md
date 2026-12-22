@@ -58,7 +58,7 @@ Paste this message into Claude Code, Codex, Cursor, or T3 Code. It will follow [
 Install AgentReview from https://github.com/vllbc/AgentReview for this coding agent. Follow INSTALL.md at the repository root and run agentreview doctor to verify it.
 ```
 
-> **macOS first run**: Grant **Screen Recording** and **Accessibility** permissions for `AgentReview` in *System Settings → Privacy & Security*, then press **Option+Shift+A** anywhere. Run `agentreview setup-signing` once (or click **Enable Signing** in Settings) so future updates never reset permissions. Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
+> **macOS-first desktop app** (CLI & MCP also work on Linux). Grant **Screen Recording** and **Accessibility** permissions for `AgentReview` in *System Settings → Privacy & Security* (the main window shows a 1-click prompt until both are enabled), then press **Option+Shift+A** anywhere. Run `agentreview setup-signing` once (or click **Enable Signing** in Settings) so future updates never reset permissions. If you download the standalone `.dmg` from Releases without notarization, run `xattr -cr /Applications/AgentReview.app` once (or prefer `install.sh` above). Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
 
 ### Update & Clean Uninstall
 
@@ -91,12 +91,16 @@ See the [installation guide](INSTALL.md) for single-client setup and additional 
 Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
 
 <p align="center">
-  <img src="docs/compose.png" width="49%" alt="macOS annotation composer with arrow, step pin, and security mosaic redaction">
+  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="760" alt="AgentReview macOS workflow: press ⌥⇧A, hover-snap element, draw arrow, auto-redact API key, and route straight to your coding agent"></a>
+</p>
+
+<p align="center">
+  <img src="docs/compose.png" width="49%" alt="macOS annotation composer with arrow, step pin, inline text label, and security mosaic redaction">
   <img src="docs/client.png" width="49%" alt="Native macOS client with multi-agent routing">
 </p>
 
 - **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe**, **`#HEX` color picker** (press **C**), and automatic **logical pixel dimensions (`pt @2x`) + Light/Dark Mode** context.
-- **Pro visual markup, `⌘⇧C` image copy & full-chain secret redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** (`⌘1`–`⌘6`). Click **Copy Annotated Image (`⌘⇧C`)** anytime to paste directly into Slack, Linear, Cursor, or ChatGPT. On-device Vision scans for leaked API keys, JWTs, DB URLs, and private keys for **1-click Auto-Redact**, while text/OCR redaction masks secrets to `[REDACTED]` automatically.
+- **Pro visual markup, `⌘⇧C` image copy & full-chain secret redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, **inline text labels (`T`)**, or **irreversible security mosaic redactions** (`⌘1`–`⌘7`). Click **Copy Annotated Image (`⌘⇧C`)** anytime to paste directly into Slack, Linear, Cursor, or ChatGPT. On-device Vision scans for leaked API keys, JWTs, DB URLs, and private keys for **1-click Auto-Redact**, while text/OCR redaction masks secrets to `[REDACTED]` automatically.
 - **1-second receiver switching & 1-click MCP setup**: Automatically discovers local **T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor, Windsurf, and OpenCode**. Switch target chats right inside the Compose modal (`● T3 ⌄`) or Menu Bar without losing your capture, pin favorite chats, navigate with **Raycast-style keyboard shortcuts (`⌘F`, `↑`/`↓`, `↩`, `Esc`)**, and toggle **1-click MCP integrations for 6 hosts** directly in Settings.
 - **Native speed (~1.5 ms RPC), History & auto-cleanup**: Pure Objective-C AppKit (~600 KB DMG) talking over warm loopback HTTP Keep-Alive (~1.5 ms clicks vs 240 ms cold spawns) with hardware `ImageIO` thumbnails, searchable **History** (view all crops/recordings, **1-click Resend** to another agent, or delete single items), configurable **auto-cleanup retention** (`7/14/30/90d/Never` + `agentreview prune`), bilingual **EN / 中文** Light & Dark UI, persistent local signing (`agentreview setup-signing`), and in-app auto-updates (`agentreview update`).
 - **Region recording (`Option+Shift+R`) & crash-safe queue**: Live red recording frame with 10-second countdown warning, **in-modal video playback preview**, even-dimension H.264 MP4 + evenly spaced keyframes, `0600` queue persistence, and Queue Manager with inline receiver switching.

@@ -386,21 +386,34 @@
         return;
     }
     if (manual || online) {
-        ARCardView *infoCard = cardBox(v, NSMakeRect(pad, 92, W - pad * 2, 128));
+        ARCardView *infoCard = cardBox(v, NSMakeRect(pad, 92, W - pad * 2, manual ? 186 : 128));
         caption(infoCard,
-                manual ? L(@"复制到剪贴板（结构化 Markdown）",
-                           @"Copy to Clipboard (Structured Markdown)")
+                manual ? L(@"复制到剪贴板（结构化 Markdown / 图片）",
+                           @"Copy to Clipboard (Structured Markdown / Image)")
                        : L(@"在原对话中接收一批批注", @"Receive One Batch in Live Chat"),
                 NSMakeRect(20, 20, W - pad * 2 - 40, 22), 15, YES);
         caption(infoCard,
-                manual ? L(@"发送时复制含截图路径、元素路径与 OCR 的 Markdown，直接粘贴到任意 AI 即可。",
-                           @"Copies self-contained Markdown with crop paths, element breadcrumbs & OCR.")
+                manual ? L(@"发送时自动复制含截图路径、像素尺寸、元素层级与脱敏 OCR 的 Markdown；批注窗按 ⌘⇧C 也可直接复制带标注图片。",
+                           @"Copies Markdown with crop paths, pixel sizes, breadcrumbs & redacted OCR; press ⌘⇧C in Compose to copy the annotated image.")
                        : L(@"此连接仅在对方等待期间有效，超时后请在原对话重新执行 listen。",
                            @"Active only while the chat listener is waiting. Run listen again after timeout."),
-                NSMakeRect(20, 52, W - pad * 2 - 40, 20), 13, NO);
+                NSMakeRect(20, 50, W - pad * 2 - 40, 34), 12.5, NO)
+            .maximumNumberOfLines = 2;
         if ([agent[@"mode"] length]) {
-            pillBadge(infoCard, agent[@"mode"], NSMakeRect(20, 84, 240, 22), arAgentTint(key),
+            pillBadge(infoCard, agent[@"mode"], NSMakeRect(20, 92, 240, 22), arAgentTint(key),
                       [arAgentTint(key) colorWithAlphaComponent:0.12]);
+        }
+        if (manual) {
+            hairline(infoCard, 20, 128, W - pad * 2 - 40);
+            caption(infoCard,
+                    L(@"想让 Cursor / Windsurf / Claude Code 原对话直收？复制下面这句发给它：",
+                      @"Want live delivery inside Cursor, Windsurf, or Claude Code? Paste this prompt:"),
+                    NSMakeRect(20, 144, W - pad * 2 - 208, 18), 12, NO);
+            ARActionButton *lp = actionBtn(
+                infoCard, L(@"复制实时监听指令", @"Copy Listen Prompt"),
+                NSMakeRect(W - pad * 2 - 178, 140, 158, 28), self,
+                @selector(copyLiveListenPrompt:), ARBtnTint, @"dot.radiowaves.left.and.right");
+            lp.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         }
         self.connect.enabled = YES;
         return;
@@ -439,9 +452,44 @@
                             : arSubtleSurface());
     }
 
+    CGFloat searchY = 84;
+    BOOL hasScreenPerm = CGPreflightScreenCaptureAccess();
+    BOOL hasAxPerm = AXIsProcessTrusted();
+    if ((!hasScreenPerm || !hasAxPerm) && !getenv("AR_HIDE_PERM_BANNER")) {
+        ARDynamicBox *permBar =
+            [[ARDynamicBox alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2, 38)];
+        permBar.flippedCoords = YES;
+        permBar.cornerRadius = 10;
+        permBar.borderWidth = 1.0;
+        permBar.bgColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.11];
+        permBar.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.32];
+        [v addSubview:permBar];
+        NSString *missingText =
+            (!hasScreenPerm && !hasAxPerm)
+                ? L(@"首次使用需开启「屏幕录制」与「辅助功能」权限",
+                    @"Grant Screen Recording & Accessibility to enable capture & hover-snap")
+                : (!hasScreenPerm
+                       ? L(@"需要开启「屏幕录制」权限才能截图与录屏",
+                           @"Grant Screen Recording permission to capture & record")
+                       : L(@"开启「辅助功能」权限后即可悬停吸附元素并读取网址",
+                           @"Grant Accessibility permission for element hover-snap & URL capture"));
+        NSTextField *pm =
+            caption(permBar, missingText, NSMakeRect(12, 10, W - pad * 2 - 156, 18), 12, YES);
+        pm.textColor = NSColor.labelColor;
+        ARActionButton *goPerm = actionBtn(
+            permBar,
+            !hasScreenPerm ? L(@"开启录屏权限", @"Grant Screen")
+                           : L(@"开启辅助功能", @"Grant Access"),
+            NSMakeRect(W - pad * 2 - 134, 6, 124, 26), self,
+            !hasScreenPerm ? @selector(openScreenSettings:) : @selector(access:), ARBtnSecondary,
+            @"arrow.up.forward.square");
+        goPerm.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+        searchY = 132;
+    }
+
     CGFloat folderW = 138;
     ARSearchBar *sb =
-        [[ARSearchBar alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2 - folderW - 10, 34)];
+        [[ARSearchBar alloc] initWithFrame:NSMakeRect(pad, searchY, W - pad * 2 - folderW - 10, 34)];
     sb.field.placeholderString =
         L(@"搜索对话、项目、分支或编号", @"Search chats, projects, branches, or IDs");
     sb.field.stringValue = searchText ?: @"";
@@ -454,13 +502,13 @@
         v,
         self.folder ? [L(@"清除 · ", @"Clear · ") stringByAppendingString:self.folder.lastPathComponent]
                     : L(@"筛选项目", @"Project"),
-        NSMakeRect(W - pad - folderW, 85, folderW, 32), self, @selector(filterFolder:),
+        NSMakeRect(W - pad - folderW, searchY + 1, folderW, 32), self, @selector(filterFolder:),
         ARBtnSecondary, @"folder");
     fb.cornerRadius = 9.0;
     fb.toolTip = self.folder ?: L(@"按项目筛选", @"Filter by project folder");
     self.folderButton = fb;
 
-    CGFloat listTop = 130;
+    CGFloat listTop = searchY + 46;
     CGFloat listH = MAX(140, footY - listTop - 10);
     self.conversations = scroller(v, NSMakeRect(pad, listTop, W - pad * 2, listH));
     if (reload) {
@@ -721,6 +769,20 @@
                          : L(@"没有可用对话，请切换项目或选择其他 Agent。",
                              @"No available chats. Try another project or agent."),
                 NSMakeRect(12, 36, rowW - 24, 24), 13.5, NO);
+}
+- (void)copyLiveListenPrompt:(NSButton *)sender {
+    NSString *prompt = L(@"请运行 `agentreview listen --name 当前项目 --wait 180`（或调用 `review_listen`）等待接收我的屏幕批注并直接按意见修改。",
+                         @"Please run `agentreview listen --name MyProject --wait 180` (or call `review_listen`) and wait for my visual annotations.");
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:prompt forType:NSPasteboardTypeString];
+    arHaptic(NSHapticFeedbackPatternGeneric);
+    NSString *prev = sender.title;
+    sender.title = L(@"已复制指令 ✓", @"Copied ✓");
+    [sender setNeedsDisplay:YES];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      sender.title = prev;
+      [sender setNeedsDisplay:YES];
+    });
 }
 - (void)selectSession:(NSButton *)sender {
     if (self.binding || sender.tag < 0 || sender.tag >= (NSInteger)self.sessions.count)

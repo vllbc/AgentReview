@@ -137,6 +137,12 @@ static void respond(NSInteger response) {
                                   p1.stepNumber = 1;
                                   p1.color = [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
                                   [d.activeCanvas.shapes addObject:p1];
+                                  ARMarkupShape *txt = [ARMarkupShape new];
+                                  txt.tool = ARMarkupToolText;
+                                  txt.startNorm = NSMakePoint(0.28, 0.78);
+                                  txt.text = @"12px";
+                                  txt.color = [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+                                  [d.activeCanvas.shapes addObject:txt];
                                   ARMarkupShape *red = [ARMarkupShape new];
                                   red.tool = ARMarkupToolRedact;
                                   red.startNorm = NSMakePoint(0.60, 0.14);

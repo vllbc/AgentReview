@@ -58,7 +58,7 @@ agentreview doctor    # 一键检查环境与权限
 帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并运行 agentreview doctor 验证。
 ```
 
-> **macOS 首次使用**：在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限，随后在任意窗口按 **`⌥⇧A`** 即可批注。运行一次 `agentreview setup-signing`（或在设置页点 **开启持久化签名**）后，以后更新重编永不掉权限。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
+> **macOS-first 原生桌面客户端**（CLI 与 MCP 同时兼容 Linux）。在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限（未授齐前主窗口顶部会自动提示一键跳转），随后在任意窗口按 **`⌥⇧A`** 即可批注。运行一次 `agentreview setup-signing`（或在设置页点 **开启持久化签名**）后，更新重编永不掉权限；若直接从 Releases 下载未公证 `.dmg` 遇到系统拦截，执行一次 `xattr -cr /Applications/AgentReview.app` 即可（更推荐上方 `install.sh` 一行安装）。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
 
 ### 更新与一键干净卸载
 
@@ -89,12 +89,16 @@ uv run --frozen --no-dev agentreview desktop
 在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、敏感密钥自动打码并直接发给正在工作的 AI 对话。
 
 <p align="center">
-  <img src="docs/compose.png" width="49%" alt="Mac 桌面批注弹窗：内置箭头、步骤序号与马赛克打码">
+  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="760" alt="AgentReview macOS 桌面核心流程：按 ⌥⇧A 悬停吸附、画箭头、一键密钥打码并直达 Coding Agent"></a>
+</p>
+
+<p align="center">
+  <img src="docs/compose.png" width="49%" alt="Mac 桌面批注弹窗：内置箭头、步骤序号、文字标签与马赛克打码">
   <img src="docs/client.png" width="49%" alt="原生 Mac 客户端：自动发现本机 Agent 与对话">
 </p>
 
 - **跨多屏精准选取、冻结画面与丰富视觉上下文**：悬停自动识别网页与原生 App 控件（按 **Tab / ↑** 或滚轮扩选父容器，**Space** 选中整窗，拖拽自由框选）；触发前自动冻结下拉菜单与 Hover 状态，附带 **6× 像素放大镜、`#HEX` 取色器（按 C 复制）**，并自动向 AI 附带 **选区逻辑像素尺寸（`pt @2x`）与深/浅色外观模式**。
-- **专业标注、`⌘⇧C` 复制带标注图片 & 全链路密钥脱敏**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔** 与 **不可逆安全马赛克**（`⌘1`–`⌘6`）。随时点击工具栏 **复制带标注图片（`⌘⇧C`）** 直接粘进飞书/Slack/Cursor/ChatGPT；本地 Vision 自动扫描 API Key、JWT、数据库连接串与私钥并提供 **一键打码**，同时在 OCR 与 Markdown 文本层自动脱敏为 `[REDACTED]`。
+- **专业标注、`⌘⇧C` 复制带标注图片 & 全链路密钥脱敏**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔**、**图内文字标签（`T`）** 与 **不可逆安全马赛克**（`⌘1`–`⌘7`）。随时点击工具栏 **复制带标注图片（`⌘⇧C`）** 直接粘进飞书/Slack/Cursor/ChatGPT；本地 Vision 自动扫描 API Key、JWT、数据库连接串与私钥并提供 **一键打码**，同时在 OCR 与 Markdown 文本层自动脱敏为 `[REDACTED]`。
 - **批注窗内 1 秒秒切会话 + 6 大助手一键 MCP 接入**：自动发现本机 **T3 Code / Codex / Claude Code / Antigravity / Pi / Gemini / Cursor / Windsurf / OpenCode**；在批注窗右上角（`● T3 ⌄`）或菜单栏即可随时切接收者且不丢当前标注，支持 **常用会话星标置顶**、**Raycast 式全键盘流（`⌘F` / `↑`/`↓` / `↩` / `Esc`）**，以及设置页 **6 大主流助手一键 MCP 开关**。
 - **毫秒级原生性能（1–2 ms RPC）、历史重发与自动磁盘清理**：纯原生 Objective-C AppKit（~600 KB DMG），复用常驻热连接 RPC 与硬件 `ImageIO` 异步缩略图；历史页支持 **实时搜索、查看全部截图与录屏、一键重发给当前接收者、单条删除**，设置页可自定义 **自动清理过时记录周期**（`7/14/30/90 天 / 从不` + `agentreview prune`）、深浅双色自适应、中英双语、持久化本地签名与应用内自动更新。
 - **选区录屏（⌥⇧R）与防丢队列**：录制红框 + 末尾 10 秒倒计时、录完弹窗内直接 **播放预览** 与 **1 秒切接收者**、自动转码 H.264 MP4 与均匀抽帧、`0600` 队列落盘重启不丢。

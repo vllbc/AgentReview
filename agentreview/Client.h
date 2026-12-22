@@ -892,14 +892,15 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 }
 @end
 
-// Interactive visual markup canvas for arrows, boxes, step pins, freehand pen, and security mosaic redaction.
+// Interactive visual markup canvas for arrows, boxes, step pins, freehand pen, inline text, and security mosaic redaction.
 typedef NS_ENUM(NSInteger, ARMarkupTool) {
     ARMarkupToolNone = 0,
     ARMarkupToolArrow = 1,
     ARMarkupToolRect = 2,
     ARMarkupToolPin = 3,
     ARMarkupToolPen = 4,
-    ARMarkupToolRedact = 5,
+    ARMarkupToolText = 5,
+    ARMarkupToolRedact = 6,
 };
 
 @interface ARMarkupShape : NSObject
@@ -908,19 +909,24 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
 @property NSPoint endNorm;
 @property(strong) NSColor *color;
 @property NSInteger stepNumber;
+@property(copy) NSString *text;
 @property(strong) NSMutableArray<NSValue *> *points;
 @end
 @implementation ARMarkupShape
 @end
 
-@interface ARMarkupCanvas : NSView
+@interface ARMarkupCanvas : NSView <NSTextFieldDelegate>
 @property(strong) NSImage *image;
 @property ARMarkupTool tool;
 @property(strong) NSColor *strokeColor;
 @property(strong) NSMutableArray<ARMarkupShape *> *shapes;
 @property(strong) ARMarkupShape *activeShape;
+@property(strong) NSTextField *inlineTextEditor;
+@property NSPoint pendingTextNorm;
 @property(copy) void (^onChange)(NSUInteger count);
 - (NSRect)imageDrawRect;
+- (void)commitInlineText;
+- (void)cancelInlineText;
 - (void)undoLast;
 - (void)clearAll;
 - (NSImage *)renderedImage;
@@ -943,7 +949,10 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     return NO;
 }
 - (void)resetCursorRects {
-    NSCursor *c = self.tool == ARMarkupToolNone ? NSCursor.arrowCursor : NSCursor.crosshairCursor;
+    NSCursor *c = self.tool == ARMarkupToolNone
+                      ? NSCursor.arrowCursor
+                      : (self.tool == ARMarkupToolText ? NSCursor.IBeamCursor
+                                                       : NSCursor.crosshairCursor);
     [self addCursorRect:self.bounds cursor:c];
 }
 - (NSRect)imageDrawRect {
@@ -974,13 +983,88 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     }
     return maxN + 1;
 }
+- (void)commitInlineText {
+    if (!self.inlineTextEditor)
+        return;
+    NSString *txt = [self.inlineTextEditor.stringValue
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSTextField *ed = self.inlineTextEditor;
+    self.inlineTextEditor = nil;
+    [ed removeFromSuperview];
+    if (txt.length) {
+        ARMarkupShape *t = [ARMarkupShape new];
+        t.tool = ARMarkupToolText;
+        t.startNorm = self.pendingTextNorm;
+        t.endNorm = self.pendingTextNorm;
+        t.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        t.text = txt.length > 60 ? [txt substringToIndex:60] : txt;
+        [self.shapes addObject:t];
+        [self setNeedsDisplay:YES];
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+    }
+}
+- (void)cancelInlineText {
+    if (!self.inlineTextEditor)
+        return;
+    NSTextField *ed = self.inlineTextEditor;
+    self.inlineTextEditor = nil;
+    [ed removeFromSuperview];
+}
+- (BOOL)control:(NSControl *)control
+               textView:(NSTextView *)textView
+    doCommandBySelector:(SEL)commandSelector {
+    if (control == self.inlineTextEditor) {
+        if (commandSelector == @selector(insertNewline:)) {
+            if (textView.hasMarkedText)
+                return NO;
+            [self commitInlineText];
+            return YES;
+        }
+        if (commandSelector == @selector(cancelOperation:)) {
+            [self cancelInlineText];
+            return YES;
+        }
+    }
+    return NO;
+}
+- (void)controlTextDidEndEditing:(NSNotification *)note {
+    if (note.object == self.inlineTextEditor)
+        [self commitInlineText];
+}
 - (void)mouseDown:(NSEvent *)event {
+    [self commitInlineText];
     if (self.tool == ARMarkupToolNone || !self.image)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (!NSPointInRect(p, NSInsetRect([self imageDrawRect], -10, -10)))
         return;
     NSPoint norm = [self normFromViewPoint:p];
+    if (self.tool == ARMarkupToolText) {
+        self.pendingTextNorm = norm;
+        CGFloat ew = 144, eh = 26;
+        CGFloat ex = MAX(8, MIN(p.x - ew * 0.5, self.bounds.size.width - ew - 8));
+        CGFloat ey = MAX(8, MIN(p.y - eh * 0.5, self.bounds.size.height - eh - 8));
+        NSTextField *ed = [[NSTextField alloc] initWithFrame:NSMakeRect(ex, ey, ew, eh)];
+        ed.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+        ed.textColor = NSColor.whiteColor;
+        ed.backgroundColor =
+            self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        ed.drawsBackground = YES;
+        ed.bordered = NO;
+        ed.focusRingType = NSFocusRingTypeNone;
+        ed.alignment = NSTextAlignmentCenter;
+        ed.placeholderString = arUseEnglish() ? @"Label…" : @"输入标注文字…";
+        ed.wantsLayer = YES;
+        ed.layer.cornerRadius = 6;
+        ed.layer.borderWidth = 1.5;
+        ed.layer.borderColor = NSColor.whiteColor.CGColor;
+        ed.delegate = self;
+        [self addSubview:ed];
+        self.inlineTextEditor = ed;
+        [self.window makeFirstResponder:ed];
+        return;
+    }
     if (self.tool == ARMarkupToolPin) {
         ARMarkupShape *pin = [ARMarkupShape new];
         pin.tool = ARMarkupToolPin;
@@ -1091,6 +1175,32 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
         [[NSColor colorWithWhite:1.0 alpha:0.22] setStroke];
         clip.lineWidth = MAX(1.0, 1.0 * scale);
         [clip stroke];
+        return;
+    }
+    if (s.tool == ARMarkupToolText && s.text.length) {
+        NSFont *font = [NSFont systemFontOfSize:MAX(11.5, 12.5 * scale) weight:NSFontWeightBold];
+        NSDictionary *attrs = @{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize sz = [s.text sizeWithAttributes:attrs];
+        CGFloat padX = 8.0 * scale, padY = 4.0 * scale;
+        CGFloat bw = sz.width + padX * 2, bh = sz.height + padY * 2;
+        CGFloat bx = MAX(ir.origin.x + 2 * scale,
+                         MIN(a.x - bw * 0.5, NSMaxX(ir) - bw - 2 * scale));
+        CGFloat by = MAX(ir.origin.y + 2 * scale,
+                         MIN(a.y - bh * 0.5, NSMaxY(ir) - bh - 2 * scale));
+        NSRect pillRect = NSMakeRect(bx, by, bw, bh);
+        NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect
+                                                             xRadius:6.0 * scale
+                                                             yRadius:6.0 * scale];
+        [accent setFill];
+        [pill fill];
+        [NSColor.whiteColor setStroke];
+        pill.lineWidth = MAX(1.2, 1.4 * scale);
+        [pill stroke];
+        [s.text drawAtPoint:NSMakePoint(bx + padX, by + padY - font.descender * 0.15)
+             withAttributes:attrs];
         return;
     }
     if (s.tool == ARMarkupToolPin) {

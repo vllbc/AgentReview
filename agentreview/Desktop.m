@@ -393,7 +393,7 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
             return YES;
         if (self.onSelectTool && key.length == 1) {
             unichar ch = [key characterAtIndex:0];
-            if (ch >= '1' && ch <= '6') {
+            if (ch >= '1' && ch <= '7') {
                 self.onSelectTool((NSInteger)(ch - '1'));
                 return YES;
             }
@@ -3096,6 +3096,7 @@ static void flushWindowServer(void) {
 }
 
 - (void)selectMarkupToolIndex:(NSInteger)idx {
+    [self.activeCanvas commitInlineText];
     self.activeCanvas.tool = (ARMarkupTool)idx;
     for (ARActionButton *b in self.markupToolBtns) {
         b.activeState = (b.tag == idx);
@@ -3123,6 +3124,7 @@ static void flushWindowServer(void) {
     [self.activeCanvas clearAll];
 }
 - (void)copyAnnotatedImage:(id)sender {
+    [self.activeCanvas commitInlineText];
     NSImage *rendered = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
     if (!rendered)
         return;
@@ -3330,7 +3332,7 @@ static void flushWindowServer(void) {
         [parts addObject:winTitle];
     NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
 
-    CGFloat W = 612, H = 544;
+    CGFloat W = 648, H = 544;
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
@@ -3396,17 +3398,17 @@ static void flushWindowServer(void) {
     toolBar.elevatedShadow = YES;
     [bg addSubview:toolBar];
 
-    NSArray<NSString *> *toolLabels = arUseEnglish()
-                                          ? @[ @"View", @"Arrow", @"Box", @"Pin", @"Pen", @"Redact" ]
-                                          : @[ @"查看", @"箭头", @"框选", @"序号", @"画笔", @"打码" ];
+    NSArray<NSString *> *toolLabels =
+        arUseEnglish() ? @[ @"View", @"Arrow", @"Box", @"Pin", @"Pen", @"Text", @"Redact" ]
+                       : @[ @"查看", @"箭头", @"框选", @"序号", @"画笔", @"文字", @"打码" ];
     NSArray<NSString *> *toolSyms = @[
         @"cursorarrow", @"arrow.up.right", @"rectangle.dashed", @"1.circle", @"pencil.tip",
-        @"checkerboard.rectangle"
+        @"textformat", @"checkerboard.rectangle"
     ];
     NSMutableArray<ARActionButton *> *toolBtns = [NSMutableArray array];
     CGFloat tx = 8;
-    for (NSInteger i = 0; i < 6; i++) {
-        CGFloat tw = arUseEnglish() ? (i == 5 ? 60 : 52) : 52;
+    for (NSInteger i = 0; i < 7; i++) {
+        CGFloat tw = arUseEnglish() ? (i == 6 ? 56 : 50) : 50;
         ARActionButton *tb =
             actionBtn(toolBar, toolLabels[i], NSMakeRect(tx, 5, tw, 28), self,
                       @selector(markupToolChanged:), ARBtnGhost, toolSyms[i]);
@@ -3579,8 +3581,8 @@ static void flushWindowServer(void) {
     field.cell.scrollable = NO;
     field.stringValue = info[@"text"] ?: @"";
     field.placeholderString =
-        L(@"写下修改要求（⇧↩ 换行 · ⌘↩ 发送 · ⌥↩ 加入队列 · ⌘1-6 切工具）",
-          @"Describe the change (⇧↩ newline · ⌘↩ send · ⌥↩ queue · ⌘1-6 tools)");
+        L(@"写下修改要求（⇧↩ 换行 · ⌘↩ 发送 · ⌥↩ 加入队列 · ⌘⇧C 复制图 · ⌘1-7 切工具）",
+          @"Describe the change (⇧↩ newline · ⌘↩ send · ⌥↩ queue · ⌘⇧C copy image · ⌘1-7 tools)");
     field.delegate = self;
     [fieldBox addSubview:field];
     self.activeField = field;
@@ -3646,6 +3648,7 @@ static void flushWindowServer(void) {
             [panel makeFirstResponder:field];
             continue;
         }
+        [canvas commitInlineText];
         NSImage *finalImg = [canvas renderedImage] ?: img;
         NSData *pngData = pngFor(finalImg);
         if (!pngData.length) {
