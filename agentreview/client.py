@@ -208,6 +208,49 @@ def catalog(target, *, force: bool = False):
     }
 
 
+def _git_root_for(path_str: str | None) -> str | None:
+    if not path_str or not isinstance(path_str, str):
+        return None
+    with suppress(OSError, ValueError):
+        p = Path(path_str).expanduser().resolve()
+        cur = p if p.is_dir() else p.parent
+        home_dir = Path.home().resolve()
+        for _ in range(8):
+            if (cur / ".git").exists():
+                return str(cur)
+            if cur == cur.parent or cur == home_dir:
+                break
+            cur = cur.parent
+    return None
+
+
+def resolve_active_project(
+    explicit: str | None = None, *, document: str | None = None
+) -> str | None:
+    """Resolve the active local project directory cleanly (zero subprocesses)."""
+    if explicit and isinstance(explicit, str) and Path(explicit).expanduser().is_dir():
+        return str(Path(explicit).expanduser().resolve())
+    with suppress(OSError, ValueError):
+        cfg = agents.settings()
+        proj = cfg.get("project")
+        if proj and Path(proj).is_dir():
+            return str(Path(proj).resolve())
+        # Check in-memory T3 sessions cache (0 ms, never spawns external CLI subprocesses)
+        tid = cfg.get("session_id") or os.environ.get("T3CODE_THREAD_ID") or ""
+        if tid and cfg.get("agent") in ("t3", "auto"):
+            home_key = str(agents.home())
+            with _CACHE_LOCK:
+                hit = _SESSIONS_CACHE.get((home_key, "t3", ""))
+            if hit:
+                for row in hit[1]:
+                    if row.get("id") == tid and row.get("project") and Path(row["project"]).is_dir():
+                        return str(Path(row["project"]).resolve())
+    doc_root = _git_root_for(document)
+    if doc_root:
+        return doc_root
+    return None
+
+
 def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> str:
     """Return an on-disk PNG path for a comment, lazily extracting from SQLite images if needed."""
     if existing_path and Path(existing_path).is_file():
@@ -545,10 +588,9 @@ def request(data):
         invalidate_caches(storage=True)
         return res
     if op == "locate":
-        proj = data.get("project")
-        if not proj:
-            with suppress(OSError, ValueError):
-                proj = agents.settings().get("project")
+        proj = resolve_active_project(
+            data.get("project"), document=data.get("document")
+        )
         cands = locate.locate_source(
             proj,
             url=data.get("url"),
@@ -593,7 +635,17 @@ def request(data):
     elif name == "manual":
         cfg = agents.configure(name)
     elif name == "t3" and sid:
-        cfg = agents.configure(name, session_id=sid)
+        t3_proj = folder
+        if not t3_proj:
+            home_key = str(agents.home())
+            with _CACHE_LOCK:
+                hit = _SESSIONS_CACHE.get((home_key, "t3", ""))
+            if hit:
+                for row in hit[1]:
+                    if row.get("id") == sid and row.get("project"):
+                        t3_proj = row["project"]
+                        break
+        cfg = agents.configure(name, project=t3_proj, session_id=sid)
     elif name in agents.CLIENTS and folder and Path(folder).is_absolute():
         cfg = agents.configure(name, folder, session_id=sid, reset=not sid)
     else:

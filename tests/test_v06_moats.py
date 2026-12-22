@@ -259,3 +259,73 @@ def test_desktop_send_locator_compact_feedback_and_verify_loop(monkeypatch, tmp_
     assert acc["ok"] is True
     assert acc["status"] == "approved"
     assert verify.pending_verification() is None
+
+
+def test_resolve_active_project_for_t3_and_document(monkeypatch, tmp_path):
+    """T3 bindings and open documents auto-resolve project dir for Pixel-to-Source locator."""
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+    repo = tmp_path / "demo_repo"
+    (repo / ".git").mkdir(parents=True)
+    doc = repo / "src" / "App.tsx"
+    doc.parent.mkdir(parents=True)
+    doc.write_text('export const App = () => <div id="hero-banner">Hello</div>;\n', encoding="utf-8")
+
+    # 1) Document fallback walks up to .git root even when unbound
+    assert client.resolve_active_project(document=str(doc)) == str(repo.resolve())
+
+    # 2) T3 thread binding auto-resolves project from cached T3 session metadata
+    home_key = str(tmp_path.resolve())
+    client._SESSIONS_CACHE[(home_key, "t3", "")] = (
+        time.monotonic(),
+        [{"id": "t3-xyz", "project": str(repo)}],
+    )
+    monkeypatch.setattr(client.discovery.t3, "inspect_thread", lambda tid: {"threadId": tid})
+    client.request({"client": "bind", "agent": "t3", "session": "t3-xyz"})
+    loc = client.request(
+        {
+            "client": "locate",
+            "element": {"dom_id": "hero-banner"},
+        }
+    )
+    assert loc["project"] == str(repo.resolve())
+    assert loc["candidates"][0]["path"] == "src/App.tsx"
+
+
+def test_terminal_bridge_exact_match_tmux(monkeypatch, tmp_path):
+    """Live terminal bridge delivers only when both agent binary AND project cwd match."""
+    from agentreview import terminal_bridge
+
+    proj = tmp_path / "myproj"
+    other = tmp_path / "other"
+    proj.mkdir()
+    other.mkdir()
+
+    monkeypatch.delenv("AGENTREVIEW_NO_LIVE_TERMINAL", raising=False)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_running_agent_ttys",
+        lambda agent, p: [{"pid": 4242, "tty": "/dev/ttys009", "cwd": str(proj)}]
+        if agent == "claude" and terminal_bridge._same_project(str(proj), p)
+        else [],
+    )
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/tmux" if n == "tmux" else None)
+
+    sent_cmds: list[list[str]] = []
+
+    def fake_exec(cmd, **kw):
+        sent_cmds.append(cmd)
+        if "list-panes" in cmd:
+            return 0, "%7\t/dev/ttys009\t0\n"
+        return 0, ""
+
+    monkeypatch.setattr(terminal_bridge, "_exec_cmd", fake_exec)
+
+    # Unrelated project must NOT inject
+    assert terminal_bridge.deliver_live_terminal("claude", str(other), "hi") is None
+    assert not sent_cmds
+
+    # Exact (agent, project) match injects cleanly via tmux send-keys -l + Enter
+    assert terminal_bridge.deliver_live_terminal("claude", str(proj), "fix button") == "tmux"
+    assert any("-l" in c and "fix button" in c for c in sent_cmds)
+    assert any("Enter" in c for c in sent_cmds)

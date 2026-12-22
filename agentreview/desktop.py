@@ -248,8 +248,13 @@ def send(data, tid):
     total_locator_saved = 0
     active_project = data.get("project") or data.get("folder")
     if not active_project:
-        with suppress(OSError, ValueError):
-            active_project = agents.settings().get("project")
+        from . import client as _client
+
+        first_doc = next(
+            (e.get("document") for e in entries if isinstance(e.get("document"), str)),
+            None,
+        )
+        active_project = _client.resolve_active_project(document=first_doc)
 
     for idx, entry in enumerate(entries, 1):
         safe_url = _sanitize_url(entry.get("url"))
@@ -703,7 +708,7 @@ def build(
             "CFBundleIdentifier": "local.agentreview.desktop",
             "CFBundleName": "AgentReview",
             "CFBundleDisplayName": "AgentReview",
-            "CFBundleShortVersionString": "0.6.0",
+            "CFBundleShortVersionString": "0.6.1",
             "CFBundleVersion": "6",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",

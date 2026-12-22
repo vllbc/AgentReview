@@ -223,6 +223,7 @@ def pending_verification() -> dict | None:
                     "note": c.get("text", ""),
                     "agent": s.get("agent") or "",
                     "application": el.get("application") or "",
+                    "bundle_id": el.get("bundle_id") or "",
                     "screen_rect": rect,
                     "completed_at": completed_at,
                 }

@@ -938,6 +938,7 @@ static NSImage *statusIcon(void) {
 @property(strong) ARActionButton *verifyDiffBtn;
 @property(strong) NSTextField *verifyRejectField;
 @property(strong) NSDictionary *verifyReport;
+@property(strong) NSDictionary *pendingVerifyInfo;
 @property(strong) NSTimer *verifyTimer;
 @property(copy) NSString *lastNotifiedVerifyId;
 @property BOOL hasUnverifiedDesktopBatch;
@@ -976,6 +977,7 @@ static NSImage *statusIcon(void) {
 @property(strong) DockPillButton *dockPickBtn;
 @property(strong) DockPillButton *dockRecBtn;
 @property(strong) DockPillButton *dockSendBtn;
+@property(strong) DockPillButton *dockVerifyBtn;
 @property(strong) DockPillButton *dockCloseBtn;
 @property(strong) NSTimer *dockTimer;
 @property(strong) NSWindow *recBorderWindow;
@@ -1579,6 +1581,13 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [NSColor colorWithRed:0.114 green:0.345 blue:0.865 alpha:1.0], NSColor.whiteColor);
     self.dockSendBtn.symbolName = @"paperplane.fill";
 
+    self.dockVerifyBtn = makeDockButton(
+        @"待验收", self, @selector(triggerPendingVerify:),
+        [NSColor colorWithRed:0.063 green:0.651 blue:0.325 alpha:1.0],
+        [NSColor colorWithRed:0.047 green:0.545 blue:0.271 alpha:1.0], NSColor.whiteColor);
+    self.dockVerifyBtn.symbolName = @"checkmark.seal.fill";
+    self.dockVerifyBtn.hidden = YES;
+
     self.dockCloseBtn = makeDockButton(@"", self, @selector(snoozeDock:), NSColor.clearColor,
                                        [NSColor colorWithWhite:1 alpha:0.16],
                                        [NSColor colorWithWhite:0.84 alpha:1.0]);
@@ -1587,6 +1596,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [pill addSubview:self.dockPickBtn];
     [pill addSubview:self.dockRecBtn];
     [pill addSubview:self.dockSendBtn];
+    [pill addSubview:self.dockVerifyBtn];
     [pill addSubview:self.dockCloseBtn];
     [self layoutFloatingDock];
 }
@@ -1682,6 +1692,19 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         x += tw + 4;
     } else {
         self.dockSendBtn.hidden = YES;
+    }
+
+    if (self.pendingVerifyInfo && !recording) {
+        self.dockVerifyBtn.hidden = NO;
+        self.dockVerifyBtn.pillTitle = L(@"待验收", @"Verify");
+        CGFloat vw = arUseEnglish() ? 72 : 76;
+        self.dockVerifyBtn.frame = NSMakeRect(x, 6, vw, 26);
+        self.dockVerifyBtn.toolTip = L(@"AI 已改完 · 点击重拍并打开 Before/After 滑动对比",
+                                       @"AI finished · Click to capture Before/After diff");
+        [self.dockVerifyBtn setNeedsDisplay:YES];
+        x += vw + 4;
+    } else {
+        self.dockVerifyBtn.hidden = YES;
     }
 
     self.dockCloseBtn.hidden = recording;
@@ -3615,9 +3638,50 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         self.hasUnverifiedDesktopBatch = NO;
         [self.verifyTimer invalidate];
         self.verifyTimer = nil;
-        [self captureAndVerifyReviewId:rid screenRect:rect];
+        // Non-intrusive: never hijack screen or capture wrong app! Surface 1-click Verify pill on dock.
+        self.pendingVerifyInfo = pend;
+        [self layoutFloatingDock];
+        [self syncFloatingDock];
+        arHaptic(NSHapticFeedbackPatternGeneric);
+        [self showFloatingHudToast:L(@"✓ AI 已改完 · 点悬浮条「待验收」对比",
+                                     @"✓ AI Done · Click Verify on Dock")];
       });
     });
+}
+
+- (void)triggerPendingVerify:(id)sender {
+    NSDictionary *pend = self.pendingVerifyInfo;
+    if (!pend)
+        return;
+    NSString *rid = pend[@"id"] ?: @"";
+    NSArray *rect =
+        [pend[@"screen_rect"] isKindOfClass:NSArray.class] ? pend[@"screen_rect"] : nil;
+    NSString *bid = [pend[@"bundle_id"] isKindOfClass:NSString.class] ? pend[@"bundle_id"] : @"";
+    self.pendingVerifyInfo = nil;
+    [self layoutFloatingDock];
+    if (!rid.length || rect.count != 4)
+        return;
+    // Gently restore target app if user switched away while AI was editing
+    BOOL switched = NO;
+    if (bid.length) {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (![front.bundleIdentifier isEqualToString:bid]) {
+            NSArray<NSRunningApplication *> *matches =
+                [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+            if (matches.firstObject) {
+                [matches.firstObject activateWithOptions:0];
+                switched = YES;
+            }
+        }
+    }
+    if (switched) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.24 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                         [self captureAndVerifyReviewId:rid screenRect:rect];
+                       });
+    } else {
+        [self captureAndVerifyReviewId:rid screenRect:rect];
+    }
 }
 
 - (void)captureAndVerifyReviewId:(NSString *)rid screenRect:(NSArray *)rect {

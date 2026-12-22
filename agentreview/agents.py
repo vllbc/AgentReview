@@ -217,6 +217,11 @@ def configure(
         t3.inspect_thread(tid)
         if session_id:
             cfg["session_id"] = tid
+        if project:
+            with suppress(OSError, ValueError):
+                p = Path(project).expanduser().resolve(strict=True)
+                if p.is_dir():
+                    cfg["project"] = str(p)
     home().mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write(home() / "agent.json", json.dumps(cfg, ensure_ascii=False))
     if reset and name in CLIENTS:
@@ -415,6 +420,13 @@ def launch_terminal(cfg, prompt):
     session = get_session(cfg)
 
     if _try_codex_queue(cfg, prompt):
+        record_turn(cfg, session.get("session_id"))
+        return "sent"
+
+    # Try safe exact-match in-place delivery into a running terminal (tmux / Kitty / iTerm2 / Terminal)
+    from . import terminal_bridge
+
+    if terminal_bridge.deliver_live_terminal(cfg["agent"], project, prompt):
         record_turn(cfg, session.get("session_id"))
         return "sent"
 

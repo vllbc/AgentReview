@@ -186,20 +186,41 @@ log "Configuring agent integration (--target $TARGET)..."
 "$VENV_CLI" install --target "$TARGET" >/dev/null
 ok "Configured target: $TARGET"
 
-# 6. macOS native app build & launch
+# 6. macOS native app install/build & launch
 if [ "$OS" = "Darwin" ]; then
-  if ! /usr/bin/xcode-select -p >/dev/null 2>&1 || [ ! -x /usr/bin/clang ]; then
-    warn "Xcode Command Line Tools are required to compile AgentReview.app."
-    warn "Run:  xcode-select --install"
-    warn "Then: agentreview desktop"
-  else
+  APP_READY=0
+  if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/clang ]; then
     log "Building /Applications/AgentReview.app..."
     "$DEST/.venv/bin/python" -c "from agentreview.desktop import build; build()"
     ok "Built native macOS app"
-    if [ "$NO_LAUNCH" -eq 0 ]; then
-      log "Launching AgentReview menu bar app..."
-      "$VENV_CLI" desktop >/dev/null 2>&1 || warn "AgentReview may already be running in your menu bar."
+    APP_READY=1
+  else
+    log "Xcode Command Line Tools not found; downloading prebuilt Universal2 AgentReview-macOS.dmg..."
+    DMG_URL="https://github.com/vllbc/AgentReview/releases/latest/download/AgentReview-macOS.dmg"
+    TMP_DMG="$(mktemp -t agentreview-dmg).dmg"
+    TMP_MNT="$(mktemp -d -t agentreview-mnt)"
+    if curl -fsSL --retry 2 "$DMG_URL" -o "$TMP_DMG" 2>/dev/null \
+       && /usr/bin/hdiutil attach "$TMP_DMG" -mountpoint "$TMP_MNT" -nobrowse -quiet 2>/dev/null \
+       && [ -d "$TMP_MNT/AgentReview.app" ]; then
+      rm -rf "/Applications/AgentReview.app"
+      cp -R "$TMP_MNT/AgentReview.app" "/Applications/AgentReview.app"
+      /usr/bin/xattr -cr "/Applications/AgentReview.app" >/dev/null 2>&1 || true
+      /usr/bin/hdiutil detach "$TMP_MNT" -quiet >/dev/null 2>&1 || true
+      rm -f "$TMP_DMG"
+      rmdir "$TMP_MNT" 2>/dev/null || true
+      ok "Installed prebuilt /Applications/AgentReview.app (no Xcode CLT required)"
+      APP_READY=1
+    else
+      /usr/bin/hdiutil detach "$TMP_MNT" -quiet >/dev/null 2>&1 || true
+      rm -f "$TMP_DMG"
+      rmdir "$TMP_MNT" 2>/dev/null || true
+      warn "Prebuilt DMG download unavailable and Xcode Command Line Tools are not installed."
+      warn "Run:  xcode-select --install && agentreview desktop"
     fi
+  fi
+  if [ "$APP_READY" -eq 1 ] && [ "$NO_LAUNCH" -eq 0 ]; then
+    log "Launching AgentReview menu bar app..."
+    "$VENV_CLI" desktop >/dev/null 2>&1 || warn "AgentReview may already be running in your menu bar."
   fi
   if ! command -v ffmpeg >/dev/null 2>&1; then
     warn "Optional: install FFmpeg for ⌥⇧R region MP4 encoding & keyframes: brew install ffmpeg"
