@@ -2081,7 +2081,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.6.1";
+            ?: @"0.6.2";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";

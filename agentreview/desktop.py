@@ -724,7 +724,7 @@ def build(
             "CFBundleName": "AgentReview",
             "CFBundleDisplayName": "AgentReview",
             "CFBundleShortVersionString": updater.current_version(),
-            "CFBundleVersion": "6",
+            "CFBundleVersion": "7",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",
             "LSUIElement": True,

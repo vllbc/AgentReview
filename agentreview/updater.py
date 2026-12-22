@@ -37,7 +37,7 @@ def current_version() -> str:
             )
             if m:
                 return m.group(1)
-    return "0.6.1"
+    return "0.6.2"
 
 
 def parse_version(raw: str) -> tuple[int, int, int, int, int]:

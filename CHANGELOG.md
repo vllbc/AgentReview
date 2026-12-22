@@ -2,6 +2,32 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.6.2] - 2026-12-22
+
+### Added
+- **Zero-message live TUI discovery & 6-terminal in-place delivery**: Zero-subprocess macOS `libproc`/`sysctl` process inspection (`<1.2 ms`) surfaces newly opened Claude Code / Codex / Gemini / Pi tabs right at the top of session lists with emerald `● LIVE` + terminal host chips (`Ghostty`, `tmux`, `WezTerm`, `Kitty`, `iTerm2`, `Terminal.app`) and delivers prompts straight into the active terminal pane.
+- **On-device Vision PPT/Keynote slide element picking**: `VNRecognizeTextRequest` + `VNDetectRectanglesRequest` + paragraph clustering enables hovering and clicking individual text blocks, bullet lists, and cards inside Keynote, PowerPoint, WPS, and Google Slides.
+- **Authentic coding-agent icons & menu bar toggle**: Native macOS `.app` icons (`NSWorkspace`) + crisp vector brand marks in the sidebar; left-click menu bar icon toggles the main window, right-click opens quick menu.
+- **`install.sh` Windsurf & OpenCode targets**: Added `windsurf` and `opencode` to `--target` validation alongside Claude Code, Codex, Cursor, Gemini, and Skill.
+
+### Fixed
+- **Clean Before/After visual verification**: Stores un-annotated `raw_png` baselines when markup strokes exist and sends clean `after.png` on reject so unchanged screens accurately report `no_change` and Round 2 diffs never pollute.
+- **Safe Pixel-to-Source & CJK OCR**: Rejects `$HOME`/`/`/`/tmp` immediately (`<1 ms`), supports 2-char CJK UI labels, deduplicates per-file scoring, and falls back to Vision OCR for dragged regions.
+- **Three-round native macOS UI & backend polish**: Fixed Verify modal Enter key safety, multi-monitor frozen capture & loupe, fullscreen video auto-hide dock, non-blocking background auto-prune, atomic `prefs.json`, strict `preferred_tty` isolation, Keychain codesign timeout fallback, and Light/Dark layout clipping.
+
+## [0.6.1] - 2026-12-22
+
+### Added
+- High-contrast obsidian floating dock immune to macOS Liquid Glass washout, non-intrusive emerald `✓ Verify` dock pill, automatic T3/document project resolution, and zero-Xcode prebuilt DMG fallback in `install.sh`.
+
+## [0.6.0] - 2026-12-22
+
+### Added
+- **`<25 ms` local Pixel-to-Source code locator** (`locate.py`) with ripgrep multi-pattern walk and confidence-scored `file:line` snippets.
+- **Smart Multimodal Vision Token Optimizer** (`vision_opt.py`): 28px/512px grid-aligned scaling (60%–77% fewer vision tokens), video keyframe deduplication, and cumulative token savings counter.
+- **Before/After Visual Verification loop** (`verify.py` + `ARCompareView`): interactive split slider, pixel-diff heatmap, SSIM/change metrics, and 1-click Accept or Reject-back-to-AI.
+- **100× native speed overhaul**: ScreenCaptureKit GPU captures, 120Hz GPU-backed overlay, async coalesced AX hover, hardware ImageIO PNG encoding, O(1) session selection, warm loopback RPC, and SQLite WAL + mmap.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

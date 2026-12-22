@@ -22,7 +22,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --target <name>   Agent target: skill (default), claude, codex, cursor, gemini, auto
+  --target <name>   Agent target: skill (default), claude, codex, cursor, gemini, windsurf, opencode, auto
   --dir <path>      Install checkout directory (default: ~/.local/share/agentreview)
   --repo <url>      Git repository URL (default: https://github.com/vllbc/AgentReview.git)
   --ref <branch>    Optional branch or tag to checkout
@@ -63,9 +63,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$TARGET" in
-  skill|claude|codex|cursor|gemini|auto) ;;
+  skill|claude|codex|cursor|gemini|windsurf|opencode|auto) ;;
   *)
-    echo "Invalid --target '$TARGET'. Expected one of: skill, claude, codex, cursor, gemini, auto" >&2
+    echo "Invalid --target '$TARGET'. Expected one of: skill, claude, codex, cursor, gemini, windsurf, opencode, auto" >&2
     exit 2 ;;
 esac
 
