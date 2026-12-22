@@ -179,24 +179,19 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
             or raw[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
         )
         tree[pid] = (ppid, name)
+        # Only ~5-20 processes on a Mac hold a TTY (tdev != -1); check all of them via sysctl
+        # so symlinked/versioned binaries (e.g. Claude's `2.1.353` with argv[0]=`claude`) always match!
         if tdev != -1:
-            low = name.lower()
-            if _token_matches_agent(agent, low) or low in _RUNTIMES:
-                tty_candidates.append((pid, tdev, name))
+            tty_candidates.append((pid, tdev, name))
 
     if not tty_candidates:
         return []
 
     found: list[dict] = []
     for pid, tdev, name in tty_candidates:
-        low = name.lower()
         cmdline = _macos_proc_args(lib, pid)
-        if _token_matches_agent(agent, low):
-            if cmdline and not _match_agent_cmdline(agent, cmdline):
-                continue
-        else:
-            if not cmdline or not _match_agent_cmdline(agent, cmdline):
-                continue
+        if not _match_agent_cmdline(agent, cmdline or name):
+            continue
         dn = lib.devname(tdev, stat.S_IFCHR)
         if not dn:
             continue
