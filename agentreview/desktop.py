@@ -18,7 +18,7 @@ from fastapi import UploadFile
 from PIL import Image, ImageDraw
 from starlette.datastructures import Headers
 
-from . import agents, live, messages
+from . import agents, live, locate, messages, vision_opt
 from .cli import ensure_server
 from .server import Submission, add_recording, db, get, maybe_auto_prune, save, submit
 
@@ -164,6 +164,9 @@ def _attach_recording(rid: str, entry: dict):
                 )
                 if kf_file.is_file() and kf_file.stat().st_size > 100:
                     keyframes_bytes.append(kf_file.read_bytes())
+        if keyframes_bytes:
+            keyframes_bytes, kf_stats = vision_opt.dedup_keyframes(keyframes_bytes)
+            vision_opt.record_token_savings(keyframe_saved=kf_stats.get("tokens_saved", 0))
         video_bytes = video_path.read_bytes()
         if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
             raise ValueError("录制文件过大或为空")
@@ -241,6 +244,12 @@ def send(data, tid):
     rid = live.create_session(session_name, tid, "desktop")
     crop_dir = agents.home() / "artifacts" / rid / "crops"
     rich_entries: list[dict] = []
+    total_vision_saved = 0
+    total_locator_saved = 0
+    active_project = data.get("project") or data.get("folder")
+    if not active_project:
+        with suppress(OSError, ValueError):
+            active_project = agents.settings().get("project")
 
     for idx, entry in enumerate(entries, 1):
         safe_url = _sanitize_url(entry.get("url"))
@@ -262,12 +271,8 @@ def send(data, tid):
         if not 0 < len(text) <= 4000:
             raise ValueError("请填写 1 至 4000 字批注")
         raw = base64.b64decode(entry["png"], validate=True)
-        with Image.open(io.BytesIO(raw)) as im:
-            if im.format != "PNG" or im.width * im.height > 32_000_000:
-                raise ValueError("请选择较小的截图")
-            clean = io.BytesIO()
-            im.convert("RGB").save(clean, "PNG")
-            png_bytes = clean.getvalue()
+        png_bytes, opt_info = vision_opt.optimize_image_for_ai(raw)
+        total_vision_saved += int(opt_info.get("tokens_saved") or 0)
         crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         crop_file = crop_dir / f"crop-{idx}.png"
         crop_file.write_bytes(png_bytes)
@@ -304,7 +309,39 @@ def send(data, tid):
         elem = _sanitize_element(entry.get("element"))
         if elem:
             item["element"] = elem
+        proj_dir = entry.get("project") or active_project
+        src_cands = entry.get("source_candidates")
+        if not isinstance(src_cands, list) and proj_dir:
+            src_cands = locate.locate_source(
+                proj_dir,
+                url=item.get("url"),
+                element=elem,
+                ocr_text=item.get("ocr_text"),
+                document=item.get("document"),
+                limit=3,
+            )
+        if isinstance(src_cands, list) and src_cands:
+            clean_cands = [
+                {
+                    "path": str(c.get("path", ""))[:260],
+                    "line": int(c.get("line") or 1),
+                    "confidence": float(c.get("confidence") or 0),
+                    "reasons": [str(r)[:60] for r in (c.get("reasons") or [])[:3]],
+                    "snippet": str(c.get("snippet", ""))[:600],
+                }
+                for c in src_cands[:3]
+                if isinstance(c, dict) and c.get("path")
+            ]
+            if clean_cands:
+                item["source_candidates"] = clean_cands
+                if clean_cands[0]["confidence"] >= 0.68:
+                    total_locator_saved += 1800
         item["crop_path"] = str(crop_file)
+        item["vision_opt"] = {
+            "mode": opt_info["mode"],
+            "ai_size": opt_info["ai_size"],
+            "tokens_saved": opt_info["tokens_saved"],
+        }
         item.update(type="desktop", box=[0, 0, 1, 1])
         live.annotate(rid, item, text, png_bytes)
         meta.update(
@@ -315,18 +352,24 @@ def send(data, tid):
             size_pt=item.get("size_pt"),
             scale=item.get("scale"),
             appearance=item.get("appearance"),
+            source_candidates=item.get("source_candidates"),
             crop_path=str(crop_file),
         )
         rich_entries.append(meta)
 
+    vision_opt.record_token_savings(
+        vision_saved=total_vision_saved, locator_saved=total_locator_saved
+    )
     state = submit(rid, Submission(version=1, notify=bool(tid)))
     for entry in entries:
         if entry.get("video_path"):
             Path(entry["video_path"]).unlink(missing_ok=True)
     out = {
         "id": rid,
+        "batch": state["batch"],
         "count": len(entries),
         "delivery": state.get("delivery", "local"),
+        "tokens_saved": total_vision_saved + total_locator_saved,
         "message": messages.desktop_message(rid, state["batch"]),
         "markdown": messages.desktop_markdown(rid, state["batch"], rich_entries),
     }
@@ -658,7 +701,7 @@ def build(
             "CFBundleIdentifier": "local.agentreview.desktop",
             "CFBundleName": "AgentReview",
             "CFBundleDisplayName": "AgentReview",
-            "CFBundleShortVersionString": "0.5.0",
+            "CFBundleShortVersionString": "0.6.0",
             "CFBundleVersion": "6",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",

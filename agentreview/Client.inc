@@ -200,6 +200,8 @@
                          self.integrations = data[@"integrations"];
                      if ([data[@"storage"] isKindOfClass:NSDictionary.class])
                          self.storageStats = data[@"storage"];
+                     if ([data[@"token_savings"] isKindOfClass:NSDictionary.class])
+                         self.tokenSavings = data[@"token_savings"];
                      self.signingStable = [data[@"signing_stable"] boolValue];
                      if (self.showingSettings || self.showingHistory) {
                          [self drawSidebar];
@@ -229,7 +231,7 @@
     NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 110, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
     NSString *verTag =
-        [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.5"];
+        [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.6"];
     ARPillView *verPill = pillBadge(side, verTag, NSMakeRect(sw - 62, 44, 48, 18),
                                     NSColor.secondaryLabelColor, arSubtleSurface());
     verPill.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
@@ -968,7 +970,7 @@
               @selector(backToHistoryList:), ARBtnSecondary, @"chevron.left");
     NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
     NSTextField *dtTitle =
-        caption(v, title, NSMakeRect(pad + 86, 26, W - pad * 2 - 360, 26), 19, YES);
+        caption(v, title, NSMakeRect(pad + 86, 26, W - pad * 2 - 448, 26), 19, YES);
     dtTitle.font = [NSFont systemFontOfSize:19 weight:NSFontWeightBold];
 
     CGFloat btnRight = W - pad;
@@ -979,6 +981,17 @@
     cpBtn.tag = idx;
     cpBtn.identifier = @"copyBtn";
     btnRight -= 104;
+
+    if ([item[@"can_verify"] boolValue]) {
+        ARActionButton *verBtn =
+            actionBtn(v, L(@"验收对比", @"Verify"),
+                      NSMakeRect(btnRight - 92, 30, 92, 30), self, @selector(verifyHistoryRow:),
+                      ARBtnSecondary, @"slider.horizontal.below.rectangle");
+        verBtn.tag = idx;
+        verBtn.toolTip = L(@"重拍原区域并与修改前做 Before/After 像素对比",
+                           @"Recapture region and run Before/After pixel-diff verification");
+        btnRight -= 100;
+    }
 
     BOOL hasTarget = self.target.length > 0;
     ARActionButton *resendBtn =
@@ -1010,6 +1023,17 @@
     if (recs > 0)
         [meta addObject:[NSString stringWithFormat:L(@"%ld 段录屏", @"%ld recording(s)"),
                                                    (long)recs]];
+    NSDictionary *verInfo =
+        [item[@"verification"] isKindOfClass:NSDictionary.class] ? item[@"verification"] : nil;
+    if (verInfo) {
+        NSString *vStr = [verInfo[@"accepted"] boolValue]
+                             ? [NSString stringWithFormat:L(@"✓ 已验收 · 变更 %.1f%%",
+                                                            @"✓ Verified · %.1f%% diff"),
+                                                          [verInfo[@"changed_pct"] doubleValue]]
+                             : [NSString stringWithFormat:L(@"最近对比 %.1f%%", @"Last diff %.1f%%"),
+                                                          [verInfo[@"changed_pct"] doubleValue]];
+        [meta addObject:vStr];
+    }
     NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
     if (tStr.length)
         [meta addObject:tStr];
@@ -1668,6 +1692,41 @@
     }
     y += langH + 18;
 
+    // Card 4.5: Smart Vision Token Saver (28px patch-aligned scaling + keyframe dedup + locator)
+    caption(body, L(@"智能省 TOKEN 引擎", @"SMART TOKEN SAVER"), NSMakeRect(pad + 4, y, 280, 16),
+            11, YES)
+        .textColor = NSColor.secondaryLabelColor;
+    y += 22;
+    ARCardView *tokCard = cardBox(body, NSMakeRect(pad, y, bw, 98));
+    caption(tokCard, L(@"AI 视觉压缩模式", @"Vision token mode"),
+            NSMakeRect(ip, 15, bw - ip * 2 - 266, 19), 13, NO)
+        .textColor = NSColor.labelColor;
+    NSArray<NSString *> *vmLabels =
+        arUseEnglish() ? @[ @"Eco (756px)", @"Balanced (1008px)", @"Original" ]
+                       : @[ @"极致省流", @"标准省流 (推荐)", @"原图无损" ];
+    NSSegmentedControl *vmSeg = [NSSegmentedControl
+        segmentedControlWithLabels:vmLabels
+                      trackingMode:NSSegmentSwitchTrackingSelectOne
+                            target:self
+                            action:@selector(visionModeChanged:)];
+    vmSeg.controlSize = NSControlSizeSmall;
+    NSString *vMode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
+    vmSeg.selectedSegment =
+        [vMode isEqual:@"eco"] ? 0 : ([vMode isEqual:@"original"] ? 2 : 1);
+    vmSeg.frame = NSMakeRect(bw - ip - 256, 14, 256, 22);
+    [tokCard addSubview:vmSeg];
+    hairline(tokCard, ip, 49, bw - ip * 2);
+    NSString *savedFmt = self.tokenSavings[@"tokens_saved_formatted"] ?: @"0";
+    caption(tokCard,
+            L(@"智能缩图省 60% 视觉 Token · 录屏去重 · 源码反查",
+              @"~60% fewer vision tokens · dedup frames · instant locate"),
+            NSMakeRect(ip, 64, bw - ip * 2 - 172, 18), 11.5, NO);
+    NSString *savedBadgeTxt =
+        [NSString stringWithFormat:L(@"⚡ 已省 %@ Tokens", @"⚡ Saved %@ tok"), savedFmt];
+    pillBadge(tokCard, savedBadgeTxt, NSMakeRect(bw - ip - 160, 62, 160, 22),
+              NSColor.systemGreenColor, [NSColor.systemGreenColor colorWithAlphaComponent:0.13]);
+    y += 98 + 18;
+
     // Card 5: Storage & Auto-Cleanup
     caption(body, L(@"存储与自动清理", @"STORAGE & AUTO-CLEANUP"), NSMakeRect(pad + 4, y, 260, 16),
             11, YES)
@@ -1769,7 +1828,7 @@
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.5.0";
+            ?: @"0.6.0";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
@@ -2042,6 +2101,34 @@
         [self layoutDetailForSessions];
       });
     });
+}
+- (void)visionModeChanged:(NSSegmentedControl *)seg {
+    static NSString *const kModes[] = {@"eco", @"balanced", @"original"};
+    NSInteger idx = seg.selectedSegment;
+    if (idx < 0 || idx > 2)
+        return;
+    NSString *mode = kModes[idx];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"set_vision_mode", @"mode" : mode}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
+            self.tokenSavings = reply;
+            arHaptic(NSHapticFeedbackPatternAlignment);
+        }
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
+- (void)verifyHistoryRow:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
+        return;
+    NSDictionary *item = self.historyItems[sender.tag];
+    NSString *rid = item[@"id"] ?: @"";
+    NSArray *rect = [item[@"screen_rect"] isKindOfClass:NSArray.class] ? item[@"screen_rect"] : nil;
+    if (!rid.length || rect.count != 4)
+        return;
+    [self captureAndVerifyReviewId:rid screenRect:rect];
 }
 - (void)retentionChanged:(NSSegmentedControl *)seg {
     static const NSInteger kDays[] = {7, 14, 30, 90, 0};

@@ -109,6 +109,23 @@ def desktop_markdown(rid, batch, entries, cli=None):
         if entry.get("ocr_text"):
             safe_ocr = redact_secrets(str(entry["ocr_text"]))[:240]
             lines.append(f"- **截图文字 (OCR)**: {safe_ocr}")
+        cands = entry.get("source_candidates")
+        if isinstance(cands, list) and cands:
+            top = cands[0]
+            pct = round(float(top.get("confidence") or 0) * 100)
+            reasons = " · ".join(top.get("reasons") or [])
+            suffix = f" ({pct}% · {reasons})" if reasons else f" ({pct}%)"
+            loc_str = f"{top['path']}:{top['line']}"
+            lines.append(f"- **疑似源码位置**: {_code_span(loc_str)}{suffix}")
+            if len(cands) > 1:
+                alts = ", ".join(
+                    _code_span(f"{c['path']}:{c['line']}") for c in cands[1:3]
+                )
+                lines.append(f"- **备选文件**: {alts}")
+            if top.get("snippet"):
+                lines.append("```text")
+                lines.append(str(top["snippet"]))
+                lines.append("```")
         if entry.get("crop_path"):
             lines.append(f"- **截图文件**: {_code_span(entry['crop_path'])}")
         if entry.get("video_file_path"):

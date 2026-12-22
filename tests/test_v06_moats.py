@@ -1,0 +1,261 @@
+"""Comprehensive tests for v0.6 technical moats & multimodal token-saving engines."""
+
+from __future__ import annotations
+
+import base64
+import io
+import time
+
+from PIL import Image, ImageDraw
+
+from agentreview import (
+    client,
+    desktop,
+    live,
+    locate,
+    server,
+    verify,
+    vision_opt,
+)
+
+
+def _png_bytes(size: tuple[int, int] = (200, 120), color=(240, 244, 248), rect=None) -> bytes:
+    im = Image.new("RGB", size, color)
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((12, 12, size[0] - 12, size[1] - 12), outline=(40, 60, 90), width=3)
+    if rect:
+        draw.rectangle(rect, fill=(239, 68, 68))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_locate_source_multi_signal_and_speed(tmp_path):
+    """Pixel-to-Source locator resolves exact file:line with route boost and test penalty."""
+    (tmp_path / "src" / "pages" / "billing").mkdir(parents=True)
+    (tmp_path / "tests").mkdir(parents=True)
+
+    target_file = tmp_path / "src" / "pages" / "billing" / "UpgradeCard.tsx"
+    target_file.write_text(
+        'export function UpgradeCard() {\n'
+        '  return (\n'
+        '    <section className="flex items-center p-4 billing-hero-panel">\n'
+        '      <button id="upgrade-cta-btn" className="rounded-lg bg-blue-600">\n'
+        '        立即升级专业版\n'
+        '      </button>\n'
+        '    </section>\n'
+        '  );\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    # A noisy test file referencing the same id should rank below the real UI component
+    (tmp_path / "tests" / "UpgradeCard.test.tsx").write_text(
+        'expect(screen.getById("upgrade-cta-btn")).toBeVisible();\n',
+        encoding="utf-8",
+    )
+
+    t0 = time.perf_counter()
+    results = locate.locate_source(
+        str(tmp_path),
+        url="http://localhost:3000/billing/plans?tab=annual",
+        element={
+            "role": "AXButton",
+            "title": "立即升级专业版",
+            "dom_id": "upgrade-cta-btn",
+            "dom_classes": ["flex", "items-center", "p-4", "billing-hero-panel"],
+        },
+        ocr_text="立即升级专业版",
+        limit=3,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert results, "Expected at least one source candidate"
+    top = results[0]
+    assert top["path"] == "src/pages/billing/UpgradeCard.tsx"
+    assert top["line"] == 4
+    assert top["confidence"] >= 0.85
+    assert "upgrade-cta-btn" in top["snippet"]
+    assert any("billing" in r for r in top["reasons"])
+    assert elapsed_ms < 500.0  # typically <25ms on rg
+
+
+def test_locate_source_pure_python_fallback(monkeypatch, tmp_path):
+    """Works reliably even when ripgrep (rg) is not installed."""
+    monkeypatch.setattr(locate.shutil, "which", lambda _: None)
+    ui = tmp_path / "app" / "HeaderBar.vue"
+    ui.parent.mkdir(parents=True)
+    ui.write_text(
+        '<template>\n  <header id="workspace-top-nav">工作区总览</header>\n</template>\n',
+        encoding="utf-8",
+    )
+    res = locate.locate_source(
+        str(tmp_path),
+        element={"dom_id": "workspace-top-nav", "title": "工作区总览"},
+    )
+    assert len(res) == 1
+    assert res[0]["path"] == "app/HeaderBar.vue"
+    assert res[0]["line"] == 2
+
+
+def test_vision_token_optimizer_28px_alignment_and_modes(monkeypatch, tmp_path):
+    """Verify Claude 28px patch alignment, OpenAI tile formula, and >55% Retina token savings."""
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+
+    # Retina 1800x1200 capture
+    raw = _png_bytes((1800, 1200))
+    orig_est = vision_opt.estimate_vision_tokens(1800, 1200)
+    assert orig_est["claude"] == 2128  # 1568x1045 -> ceil(1568/28)*ceil(1045/28) = 56*38 = 2128
+    assert orig_est["openai"] == 85 + 170 * 6  # 1152x768 -> 3x2 tiles = 1105
+
+    bal_bytes, bal_meta = vision_opt.optimize_image_for_ai(raw, mode="balanced")
+    assert bal_meta["ai_size"][0] <= 1008
+    assert bal_meta["ai_size"][0] % 28 == 0
+    assert bal_meta["ai_size"][1] % 28 == 0
+    assert bal_meta["tokens_after"] <= 900
+    assert bal_meta["tokens_saved"] >= 1200  # >55% Claude token reduction
+    assert bal_bytes.startswith(b"\x89PNG")
+
+    eco_bytes, eco_meta = vision_opt.optimize_image_for_ai(raw, mode="eco")
+    assert eco_meta["ai_size"][0] <= 756
+    assert eco_meta["ai_size"][0] % 28 == 0
+    assert eco_meta["tokens_after"] <= 520
+    assert eco_meta["tokens_saved"] >= 1550  # >72% Claude token reduction
+    assert eco_bytes.startswith(b"\x89PNG")
+
+    _, orig_meta = vision_opt.optimize_image_for_ai(raw, mode="original")
+    assert orig_meta["ai_size"] == [1800, 1200]
+    assert orig_meta["tokens_saved"] == 0
+
+    # Persistence via client RPC
+    res = client.request({"client": "set_vision_mode", "mode": "eco"})
+    assert res["vision_mode"] == "eco"
+    assert vision_opt.vision_mode() == "eco"
+    vision_opt.record_token_savings(vision_saved=1264, locator_saved=1800, keyframe_saved=900)
+    stats = vision_opt.token_savings_stats()
+    assert stats["tokens_saved_total"] == 3964
+    assert stats["tokens_saved_formatted"] == "4.0K"
+    assert stats["vision_saved"] == 1264
+    assert stats["locator_saved"] == 1800
+    assert stats["keyframe_saved"] == 900
+
+
+def test_keyframe_deduplication_drops_redundant_frames():
+    """Visually identical recording frames are collapsed to save vision tokens."""
+    f1 = _png_bytes((1280, 720), color=(240, 240, 240))
+    f2 = _png_bytes((1280, 720), color=(241, 241, 241))  # virtually identical
+    f3 = _png_bytes((1280, 720), color=(240, 240, 240), rect=(120, 120, 900, 600))  # real UI change
+    f4 = _png_bytes((1280, 720), color=(240, 240, 240), rect=(120, 120, 900, 600))  # duplicate of f3
+
+    kept, stats = vision_opt.dedup_keyframes([f1, f2, f3, f4])
+    assert len(kept) == 2
+    assert stats["total"] == 4
+    assert stats["kept"] == 2
+    assert stats["dropped"] == 2
+    assert stats["tokens_saved"] > 2000
+
+
+def test_desktop_send_locator_compact_feedback_and_verify_loop(monkeypatch, tmp_path):
+    """End-to-end test: desktop.send -> compact feedback -> live.complete -> Before/After verify -> reject & accept."""
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+
+    # Create a mini project directory to exercise auto-locate during desktop.send
+    proj = tmp_path / "repo"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "Toolbar.tsx").write_text(
+        'export const Toolbar = () => <button id="export-report-btn">导出报告</button>;\n',
+        encoding="utf-8",
+    )
+
+    before_png = _png_bytes((1400, 900), color=(245, 247, 250))
+    sent = desktop.send(
+        {
+            "items": [
+                {
+                    "png": base64.b64encode(before_png).decode("ascii"),
+                    "text": "把导出报告按钮改成圆角 10px",
+                    "application": "Brave Browser",
+                    "url": "http://localhost:5173/reports",
+                    "screen_rect": [100, 120, 700, 450],
+                    "element": {
+                        "role": "AXButton",
+                        "title": "导出报告",
+                        "dom_id": "export-report-btn",
+                    },
+                }
+            ],
+            "folder": str(proj),
+        },
+        None,
+    )
+    rid = sent["id"]
+    batch = sent["batch"]
+    assert sent["tokens_saved"] > 0
+
+    # Verify markdown includes resolved file:line & snippet
+    md = sent["markdown"]
+    assert "src/Toolbar.tsx:1" in md
+    assert "export-report-btn" in md
+
+    # Verify compact desktop feedback JSON omits redundant bloat keys & includes source_candidates
+    fb = server.feedback(rid)
+    c0 = fb["comments"][0]
+    assert "original_page" not in c0
+    assert "current_crop" not in c0
+    assert "replies" not in c0
+    assert c0["source_candidates"][0]["path"] == "src/Toolbar.tsx"
+    assert c0["source_candidates"][0]["line"] == 1
+
+    # Complete desktop batch -> pending_verification should immediately surface it
+    assert verify.pending_verification() is None
+    live.complete(rid, batch, kind="desktop")
+    pending = client.request({"client": "pending_verify"})["pending"]
+    assert pending is not None
+    assert pending["id"] == rid
+    assert pending["screen_rect"] == [100, 120, 700, 450]
+
+    # 1) Verify with identical After image -> verdict == no_change
+    rep_same = client.request(
+        {
+            "client": "verify_capture",
+            "id": rid,
+            "png": base64.b64encode(before_png).decode("ascii"),
+        }
+    )
+    assert rep_same["verdict"] == "no_change"
+    assert rep_same["changed_pct"] < 0.5
+    assert rep_same["diff_path"].endswith("diff.png")
+
+    # 2) Verify with modified After image -> verdict == changed
+    after_png = _png_bytes((1400, 900), color=(245, 247, 250), rect=(200, 180, 620, 420))
+    rep_changed = client.request(
+        {
+            "client": "verify_capture",
+            "id": rid,
+            "png": base64.b64encode(after_png).decode("ascii"),
+        }
+    )
+    assert rep_changed["verdict"] == "changed"
+    assert rep_changed["changed_pct"] > 5.0
+    assert rep_changed["changed_box"] is not None
+
+    # 3) Reject back to AI creates a follow-up review containing Diff image + failure reason
+    rej = client.request(
+        {
+            "client": "reject_verify",
+            "id": rid,
+            "reason": "圆角还是不够明显，请改成 12px",
+        }
+    )
+    assert rej["ok"] is True
+    assert rej["id"] != rid
+    with server.db() as con:
+        rej_s = server.get(con, rej["id"])
+        assert "视觉验收未通过" in rej_s["comments"][0]["text"]
+        assert "圆角还是不够明显" in rej_s["comments"][0]["text"]
+
+    # 4) Accept verification marks review approved
+    acc = client.request({"client": "accept_verify", "id": rid})
+    assert acc["ok"] is True
+    assert acc["status"] == "approved"
+    assert verify.pending_verification() is None

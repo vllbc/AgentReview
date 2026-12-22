@@ -66,6 +66,9 @@ def complete(rid, batch, kind="web"):
                 item["status"] = "review"
         recompute_status(s)
         s["completed"] = batch
+        if kind == "desktop":
+            s["pending_verify"] = True
+            s["completed_at"] = time.time()
         save(con, s)
         return {"id": rid, "completed": batch}
 

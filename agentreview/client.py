@@ -9,7 +9,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 
-from . import agents, desktop, discovery, inbox, messages, server, updater
+from . import (
+    agents,
+    desktop,
+    discovery,
+    inbox,
+    locate,
+    messages,
+    server,
+    updater,
+    verify,
+    vision_opt,
+)
 from . import install as installer
 
 _CACHE_LOCK = threading.Lock()
@@ -193,6 +204,7 @@ def catalog(target, *, force: bool = False):
         "integrations": installer.integration_status(),
         "signing_stable": _cached_signing_stable(),
         "storage": _cached_storage_stats(),
+        "token_savings": vision_opt.token_savings_stats(),
     }
 
 
@@ -298,6 +310,7 @@ def history(limit: int = 30):
                             "size_pt": el.get("size_pt"),
                             "scale": el.get("scale"),
                             "appearance": el.get("appearance"),
+                            "source_candidates": el.get("source_candidates"),
                             "crop_path": crop_p or None,
                         }
                     )
@@ -398,6 +411,40 @@ def history(limit: int = 30):
                     "rec_count": len(recs),
                     "thumb_path": thumb_path,
                     "entries": detail_entries,
+                    "verification": s.get("verification"),
+                    "can_verify": bool(
+                        kind == "desktop"
+                        and comments
+                        and (
+                            (
+                                elems0 := page_elements(
+                                    con,
+                                    rid,
+                                    comments[0].get("version", 1),
+                                    comments[0].get("page", 1),
+                                )
+                            )
+                            and isinstance(elems0[0].get("screen_rect"), list)
+                            and len(elems0[0]["screen_rect"]) == 4
+                        )
+                    ),
+                    "screen_rect": (
+                        elems0[0]["screen_rect"]
+                        if (
+                            kind == "desktop"
+                            and comments
+                            and (
+                                elems0 := page_elements(
+                                    con,
+                                    rid,
+                                    comments[0].get("version", 1),
+                                    comments[0].get("page", 1),
+                                )
+                            )
+                            and isinstance(elems0[0].get("screen_rect"), list)
+                        )
+                        else None
+                    ),
                     "created": max(times) if times else 0,
                     "preview": " ".join(first_text.split())[:100],
                     "message": msg,
@@ -484,6 +531,38 @@ def request(data):
         res = server.prune_expired(clear_all=bool(data.get("clear_all")), vacuum=True)
         invalidate_caches(storage=True)
         return res
+    if op == "locate":
+        proj = data.get("project")
+        if not proj:
+            with suppress(OSError, ValueError):
+                proj = agents.settings().get("project")
+        cands = locate.locate_source(
+            proj,
+            url=data.get("url"),
+            element=data.get("element") if isinstance(data.get("element"), dict) else None,
+            ocr_text=data.get("ocr_text"),
+            document=data.get("document"),
+            limit=3,
+        )
+        return {"candidates": cands, "project": proj or ""}
+    if op == "set_vision_mode":
+        return vision_opt.set_vision_mode(str(data.get("mode") or "balanced"))
+    if op == "pending_verify":
+        return {"pending": verify.pending_verification()}
+    if op == "verify_capture":
+        import base64
+
+        rid = str(data.get("id") or "")
+        raw_png = base64.b64decode(str(data.get("png") or ""), validate=True)
+        return verify.verify_desktop_capture(rid, raw_png)
+    if op == "accept_verify":
+        return verify.accept_verification(str(data.get("id") or ""))
+    if op == "reject_verify":
+        return verify.reject_verification(
+            str(data.get("id") or ""),
+            str(data.get("reason") or ""),
+            data.get("target") or None,
+        )
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":

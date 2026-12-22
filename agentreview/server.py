@@ -700,15 +700,29 @@ def feedback(rid: str, include_accepted: bool = False):
             matched_text = " | ".join(
                 dict.fromkeys(m["text"] for m in matched if m.get("text"))
             )
-            item = {
-                **c,
-                "crop": f"/api/reviews/{rid}/crop/{c['id']}",
-                "current_crop": f"/api/reviews/{rid}/crop/{c['id']}?version={s['version']}"
-                if c["page"] <= s["versions"][-1]["pages"]
-                else None,
-                "original_page": f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}",
-                "matched_elements": matched,
-            }
+            if s.get("desktop"):
+                # Token-compact desktop feedback: strip redundant page/current_crop/empty replies
+                item = {
+                    "id": c["id"],
+                    "status": c["status"],
+                    "text": c["text"],
+                    "crop": f"/api/reviews/{rid}/crop/{c['id']}",
+                    "matched_elements": matched,
+                }
+                if c.get("replies"):
+                    item["replies"] = c["replies"]
+                if elems and elems[0].get("source_candidates"):
+                    item["source_candidates"] = elems[0]["source_candidates"]
+            else:
+                item = {
+                    **c,
+                    "crop": f"/api/reviews/{rid}/crop/{c['id']}",
+                    "current_crop": f"/api/reviews/{rid}/crop/{c['id']}?version={s['version']}"
+                    if c["page"] <= s["versions"][-1]["pages"]
+                    else None,
+                    "original_page": f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}",
+                    "matched_elements": matched,
+                }
             if matched_text:
                 item["matched_text"] = matched_text
             comments_out.append(item)

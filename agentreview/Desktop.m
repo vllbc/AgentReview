@@ -876,6 +876,17 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
 @property(strong) NSDictionary *storageStats;
+@property(strong) NSDictionary *tokenSavings;
+@property(weak) ARActionButton *composeSourceBtn;
+@property(copy) NSString *composeSourcePath;
+@property(strong) NSPanel *verifyPanel;
+@property(strong) ARCompareView *verifyCompareView;
+@property(strong) ARActionButton *verifyDiffBtn;
+@property(strong) NSTextField *verifyRejectField;
+@property(strong) NSDictionary *verifyReport;
+@property(strong) NSTimer *verifyTimer;
+@property(copy) NSString *lastNotifiedVerifyId;
+@property BOOL hasUnverifiedDesktopBatch;
 @property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
 @property(strong) NSURLSession *rpcSession;
 @property(strong) dispatch_queue_t axQueue;
@@ -3087,6 +3098,15 @@ static void flushWindowServer(void) {
                 self.label.length ? [NSString stringWithFormat:L(@"✓ 已送达 %@", @"✓ Sent to %@"),
                                                                self.label]
                                   : L(@"✓ 已发送", @"✓ Sent");
+            NSInteger tokSaved = [reply[@"tokens_saved"] integerValue];
+            if (tokSaved >= 200) {
+                NSString *tokStr = tokSaved >= 1000
+                                       ? [NSString stringWithFormat:@"%.1fK", tokSaved / 1000.0]
+                                       : [NSString stringWithFormat:@"%ld", (long)tokSaved];
+                sentToast = [NSString stringWithFormat:@"%@ · 省 %@ tok", sentToast, tokStr];
+            }
+            self.hasUnverifiedDesktopBatch = YES;
+            [self ensureVerifyPollTimer];
             [self flashDockToast:sentToast];
         }
         self.busy = NO;
@@ -3283,6 +3303,261 @@ static void flushWindowServer(void) {
         return YES;
     }
     return NO;
+}
+
+- (void)ensureVerifyPollTimer {
+    if (self.verifyTimer)
+        return;
+    self.verifyTimer = [NSTimer scheduledTimerWithTimeInterval:4.0
+                                                        target:self
+                                                      selector:@selector(pollPendingVerification)
+                                                      userInfo:nil
+                                                       repeats:YES];
+}
+
+- (void)pollPendingVerification {
+    if (!self.hasUnverifiedDesktopBatch || self.busy || self.sending || self.recSession ||
+        self.verifyPanel.isVisible)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"pending_verify"}];
+      NSDictionary *pend =
+          [reply[@"pending"] isKindOfClass:NSDictionary.class] ? reply[@"pending"] : nil;
+      if (!pend)
+          return;
+      NSString *rid = pend[@"id"] ?: @"";
+      NSArray *rect =
+          [pend[@"screen_rect"] isKindOfClass:NSArray.class] ? pend[@"screen_rect"] : nil;
+      if (!rid.length || rect.count != 4)
+          return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self.lastNotifiedVerifyId isEqualToString:rid])
+            return;
+        self.lastNotifiedVerifyId = rid;
+        self.hasUnverifiedDesktopBatch = NO;
+        [self.verifyTimer invalidate];
+        self.verifyTimer = nil;
+        [self captureAndVerifyReviewId:rid screenRect:rect];
+      });
+    });
+}
+
+- (void)captureAndVerifyReviewId:(NSString *)rid screenRect:(NSArray *)rect {
+    if (!rid.length || rect.count != 4 || !CGPreflightScreenCaptureAccess())
+        return;
+    BOOL wasClientOpen = self.client.isVisible;
+    [self.client orderOut:nil];
+    [self.dockPanel orderOut:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                     NSString *path = [NSTemporaryDirectory()
+                         stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                                                            stringByAppendingString:@".png"]];
+                     NSTask *task = [NSTask new];
+                     task.launchPath = @"/usr/sbin/screencapture";
+                     task.arguments = @[ @"-x", @"-R", [rect componentsJoinedByString:@","], path ];
+                     if ([task launchAndReturnError:nil])
+                         [task waitUntilExit];
+                     NSData *bytes = [NSData dataWithContentsOfFile:path];
+                     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                     if (!bytes.length) {
+                         dispatch_async(dispatch_get_main_queue(), ^{
+                           if (wasClientOpen)
+                               [self.client makeKeyAndOrderFront:nil];
+                           [self syncFloatingDock];
+                         });
+                         return;
+                     }
+                     NSString *b64 = [bytes base64EncodedStringWithOptions:0];
+                     NSDictionary *rep =
+                         [self bridge:@{@"client" : @"verify_capture", @"id" : rid, @"png" : b64}];
+                     dispatch_async(dispatch_get_main_queue(), ^{
+                       if ([rep[@"ok"] boolValue]) {
+                           [self showVerifyModalForReport:rep];
+                       } else {
+                           if (wasClientOpen)
+                               [self.client makeKeyAndOrderFront:nil];
+                           alert(L(@"视觉验收失败", @"Verification Failed"),
+                                 rep[@"error"] ?: @"");
+                       }
+                       [self syncFloatingDock];
+                     });
+                   });
+}
+
+- (void)toggleVerifyDiff:(ARActionButton *)sender {
+    if (!self.verifyCompareView)
+        return;
+    self.verifyCompareView.showDiff = !self.verifyCompareView.showDiff;
+    sender.activeState = self.verifyCompareView.showDiff;
+    [sender setNeedsDisplay:YES];
+    [self.verifyCompareView setNeedsDisplay:YES];
+    [self.verifyCompareView.window invalidateCursorRectsForView:self.verifyCompareView];
+    arHaptic(NSHapticFeedbackPatternAlignment);
+}
+
+- (void)recaptureVerify:(id)sender {
+    NSString *rid = self.verifyReport[@"id"];
+    NSArray *rect = self.verifyReport[@"screen_rect"];
+    [self.verifyPanel orderOut:nil];
+    if (rid.length && [rect isKindOfClass:NSArray.class] && rect.count == 4)
+        [self captureAndVerifyReviewId:rid screenRect:rect];
+}
+
+- (void)acceptVerifyNow:(id)sender {
+    NSString *rid = self.verifyReport[@"id"] ?: @"";
+    [self.verifyPanel orderOut:nil];
+    if (!rid.length)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      [self bridge:@{@"client" : @"accept_verify", @"id" : rid}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self flashDockToast:L(@"✓ 视觉验收通过", @"✓ Visual Fix Verified")];
+        if (self.showingHistory)
+            [self showHistory:nil];
+      });
+    });
+}
+
+- (void)rejectVerifyNow:(id)sender {
+    NSString *rid = self.verifyReport[@"id"] ?: @"";
+    NSString *reason = self.verifyRejectField.stringValue ?: @"";
+    NSString *tgt = self.target ?: @"";
+    [self.verifyPanel orderOut:nil];
+    if (!rid.length)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *rep = [self bridge:@{
+          @"client" : @"reject_verify",
+          @"id" : rid,
+          @"reason" : reason,
+          @"target" : tgt
+      }];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([rep[@"ok"] boolValue]) {
+            self.hasUnverifiedDesktopBatch = YES;
+            [self ensureVerifyPollTimer];
+            [self flashDockToast:L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
+        } else {
+            alert(L(@"打回重修失败", @"Reject Failed"), rep[@"error"] ?: @"");
+        }
+      });
+    });
+}
+
+- (void)showVerifyModalForReport:(NSDictionary *)rep {
+    self.verifyReport = rep;
+    CGFloat W = 640, H = 540;
+    if (!self.verifyPanel) {
+        NSPanel *p = [[NSPanel alloc]
+            initWithContentRect:NSMakeRect(0, 0, W, H)
+                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                NSWindowStyleMaskFullSizeContentView
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        p.titleVisibility = NSWindowTitleHidden;
+        p.titlebarAppearsTransparent = YES;
+        p.movableByWindowBackground = YES;
+        p.level = NSFloatingWindowLevel;
+        p.hasShadow = YES;
+        self.verifyPanel = p;
+    }
+    ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.bgColor = arCanvasBg();
+    self.verifyPanel.contentView = bg;
+
+    NSString *verdict = rep[@"verdict"] ?: @"changed";
+    BOOL okFix = [verdict isEqual:@"changed"];
+    NSColor *vTint = okFix ? NSColor.systemGreenColor : NSColor.systemOrangeColor;
+    iconBadge(bg, okFix ? @"checkmark.seal.fill" : @"exclamationmark.triangle.fill", vTint,
+              NSMakeRect(20, H - 66, 30, 30));
+
+    NSTextField *tLbl =
+        [NSTextField labelWithString:L(@"视觉验收 · Before / After", @"Visual Verification · Before / After")];
+    tLbl.frame = NSMakeRect(58, H - 54, 290, 20);
+    tLbl.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
+    tLbl.textColor = NSColor.labelColor;
+    [bg addSubview:tLbl];
+
+    NSTextField *sLbl = [NSTextField labelWithString:rep[@"summary"] ?: @""];
+    sLbl.frame = NSMakeRect(58, H - 72, W - 210, 16);
+    sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    sLbl.textColor = vTint;
+    sLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    [bg addSubview:sLbl];
+
+    ARActionButton *diffBtn =
+        actionBtn(bg, L(@"Diff 热图", @"Diff Map"), NSMakeRect(W - 118, H - 63, 98, 28), self,
+                  @selector(toggleVerifyDiff:), ARBtnSecondary, @"square.on.square.dashed");
+    diffBtn.cornerRadius = 8;
+    self.verifyDiffBtn = diffBtn;
+
+    NSView *stageFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 134, W - 40, 320)];
+    stageFrame.wantsLayer = YES;
+    stageFrame.layer.cornerRadius = 12;
+    stageFrame.layer.borderWidth = 1.0;
+    stageFrame.layer.borderColor = arCardBorder().CGColor;
+    stageFrame.layer.masksToBounds = YES;
+    ARCompareView *cmp = [[ARCompareView alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 318)];
+    if ([rep[@"before_path"] length])
+        cmp.beforeImage = [[NSImage alloc] initWithContentsOfFile:rep[@"before_path"]];
+    if ([rep[@"after_path"] length])
+        cmp.afterImage = [[NSImage alloc] initWithContentsOfFile:rep[@"after_path"]];
+    if ([rep[@"diff_path"] length])
+        cmp.diffImage = [[NSImage alloc] initWithContentsOfFile:rep[@"diff_path"]];
+    [stageFrame addSubview:cmp];
+    [bg addSubview:stageFrame];
+    self.verifyCompareView = cmp;
+
+    ARDynamicBox *rBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
+    rBox.cornerRadius = 10;
+    rBox.borderWidth = 1.0;
+    rBox.borderColor = arCardBorder();
+    rBox.bgColor = arCardBg();
+    [bg addSubview:rBox];
+    NSTextField *rField = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
+    rField.bordered = NO;
+    rField.drawsBackground = NO;
+    rField.focusRingType = NSFocusRingTypeNone;
+    rField.font = [NSFont systemFontOfSize:13];
+    rField.placeholderString =
+        L(@"拖动滑块对比细节；若不满意可在此补充说明后点「打回重修」…",
+          @"Drag slider to inspect changes; add optional note before clicking Reject…");
+    [rBox addSubview:rField];
+    self.verifyRejectField = rField;
+
+    ARDynamicBox *vFoot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
+    vFoot.bgColor = arCardBg();
+    [bg addSubview:vFoot];
+    hairline(vFoot, 0, 61, W);
+
+    actionBtn(vFoot, L(@"重新截取", @"Recapture"), NSMakeRect(20, 15, 98, 32), self,
+              @selector(recaptureVerify:), ARBtnSecondary, @"camera.viewfinder")
+        .cornerRadius = 8.5;
+
+    ARActionButton *okBtn =
+        actionBtn(vFoot, L(@"验收通过", @"Accept Fix"), NSMakeRect(W - 134, 15, 114, 32), self,
+                  @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
+    okBtn.cornerRadius = 8.5;
+    okBtn.keyEquivalent = @"\r";
+
+    ARActionButton *rejBtn =
+        actionBtn(vFoot, L(@"打回重修", @"Reject & Fix"), NSMakeRect(W - 260, 15, 118, 32), self,
+                  @selector(rejectVerifyNow:), ARBtnDanger, @"arrow.uturn.backward");
+    rejBtn.cornerRadius = 8.5;
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [self centerPanelOnActiveScreen:self.verifyPanel];
+    [self.verifyPanel makeKeyAndOrderFront:nil];
+    arHaptic(NSHapticFeedbackPatternGeneric);
+}
+
+- (void)openLocatedSourceFile:(id)sender {
+    if (self.composeSourcePath.length &&
+        [NSFileManager.defaultManager fileExistsAtPath:self.composeSourcePath]) {
+        [NSWorkspace.sharedWorkspace
+            activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:self.composeSourcePath] ]];
+    }
 }
 
 - (void)autoRedactSecrets:(id)sender {
@@ -3525,11 +3800,64 @@ static void flushWindowServer(void) {
     self.secretLabel = sLbl;
     self.pendingSecretRects = nil;
 
+    // Live Pixel-to-Source pill (shown asynchronously in <25ms when a local source file matches)
+    ARActionButton *srcPill =
+        actionBtn(previewFrame, @"", NSMakeRect(10, 184, 320, 26), self,
+                  @selector(openLocatedSourceFile:), ARBtnTint, @"bolt.fill");
+    srcPill.cornerRadius = 8;
+    srcPill.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightSemibold];
+    srcPill.hidden = YES;
+    srcPill.toolTip = L(@"已自动反查到本地源码位置，发送时将直接附带给 AI · 点击在访达定位",
+                        @"Matched local source file (sent straight to AI) · Click to reveal");
+    [previewFrame addSubview:srcPill];
+    self.composeSourceBtn = srcPill;
+    self.composeSourcePath = nil;
+
     [bg addSubview:previewFrame];
     self.activeCanvas = canvas;
 
-    // Async on-device Vision scan for leaked API keys / tokens inside the crop
+    // Async <25ms Pixel-to-Source lookup over warm loopback RPC
     __weak ARMarkupCanvas *weakCanvas = canvas;
+    NSDictionary *locPayload = @{
+        @"client" : @"locate",
+        @"url" : info[@"url"] ?: @"",
+        @"element" : info[@"element"] ?: @{},
+        @"ocr_text" : info[@"ocr_text"] ?: @"",
+        @"document" : info[@"document"] ?: @"",
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *locRep = [self bridge:locPayload];
+      NSArray *cands =
+          [locRep[@"candidates"] isKindOfClass:NSArray.class] ? locRep[@"candidates"] : nil;
+      if (!cands.count)
+          return;
+      NSDictionary *top = cands.firstObject;
+      NSString *rel = top[@"path"] ?: @"";
+      NSInteger ln = [top[@"line"] integerValue];
+      NSInteger pct = (NSInteger)llround([top[@"confidence"] doubleValue] * 100.0);
+      if (!rel.length)
+          return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (weakSelf.activeCanvas != weakCanvas || !weakSelf.composeSourceBtn)
+            return;
+        info[@"source_candidates"] = cands;
+        weakSelf.composeSourcePath = top[@"abs_path"];
+        NSString *shortPath = rel.length > 36 ? [@"…" stringByAppendingString:[rel substringFromIndex:rel.length - 35]] : rel;
+        NSString *txt = [NSString stringWithFormat:@"%@:%ld · %ld%%", shortPath, (long)ln, (long)pct];
+        weakSelf.composeSourceBtn.title = txt;
+        CGFloat pw = MIN(W - 60, MAX(140, ceil([txt sizeWithAttributes:@{
+                                                  NSFontAttributeName : weakSelf.composeSourceBtn.font
+                                              }]
+                                                       .width) +
+                                                  34));
+        NSRect pf = weakSelf.composeSourceBtn.frame;
+        weakSelf.composeSourceBtn.frame = NSMakeRect(10, pf.origin.y, pw, pf.size.height);
+        weakSelf.composeSourceBtn.hidden = NO;
+        [weakSelf.composeSourceBtn setNeedsDisplay:YES];
+      });
+    });
+
+    // Async on-device Vision scan for leaked API keys / tokens inside the crop
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSArray<NSValue *> *found = arDetectSecretRects(img);
       if (!found.count)

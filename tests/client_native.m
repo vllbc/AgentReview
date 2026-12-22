@@ -42,6 +42,14 @@
         return @{
             @"active" : @"codex",
             @"session" : @"abc00112",
+            @"token_savings" : @{
+                @"vision_mode" : @"balanced",
+                @"tokens_saved_total" : @18420,
+                @"tokens_saved_formatted" : @"18.4K",
+                @"vision_saved" : @11200,
+                @"locator_saved" : @7220,
+                @"keyframe_saved" : @0,
+            },
             @"agents" : @[
                 @{@"id" : @"t3", @"name" : @"T3 Code", @"mode" : @"原对话"},
                 @{@"id" : @"codex", @"name" : @"Codex", @"mode" : @"入队或续接"},
@@ -75,6 +83,8 @@
                     @"status" : @"review",
                     @"delivery" : @"sent",
                     @"completed" : @YES,
+                    @"can_verify" : @YES,
+                    @"screen_rect" : @[ @120, @140, @560, @320 ],
                     @"agent" : @"T3",
                     @"count" : @1,
                     @"created" : @([[NSDate date] timeIntervalSince1970] - 3600),
@@ -165,6 +175,17 @@ int main(void) {
                   exit(45);
               [desk general:nil];
               snapshot(desk.client.contentView, @"general");
+              if (getenv("AR_TEST_SHOTS")) {
+                  for (NSView *sub in desk.detail.subviews) {
+                      if ([sub isKindOfClass:NSScrollView.class]) {
+                          NSScrollView *sv = (NSScrollView *)sub;
+                          [sv.contentView scrollToPoint:NSMakePoint(0, 410)];
+                          [sv reflectScrolledClipView:sv.contentView];
+                          break;
+                      }
+                  }
+                  snapshot(desk.client.contentView, @"general_token");
+              }
               [desk showHistory:nil];
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
                              dispatch_get_main_queue(), ^{
@@ -235,6 +256,53 @@ int main(void) {
                                    [desk.queueWindow orderOut:nil];
                                    [desk.queue removeAllObjects];
                                    [desk saveQueueToDisk];
+
+                                   // Exercise ARCompareView + capture Before/After Visual Verification modal snapshot
+                                   NSString *shotDir = [NSString stringWithUTF8String:getenv("AR_TEST_SHOTS")];
+                                   NSString *bPath = [shotDir stringByAppendingPathComponent:@"_tmp_before.png"];
+                                   NSString *aPath = [shotDir stringByAppendingPathComponent:@"_tmp_after.png"];
+                                   NSString *dPath = [shotDir stringByAppendingPathComponent:@"_tmp_diff.png"];
+                                   NSImage *bImg = [NSImage imageWithSize:NSMakeSize(560, 300)
+                                                                  flipped:NO
+                                                           drawingHandler:^BOOL(NSRect r) {
+                                                             [[NSColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:1] setFill];
+                                                             NSRectFill(r);
+                                                             [[NSColor colorWithRed:0.86 green:0.88 blue:0.92 alpha:1] setFill];
+                                                             [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 118, 240, 56) xRadius:4 yRadius:4] fill];
+                                                             [@"Upgrade to Pro" drawAtPoint:NSMakePoint(222, 138)
+                                                                             withAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:15 weight:NSFontWeightMedium], NSForegroundColorAttributeName : NSColor.darkGrayColor}];
+                                                             return YES;
+                                                           }];
+                                   NSImage *aImg = [NSImage imageWithSize:NSMakeSize(560, 300)
+                                                                  flipped:NO
+                                                           drawingHandler:^BOOL(NSRect r) {
+                                                             [[NSColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:1] setFill];
+                                                             NSRectFill(r);
+                                                             [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1] setFill];
+                                                             [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 118, 240, 56) xRadius:14 yRadius:14] fill];
+                                                             [@"Upgrade to Pro" drawAtPoint:NSMakePoint(222, 138)
+                                                                             withAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold], NSForegroundColorAttributeName : NSColor.whiteColor}];
+                                                             return YES;
+                                                           }];
+                                   [pngFor(bImg) writeToFile:bPath atomically:YES];
+                                   [pngFor(aImg) writeToFile:aPath atomically:YES];
+                                   [pngFor(aImg) writeToFile:dPath atomically:YES];
+                                   [desk showVerifyModalForReport:@{
+                                       @"id" : @"rev456",
+                                       @"verdict" : @"changed",
+                                       @"summary" : @"选区内变更 14.2% · 结构保持 94.8%",
+                                       @"before_path" : bPath,
+                                       @"after_path" : aPath,
+                                       @"diff_path" : dPath,
+                                       @"screen_rect" : @[ @120, @140, @560, @320 ],
+                                   }];
+                                   if ([desk.verifyCompareView mouseDownCanMoveWindow])
+                                       exit(57);
+                                   snapshot(desk.verifyPanel.contentView, @"verify");
+                                   [desk.verifyPanel orderOut:nil];
+                                   [NSFileManager.defaultManager removeItemAtPath:bPath error:nil];
+                                   [NSFileManager.defaultManager removeItemAtPath:aPath error:nil];
+                                   [NSFileManager.defaultManager removeItemAtPath:dPath error:nil];
                                }
                                [desk displayAgent:desk.agentRows[3]];
                                desk.loadID++;

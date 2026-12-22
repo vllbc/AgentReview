@@ -1361,6 +1361,161 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
 }
 @end
 
+// Interactive Before/After visual verification slider + Diff Heatmap canvas.
+@interface ARCompareView : NSView
+@property(strong) NSImage *beforeImage;
+@property(strong) NSImage *afterImage;
+@property(strong) NSImage *diffImage;
+@property CGFloat splitPos;
+@property BOOL showDiff;
+@end
+@implementation ARCompareView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _splitPos = 0.5;
+    }
+    return self;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds
+                 cursor:self.showDiff ? NSCursor.arrowCursor : NSCursor.resizeLeftRightCursor];
+}
+- (NSRect)imageFitRect {
+    NSImage *ref = self.afterImage ?: self.beforeImage;
+    if (!ref || ref.size.width <= 0 || ref.size.height <= 0)
+        return NSInsetRect(self.bounds, 12, 12);
+    NSRect b = NSInsetRect(self.bounds, 14, 14);
+    CGFloat s = MIN(b.size.width / ref.size.width, b.size.height / ref.size.height);
+    CGFloat w = ref.size.width * s, h = ref.size.height * s;
+    return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
+                      b.origin.y + (b.size.height - h) * 0.5, w, h);
+}
+- (void)updateSplitFromEvent:(NSEvent *)event {
+    if (self.showDiff)
+        return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect ir = [self imageFitRect];
+    if (ir.size.width <= 1)
+        return;
+    self.splitPos = MIN(0.96, MAX(0.04, (p.x - ir.origin.x) / ir.size.width));
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self updateSplitFromEvent:event];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    [self updateSplitFromEvent:event];
+}
+- (void)drawLabel:(NSString *)txt atPoint:(NSPoint)pt {
+    NSFont *f = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    NSDictionary *attrs = @{NSFontAttributeName : f, NSForegroundColorAttributeName : NSColor.whiteColor};
+    NSSize sz = [txt sizeWithAttributes:attrs];
+    NSRect pill = NSMakeRect(pt.x, pt.y, sz.width + 14, 20);
+    [[NSColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.78] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6 yRadius:6] fill];
+    [txt drawAtPoint:NSMakePoint(pill.origin.x + 7, pill.origin.y + (20 - sz.height) * 0.5)
+      withAttributes:attrs];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    [arStageBg() setFill];
+    NSRectFill(self.bounds);
+    [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.08 : 0.055] setFill];
+    for (CGFloat gx = 12; gx < self.bounds.size.width; gx += 16)
+        for (CGFloat gy = 12; gy < self.bounds.size.height; gy += 16)
+            NSRectFillUsingOperation(NSMakeRect(gx, gy, 1.2, 1.2), NSCompositingOperationSourceOver);
+
+    NSRect ir = [self imageFitRect];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowBlurRadius = 14.0;
+    sh.shadowOffset = NSMakeSize(0, -4);
+    sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.22];
+    [sh set];
+    [arCardBg() setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:ir xRadius:7 yRadius:7] fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [NSGraphicsContext saveGraphicsState];
+    [[NSBezierPath bezierPathWithRoundedRect:ir xRadius:7 yRadius:7] addClip];
+    if (self.showDiff && self.diffImage) {
+        [self.diffImage drawInRect:ir
+                          fromRect:NSZeroRect
+                         operation:NSCompositingOperationSourceOver
+                          fraction:1.0];
+    } else {
+        if (self.afterImage) {
+            [self.afterImage drawInRect:ir
+                               fromRect:NSZeroRect
+                              operation:NSCompositingOperationSourceOver
+                               fraction:1.0];
+        }
+        CGFloat splitX = ir.origin.x + ir.size.width * self.splitPos;
+        if (self.beforeImage) {
+            [NSGraphicsContext saveGraphicsState];
+            NSRectClip(NSMakeRect(ir.origin.x, ir.origin.y, splitX - ir.origin.x, ir.size.height));
+            [self.beforeImage drawInRect:ir
+                                fromRect:NSZeroRect
+                               operation:NSCompositingOperationSourceOver
+                                fraction:1.0];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+        // Crisp high-contrast vertical divider (dark halo + white core) + circular drag knob
+        NSBezierPath *halo = [NSBezierPath bezierPath];
+        [halo moveToPoint:NSMakePoint(splitX, ir.origin.y)];
+        [halo lineToPoint:NSMakePoint(splitX, NSMaxY(ir))];
+        halo.lineWidth = 4.0;
+        [[NSColor colorWithWhite:0 alpha:0.28] setStroke];
+        [halo stroke];
+
+        NSBezierPath *line = [NSBezierPath bezierPath];
+        [line moveToPoint:NSMakePoint(splitX, ir.origin.y)];
+        [line lineToPoint:NSMakePoint(splitX, NSMaxY(ir))];
+        line.lineWidth = 2.0;
+        [NSColor.whiteColor setStroke];
+        [line stroke];
+
+        CGFloat cy = NSMidY(ir);
+        NSRect knob = NSMakeRect(splitX - 12, cy - 12, 24, 24);
+        [arAccentBlueTop() setFill];
+        NSBezierPath *ko = [NSBezierPath bezierPathWithOvalInRect:knob];
+        [ko fill];
+        [NSColor.whiteColor setStroke];
+        ko.lineWidth = 2.0;
+        [ko stroke];
+        NSDictionary *ka = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:11 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize ksz = [@"↔" sizeWithAttributes:ka];
+        [@"↔" drawAtPoint:NSMakePoint(splitX - ksz.width * 0.5, cy - ksz.height * 0.5)
+           withAttributes:ka];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+
+    [[NSColor.labelColor colorWithAlphaComponent:0.12] setStroke];
+    NSBezierPath *rim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(ir, 0.5, 0.5)
+                                                        xRadius:7
+                                                        yRadius:7];
+    rim.lineWidth = 1.0;
+    [rim stroke];
+
+    if (self.showDiff) {
+        [self drawLabel:@"Diff Heatmap" atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
+    } else {
+        [self drawLabel:@"Before" atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
+        [self drawLabel:@"After" atPoint:NSMakePoint(NSMaxX(ir) - 52, NSMaxY(ir) - 28)];
+    }
+}
+@end
+
 static NSImage *cropImageProportional(NSImage *srcImg, NSRect normRect) {
     if (!srcImg || normRect.size.width <= 0 || normRect.size.height <= 0)
         return nil;
