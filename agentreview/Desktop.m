@@ -852,6 +852,7 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSTimer *recTimer;
 @property(weak) ARMarkupCanvas *activeCanvas;
 @property(weak) NSTextField *activeField;
+@property(strong) NSArray<ARActionButton *> *markupToolBtns;
 @property(strong) NSArray<NSButton *> *colorSwatchBtns;
 @property(strong) AVPlayer *previewPlayer;
 @property(weak) NSButton *previewPlayBtn;
@@ -1287,12 +1288,17 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.dockPanel.hasShadow = YES;
     self.dockPanel.ignoresMouseEvents = NO;
 
-    NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 224, 38)];
+    NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 224, 38)];
+    pill.material = NSVisualEffectMaterialHUDWindow;
+    pill.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    pill.state = NSVisualEffectStateActive;
+    pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
     pill.wantsLayer = YES;
     pill.layer.cornerRadius = 19;
-    pill.layer.backgroundColor = [NSColor colorWithRed:0.094 green:0.094 blue:0.106 alpha:0.93].CGColor;
+    pill.layer.backgroundColor = [NSColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:0.78].CGColor;
     pill.layer.borderWidth = 1.0;
-    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    pill.layer.masksToBounds = YES;
     NSMenu *dockMenu = [NSMenu new];
     dockMenu.delegate = self;
     [dockMenu addItemWithTitle:@"打开 AgentReview…" action:@selector(showClient:) keyEquivalent:@""].target =
@@ -2741,19 +2747,24 @@ static void flushWindowServer(void) {
     });
 }
 
-- (void)markupToolChanged:(NSSegmentedControl *)seg {
-    self.activeCanvas.tool = (ARMarkupTool)seg.selectedSegment;
+- (void)selectMarkupToolIndex:(NSInteger)idx {
+    self.activeCanvas.tool = (ARMarkupTool)idx;
+    for (ARActionButton *b in self.markupToolBtns) {
+        b.activeState = (b.tag == idx);
+        [b setNeedsDisplay:YES];
+    }
     [self.activeCanvas.window invalidateCursorRectsForView:self.activeCanvas];
 }
-- (void)markupColorChanged:(NSButton *)btn {
+- (void)markupToolChanged:(NSButton *)btn {
+    [self selectMarkupToolIndex:btn.tag];
+}
+- (void)markupColorChanged:(ARSwatchButton *)btn {
     NSArray<NSColor *> *palette = markupPalette();
     if (btn.tag >= 0 && btn.tag < (NSInteger)palette.count) {
         self.activeCanvas.strokeColor = palette[btn.tag];
-        for (NSButton *b in self.colorSwatchBtns) {
-            b.layer.borderWidth = (b.tag == btn.tag) ? 2.0 : 0.8;
-            b.layer.borderColor =
-                (b.tag == btn.tag) ? NSColor.labelColor.CGColor
-                                   : [NSColor.separatorColor colorWithAlphaComponent:0.5].CGColor;
+        for (ARSwatchButton *b in self.colorSwatchBtns) {
+            b.selectedSwatch = (b.tag == btn.tag);
+            [b setNeedsDisplay:YES];
         }
     }
 }
@@ -2844,7 +2855,7 @@ static void flushWindowServer(void) {
         [parts addObject:winTitle];
     NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
 
-    CGFloat W = 540, H = 504;
+    CGFloat W = 584, H = 544;
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
@@ -2857,136 +2868,153 @@ static void flushWindowServer(void) {
     panel.level = NSFloatingWindowLevel;
     panel.hasShadow = YES;
 
-    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    bg.material = NSVisualEffectMaterialPopover;
-    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    bg.state = NSVisualEffectStateActive;
+    NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.wantsLayer = YES;
+    bg.layer.backgroundColor = arCanvasBg().CGColor;
     panel.contentView = bg;
+
+    // Header: branded icon badge + title + context + active receiver pill
+    iconBadge(bg, @"viewfinder.circle.fill", arAccentBlue(), NSMakeRect(20, H - 52, 30, 30));
 
     NSTextField *titleLabel =
         [NSTextField labelWithString:L(@"这里怎么改？", @"What should change?")];
-    titleLabel.frame = NSMakeRect(20, H - 38, 220, 22);
-    titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    titleLabel.frame = NSMakeRect(58, H - 40, 240, 20);
+    titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
     titleLabel.textColor = NSColor.labelColor;
     [bg addSubview:titleLabel];
 
-    NSString *agentTag =
-        linked ? (self.label.length ? self.label : @"T3") : L(@"手动复制", @"Copy MD");
-    NSFont *badgeFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    CGFloat bw = MIN(220, MAX(60, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 20));
-    ARPillView *hdrBadge = pillBadge(
-        bg, agentTag, NSMakeRect(W - bw - 20, H - 36, bw, 20),
-        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.15]
-               : [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20]);
-    if (linked)
-        hdrBadge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.32];
-
     NSTextField *subLabel = [NSTextField labelWithString:contextLine];
-    subLabel.frame = NSMakeRect(20, H - 58, W - 40, 16);
+    subLabel.frame = NSMakeRect(58, H - 56, W - 260, 15);
     subLabel.font = [NSFont systemFontOfSize:11.5];
     subLabel.textColor = NSColor.secondaryLabelColor;
     subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:subLabel];
 
-    // Pro visual markup toolbar (View / Arrow / Box / Step Pin / Pen / Mosaic Redact + Colors + Undo/Clear)
+    NSString *agentTag =
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+               : L(@"手动复制", @"Copy MD");
+    NSFont *badgeFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    CGFloat bw = MIN(220, MAX(68, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 22));
+    ARPillView *hdrBadge = pillBadge(
+        bg, agentTag, NSMakeRect(W - bw - 20, H - 46, bw, 22),
+        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
+        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.13] : arSubtleSurface());
+    if (linked)
+        hdrBadge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.30];
+
+    // CleanShot X-style elevated markup toolbar card
+    NSView *toolBar = [[NSView alloc] initWithFrame:NSMakeRect(20, H - 102, W - 40, 38)];
+    toolBar.wantsLayer = YES;
+    toolBar.layer.cornerRadius = 10;
+    toolBar.layer.backgroundColor = arCardBg().CGColor;
+    toolBar.layer.borderWidth = 1.0;
+    toolBar.layer.borderColor = arCardBorder().CGColor;
+    [bg addSubview:toolBar];
+
     NSArray<NSString *> *toolLabels = arUseEnglish()
                                           ? @[ @"View", @"Arrow", @"Box", @"Pin", @"Pen", @"Redact" ]
                                           : @[ @"查看", @"箭头", @"框选", @"序号", @"画笔", @"打码" ];
-    NSSegmentedControl *tools = [NSSegmentedControl
-        segmentedControlWithLabels:toolLabels
-                      trackingMode:NSSegmentSwitchTrackingSelectOne
-                            target:self
-                            action:@selector(markupToolChanged:)];
-    tools.selectedSegment = ARMarkupToolArrow;
-    tools.controlSize = NSControlSizeSmall;
-    tools.frame = NSMakeRect(20, H - 88, 286, 22);
-    [bg addSubview:tools];
-    __weak NSSegmentedControl *weakTools = tools;
+    NSArray<NSString *> *toolSyms = @[
+        @"cursorarrow", @"arrow.up.right", @"rectangle.dashed", @"1.circle", @"pencil.tip",
+        @"checkerboard.rectangle"
+    ];
+    NSMutableArray<ARActionButton *> *toolBtns = [NSMutableArray array];
+    CGFloat tx = 8;
+    for (NSInteger i = 0; i < 6; i++) {
+        CGFloat tw = arUseEnglish() ? (i == 5 ? 64 : 56) : 54;
+        ARActionButton *tb =
+            actionBtn(toolBar, toolLabels[i], NSMakeRect(tx, 5, tw, 28), self,
+                      @selector(markupToolChanged:), ARBtnGhost, toolSyms[i]);
+        tb.tag = i;
+        tb.cornerRadius = 7;
+        tb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+        tb.activeState = (i == ARMarkupToolArrow);
+        [toolBtns addObject:tb];
+        tx += tw + 3;
+    }
+    self.markupToolBtns = toolBtns;
     __weak Desk *weakSelf = self;
     panel.onSelectTool = ^(NSInteger idx) {
-      weakTools.selectedSegment = idx;
-      [weakSelf markupToolChanged:weakTools];
+      [weakSelf selectMarkupToolIndex:idx];
     };
+
+    NSView *tSep = [[NSView alloc] initWithFrame:NSMakeRect(tx + 8, 9, 1, 20)];
+    tSep.wantsLayer = YES;
+    tSep.layer.backgroundColor = arHairlineColor().CGColor;
+    [toolBar addSubview:tSep];
 
     NSArray<NSColor *> *palette = markupPalette();
     NSMutableArray<NSButton *> *swatches = [NSMutableArray array];
-    CGFloat sx = 316;
+    CGFloat sx = tx + 18;
     for (NSUInteger i = 0; i < palette.count; i++) {
-        NSButton *sb = [[NSButton alloc] initWithFrame:NSMakeRect(sx, H - 85, 16, 16)];
-        sb.bordered = NO;
-        sb.title = @"";
+        ARSwatchButton *sb = [[ARSwatchButton alloc] initWithFrame:NSMakeRect(sx, 8, 22, 22)];
         sb.tag = (NSInteger)i;
+        sb.swatchColor = palette[i];
+        sb.selectedSwatch = (i == 0);
         sb.target = self;
         sb.action = @selector(markupColorChanged:);
-        sb.wantsLayer = YES;
-        sb.layer.cornerRadius = 8;
-        sb.layer.backgroundColor = palette[i].CGColor;
-        sb.layer.borderWidth = (i == 0) ? 2.0 : 0.8;
-        sb.layer.borderColor =
-            (i == 0) ? NSColor.labelColor.CGColor
-                     : [NSColor.separatorColor colorWithAlphaComponent:0.5].CGColor;
-        [bg addSubview:sb];
+        [toolBar addSubview:sb];
         [swatches addObject:sb];
-        sx += 22;
+        sx += 24;
     }
     self.colorSwatchBtns = swatches;
 
-    NSButton *undoBtn = [NSButton buttonWithTitle:L(@"撤销", @"Undo")
-                                           target:self
-                                           action:@selector(markupUndo:)];
-    undoBtn.bezelStyle = NSBezelStyleRounded;
-    undoBtn.controlSize = NSControlSizeSmall;
-    undoBtn.enabled = NO;
-    undoBtn.frame = NSMakeRect(W - 122, H - 89, 48, 22);
-    [bg addSubview:undoBtn];
+    NSView *tSep2 = [[NSView alloc] initWithFrame:NSMakeRect(W - 40 - 76, 9, 1, 20)];
+    tSep2.wantsLayer = YES;
+    tSep2.layer.backgroundColor = arHairlineColor().CGColor;
+    [toolBar addSubview:tSep2];
 
-    NSButton *clearBtn = [NSButton buttonWithTitle:L(@"清除", @"Clear")
-                                            target:self
-                                            action:@selector(markupClear:)];
-    clearBtn.bezelStyle = NSBezelStyleRounded;
-    clearBtn.controlSize = NSControlSizeSmall;
+    ARActionButton *clearBtn =
+        actionBtn(toolBar, @"", NSMakeRect(W - 40 - 36, 5, 28, 28), self, @selector(markupClear:),
+                  ARBtnGhost, @"trash");
+    clearBtn.cornerRadius = 7;
     clearBtn.enabled = NO;
-    clearBtn.frame = NSMakeRect(W - 68, H - 89, 48, 22);
-    [bg addSubview:clearBtn];
+    clearBtn.toolTip = L(@"清除全部标注", @"Clear all markup");
 
-    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 198, W - 40, 210)];
+    ARActionButton *undoBtn =
+        actionBtn(toolBar, @"", NSMakeRect(W - 40 - 68, 5, 28, 28), self, @selector(markupUndo:),
+                  ARBtnGhost, @"arrow.uturn.backward");
+    undoBtn.cornerRadius = 7;
+    undoBtn.enabled = NO;
+    undoBtn.toolTip = L(@"撤销上一笔", @"Undo last stroke");
+
+    // Studio canvas frame (zero harsh black border; soft drop-shadowed crop on micro-dot backdrop)
+    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
     previewFrame.wantsLayer = YES;
-    previewFrame.layer.cornerRadius = 10;
+    previewFrame.layer.cornerRadius = 12;
     previewFrame.layer.borderWidth = 1.0;
-    previewFrame.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
-    previewFrame.layer.backgroundColor =
-        [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.85].CGColor;
+    previewFrame.layer.borderColor = arCardBorder().CGColor;
     previewFrame.layer.masksToBounds = YES;
     ARMarkupCanvas *canvas =
-        [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 210)];
+        [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 222)];
     canvas.image = img;
     canvas.tool = ARMarkupToolArrow;
     canvas.onChange = ^(NSUInteger count) {
       undoBtn.enabled = count > 0;
       clearBtn.enabled = count > 0;
+      [undoBtn setNeedsDisplay:YES];
+      [clearBtn setNeedsDisplay:YES];
     };
     [previewFrame addSubview:canvas];
 
     // Auto-redact banner for detected API keys / tokens (hidden unless Vision OCR finds secrets)
-    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(8, 8, 268, 28)];
+    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(10, 10, 276, 30)];
     sBanner.wantsLayer = YES;
-    sBanner.layer.cornerRadius = 7;
-    sBanner.layer.backgroundColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.92].CGColor;
+    sBanner.layer.cornerRadius = 8;
+    sBanner.layer.backgroundColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.94].CGColor;
     sBanner.layer.borderWidth = 1.0;
     sBanner.layer.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.65].CGColor;
     sBanner.hidden = YES;
     NSTextField *sLbl = [NSTextField labelWithString:@""];
-    sLbl.frame = NSMakeRect(8, 5, 174, 17);
+    sLbl.frame = NSMakeRect(10, 6, 174, 17);
     sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     sLbl.textColor = [NSColor colorWithRed:0.99 green:0.78 blue:0.32 alpha:1.0];
     [sBanner addSubview:sLbl];
-    NSButton *redactNow = [NSButton buttonWithTitle:L(@"一键打码", @"Auto-Redact")
-                                             target:self
-                                             action:@selector(autoRedactSecrets:)];
-    redactNow.bezelStyle = NSBezelStyleRounded;
-    redactNow.controlSize = NSControlSizeSmall;
-    redactNow.frame = NSMakeRect(184, 3, 78, 22);
+    ARActionButton *redactNow =
+        actionBtn(sBanner, L(@"一键打码", @"Auto-Redact"), NSMakeRect(186, 4, 84, 22), self,
+                  @selector(autoRedactSecrets:), ARBtnPrimary, @"eye.slash.fill");
+    redactNow.cornerRadius = 6;
+    redactNow.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     [sBanner addSubview:redactNow];
     [previewFrame addSubview:sBanner];
     self.secretBanner = sBanner;
@@ -3013,37 +3041,37 @@ static void flushWindowServer(void) {
       });
     });
 
-    // Quick preset chips
+    // Sleek custom pill preset chips
     CGFloat cx = 20;
     NSArray<NSString *> *chips =
         arUseEnglish() ? @[ @"Spacing", @"Copy edit", @"Contrast", @"UI bug", @"Alignment" ]
                        : @[ @"间距对齐", @"文案修改", @"颜色对比", @"交互 Bug", @"布局错位" ];
+    NSFont *chipFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     for (NSString *chip in chips) {
-        NSButton *cb = [NSButton buttonWithTitle:chip target:self action:@selector(insertPresetChip:)];
-        cb.bezelStyle = NSBezelStyleRecessed;
-        cb.controlSize = NSControlSizeSmall;
-        [cb sizeToFit];
-        CGFloat cw = cb.frame.size.width + 6;
+        CGFloat cw = ceil([chip sizeWithAttributes:@{NSFontAttributeName : chipFont}].width) + 20;
         if (cx + cw > W - 20)
             break;
-        cb.frame = NSMakeRect(cx, 164, cw, 22);
-        [bg addSubview:cb];
-        cx += cw + 6;
+        ARActionButton *cb = actionBtn(bg, chip, NSMakeRect(cx, 174, cw, 24), self,
+                                       @selector(insertPresetChip:), ARBtnSubtle, nil);
+        cb.font = chipFont;
+        cb.cornerRadius = 12;
+        cx += cw + 7;
     }
 
-    NSView *fieldBox = [[NSView alloc] initWithFrame:NSMakeRect(20, 82, W - 40, 74)];
+    // Elevated input card
+    NSView *fieldBox = [[NSView alloc] initWithFrame:NSMakeRect(20, 84, W - 40, 80)];
     fieldBox.wantsLayer = YES;
-    fieldBox.layer.cornerRadius = 8;
+    fieldBox.layer.cornerRadius = 10;
     fieldBox.layer.borderWidth = 1.0;
-    fieldBox.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.7].CGColor;
-    fieldBox.layer.backgroundColor = NSColor.textBackgroundColor.CGColor;
+    fieldBox.layer.borderColor = arCardBorder().CGColor;
+    fieldBox.layer.backgroundColor = arCardBg().CGColor;
     [bg addSubview:fieldBox];
 
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(8, 6, W - 56, 62)];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 8, W - 64, 64)];
     field.bordered = NO;
     field.drawsBackground = NO;
     field.focusRingType = NSFocusRingTypeNone;
-    field.font = [NSFont systemFontOfSize:13];
+    field.font = [NSFont systemFontOfSize:13.5];
     field.usesSingleLineMode = NO;
     field.lineBreakMode = NSLineBreakByWordWrapping;
     field.cell.wraps = YES;
@@ -3057,51 +3085,45 @@ static void flushWindowServer(void) {
     self.activeField = field;
 
     NSTextField *valLabel = [NSTextField labelWithString:@""];
-    valLabel.frame = NSMakeRect(20, 56, W - 40, 18);
-    valLabel.font = [NSFont systemFontOfSize:11.5];
+    valLabel.frame = NSMakeRect(22, 60, W - 44, 18);
+    valLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     valLabel.textColor = NSColor.systemRedColor;
     [bg addSubview:valLabel];
 
     NSString *sendTitle = [self composeSendTitleForLinked:linked];
-
-    NSButton *sendBtn = [NSButton buttonWithTitle:sendTitle
-                                           target:self
-                                           action:@selector(submitComposer:)];
-    sendBtn.bezelStyle = NSBezelStyleRounded;
+    CGFloat sw = MAX(124, ceil([sendTitle sizeWithAttributes:@{
+                              NSFontAttributeName : [NSFont systemFontOfSize:12.5
+                                                                      weight:NSFontWeightMedium]
+                          }]
+                                   .width) +
+                              40);
+    ARActionButton *sendBtn =
+        actionBtn(bg, sendTitle, NSMakeRect(W - sw - 20, 18, sw, 32), self,
+                  @selector(submitComposer:), ARBtnPrimary, @"paperplane.fill");
+    sendBtn.cornerRadius = 8.5;
     sendBtn.keyEquivalent = @"\r";
-    sendBtn.bezelColor = NSColor.controlAccentColor;
-    [sendBtn sizeToFit];
-    CGFloat sw = MAX(104, sendBtn.frame.size.width + 14);
-    sendBtn.frame = NSMakeRect(W - sw - 20, 16, sw, 28);
-    [bg addSubview:sendBtn];
 
-    NSButton *queueBtn = [NSButton buttonWithTitle:@"加入队列"
-                                            target:self
-                                            action:@selector(queueComposer:)];
-    queueBtn.bezelStyle = NSBezelStyleRounded;
-    [queueBtn sizeToFit];
-    CGFloat qw = MAX(76, queueBtn.frame.size.width + 10);
-    queueBtn.frame = NSMakeRect(W - sw - qw - 28, 16, qw, 28);
-    [bg addSubview:queueBtn];
+    NSString *qTitle = L(@"加入队列", @"Queue");
+    CGFloat qw = arUseEnglish() ? 86 : 94;
+    ARActionButton *queueBtn =
+        actionBtn(bg, qTitle, NSMakeRect(W - sw - qw - 28, 18, qw, 32), self,
+                  @selector(queueComposer:), ARBtnSecondary, @"tray.and.arrow.down");
+    queueBtn.cornerRadius = 8.5;
 
     if (linked) {
-        NSButton *mdBtn = [NSButton buttonWithTitle:@"仅复制 MD"
-                                             target:self
-                                             action:@selector(copyMarkdownComposer:)];
-        mdBtn.bezelStyle = NSBezelStyleRounded;
-        [mdBtn sizeToFit];
-        CGFloat mw = MAX(80, mdBtn.frame.size.width + 10);
-        mdBtn.frame = NSMakeRect(W - sw - qw - mw - 36, 16, mw, 28);
-        [bg addSubview:mdBtn];
+        NSString *mTitle = L(@"仅复制 MD", @"Copy MD");
+        CGFloat mw = arUseEnglish() ? 94 : 102;
+        ARActionButton *mdBtn =
+            actionBtn(bg, mTitle, NSMakeRect(W - sw - qw - mw - 36, 18, mw, 32), self,
+                      @selector(copyMarkdownComposer:), ARBtnSecondary, @"doc.on.doc");
+        mdBtn.cornerRadius = 8.5;
     }
 
-    NSButton *cancelBtn = [NSButton buttonWithTitle:@"取消"
-                                             target:self
-                                             action:@selector(cancelComposer:)];
-    cancelBtn.bezelStyle = NSBezelStyleRounded;
+    ARActionButton *cancelBtn =
+        actionBtn(bg, L(@"取消", @"Cancel"), NSMakeRect(20, 18, 72, 32), self,
+                  @selector(cancelComposer:), ARBtnSubtle, nil);
+    cancelBtn.cornerRadius = 8.5;
     cancelBtn.keyEquivalent = @"\e";
-    cancelBtn.frame = NSMakeRect(20, 16, 60, 28);
-    [bg addSubview:cancelBtn];
 
     panel.initialFirstResponder = field;
     [self centerPanelOnActiveScreen:panel];
@@ -3165,11 +3187,14 @@ static void flushWindowServer(void) {
         return;
     if (!self.queueWindow) {
         self.queueWindow = [[ARClientWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, 520, 420)
-                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+            initWithContentRect:NSMakeRect(0, 0, 540, 340)
+                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                NSWindowStyleMaskFullSizeContentView
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        self.queueWindow.title = @"待发批注队列";
+        self.queueWindow.title = L(@"待发批注队列", @"Annotation Queue");
+        self.queueWindow.titleVisibility = NSWindowTitleHidden;
+        self.queueWindow.titlebarAppearsTransparent = YES;
         self.queueWindow.releasedWhenClosed = NO;
         self.queueWindow.level = NSFloatingWindowLevel;
     }
@@ -3182,67 +3207,105 @@ static void flushWindowServer(void) {
 - (void)redrawQueueWindow {
     if (!self.queueWindow)
         return;
-    CGFloat W = 520, H = 420;
-    ARStack *root = [[ARStack alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    CGFloat W = 540;
+    NSUInteger count = self.queue.count;
+    CGFloat listAreaH = MIN(312, MAX(96, count * 74 + 6));
+    CGFloat H = 84 + listAreaH + 64;
+    NSRect curFrame = self.queueWindow.frame;
+    if (fabs(curFrame.size.width - W) > 1 || fabs(curFrame.size.height - H) > 1) {
+        [self.queueWindow setContentSize:NSMakeSize(W, H)];
+    }
+
+    ARSheet *root = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
     self.queueWindow.contentView = root;
 
-    caption(root,
-            [NSString stringWithFormat:@"待发队列（%lu 条）", (unsigned long)self.queue.count],
-            NSMakeRect(20, 16, 260, 24), 16, YES);
-    caption(root, [NSString stringWithFormat:@"目标：%@", self.label ?: @"手动复制"],
-            NSMakeRect(20, 42, 480, 18), 12, NO);
+    iconBadge(root, @"tray.full.fill", arAccentBlue(), NSMakeRect(20, 34, 30, 30));
+    NSTextField *qTitle = caption(
+        root,
+        [NSString stringWithFormat:L(@"待发队列 (%lu)", @"Queue (%lu)"), (unsigned long)count],
+        NSMakeRect(58, 32, 220, 22), 16, YES);
+    qTitle.font = [NSFont systemFontOfSize:16 weight:NSFontWeightBold];
+    caption(root, L(@"合并后作为同一批次发给 AI", @"Sent together as one batch"),
+            NSMakeRect(58, 53, 240, 15), 11.5, NO);
 
-    NSScrollView *list = scroller(root, NSMakeRect(20, 68, W - 40, H - 134));
+    BOOL linked = self.target.length > 0;
+    NSString *agentTag =
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+               : L(@"手动复制", @"Copy MD");
+    CGFloat bw = MIN(200, MAX(68, ceil([agentTag sizeWithAttributes:@{
+                                      NSFontAttributeName : [NSFont systemFontOfSize:11
+                                                                              weight:NSFontWeightSemibold]
+                                  }]
+                                           .width) +
+                                      22));
+    ARPillView *badge = pillBadge(
+        root, agentTag, NSMakeRect(W - bw - 20, 38, bw, 22),
+        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
+        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.13] : arSubtleSurface());
+    if (linked)
+        badge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.30];
+
+    NSScrollView *list = scroller(root, NSMakeRect(20, 80, W - 40, listAreaH));
     NSView *doc = list.documentView;
+    CGFloat rowW = W - 44;
     NSInteger n = 0;
     for (NSDictionary *entry in self.queue) {
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 64, W - 44, 58), nil, nil, n, NO,
-                             entry[@"text"] ?: @"批注");
+        ARCardView *card = cardBox(doc, NSMakeRect(0, n * 74, rowW, 66));
+        card.cornerRadius = 10;
+
         NSImage *thumb = nil;
         if (entry[@"png"]) {
             NSData *raw = [[NSData alloc] initWithBase64EncodedString:entry[@"png"] options:0];
             if (raw)
                 thumb = [[NSImage alloc] initWithData:raw];
         }
-        NSView *thumbFrame = [[NSView alloc] initWithFrame:NSMakeRect(8, 7, 58, 44)];
-        thumbFrame.wantsLayer = YES;
-        thumbFrame.layer.cornerRadius = 6;
-        thumbFrame.layer.borderWidth = 1.0;
-        thumbFrame.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
-        thumbFrame.layer.backgroundColor =
-            [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.9].CGColor;
-        thumbFrame.layer.masksToBounds = YES;
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(2, 2, 54, 40)];
-        iv.image = thumb ?: [NSImage imageWithSystemSymbolName:@"video" accessibilityDescription:nil];
-        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-        [thumbFrame addSubview:iv];
-        [r addSubview:thumbFrame];
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 11, 64, 44)];
+        iv.image = thumb ?: [NSImage imageWithSystemSymbolName:@"video.fill" accessibilityDescription:nil];
+        iv.imageScaling = thumb ? NSImageScaleProportionallyUpOrDown : NSImageScaleProportionallyDown;
+        iv.wantsLayer = YES;
+        iv.layer.cornerRadius = 7;
+        iv.layer.backgroundColor = arStageBg().CGColor;
+        iv.layer.borderWidth = 0.8;
+        iv.layer.borderColor = arCardBorder().CGColor;
+        iv.layer.masksToBounds = YES;
+        [card addSubview:iv];
 
         NSString *txt = entry[@"text"];
         if (!txt.length)
-            txt = entry[@"video_path"] ? @"选区录屏（无附加文字）" : @"桌面批注";
-        caption(r, txt, NSMakeRect(74, 8, W - 190, 19), 13, YES);
-        NSString *ctx = entry[@"element_label"] ?: entry[@"url"] ?: entry[@"application"] ?: @"桌面选区";
-        caption(r, ctx, NSMakeRect(74, 31, W - 190, 17), 11.5, NO);
+            txt = entry[@"video_path"] ? L(@"选区录屏（无附加文字）", @"Screen recording")
+                                       : L(@"桌面批注", @"Desktop annotation");
+        caption(card, txt, NSMakeRect(84, 12, rowW - 134, 19), 13, YES);
+        NSString *ctx = entry[@"element_label"] ?: entry[@"url"] ?: entry[@"application"]
+                            ?: L(@"桌面选区", @"Screen region");
+        caption(card, ctx, NSMakeRect(84, 35, rowW - 134, 16), 11.5, NO);
 
-        NSButton *del = control(r, @"删除", NSMakeRect(W - 110, 16, 56, 26), self,
-                                @selector(removeQueueItem:));
+        ARActionButton *del =
+            actionBtn(card, @"", NSMakeRect(rowW - 38, 19, 28, 28), self,
+                      @selector(removeQueueItem:), ARBtnGhost, @"trash");
         del.tag = n;
+        del.cornerRadius = 7;
+        del.toolTip = L(@"移除此条", @"Remove item");
         n++;
     }
-    doc.frame = NSMakeRect(0, 0, W - 40, MAX(H - 134, n * 64));
-    if (!n)
-        caption(doc, @"队列已清空。", NSMakeRect(12, 24, 300, 20), 13, NO);
+    doc.frame = NSMakeRect(0, 0, W - 40, MAX(listAreaH, n * 74));
 
-    rule(root, 0, H - 56, W, 1);
-    control(root, @"清空全部", NSMakeRect(20, H - 42, 88, 28), self, @selector(clearQueueAll:));
-    NSButton *sendAll = control(
-        root,
-        [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)self.queue.count],
-        NSMakeRect(W - 136, H - 42, 116, 28), self, @selector(sendQueueFromSheet:));
+    NSView *foot = [[ARStack alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
+    foot.wantsLayer = YES;
+    foot.layer.backgroundColor = arCardBg().CGColor;
+    [root addSubview:foot];
+    hairline(foot, 0, 0, W);
+
+    actionBtn(foot, L(@"清空全部", @"Clear All"), NSMakeRect(20, 14, 96, 30), self,
+              @selector(clearQueueAll:), ARBtnDanger, @"trash");
+    ARActionButton *sendAll =
+        actionBtn(foot,
+                  [NSString stringWithFormat:L(@"发送全部 (%lu)", @"Send All (%lu)"),
+                                             (unsigned long)count],
+                  NSMakeRect(W - 150, 14, 130, 30), self, @selector(sendQueueFromSheet:),
+                  ARBtnPrimary, @"paperplane.fill");
+    sendAll.cornerRadius = 8.5;
     sendAll.keyEquivalent = @"\r";
-    sendAll.bezelColor = NSColor.controlAccentColor;
-    sendAll.enabled = self.queue.count > 0;
+    sendAll.enabled = count > 0;
 }
 
 - (void)removeQueueItem:(NSButton *)btn {

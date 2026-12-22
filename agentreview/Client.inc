@@ -8,28 +8,34 @@
         return;
     if (!self.client) {
         self.client = [[ARClientWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, 848, 560)
+            initWithContentRect:NSMakeRect(0, 0, 888, 592)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                                NSWindowStyleMaskFullSizeContentView
                         backing:NSBackingStoreBuffered
                           defer:NO];
         self.client.title = @"AgentReview";
-        self.client.minSize = NSMakeSize(760, 520);
+        self.client.titleVisibility = NSWindowTitleHidden;
+        self.client.titlebarAppearsTransparent = YES;
+        self.client.minSize = NSMakeSize(780, 540);
         self.client.releasedWhenClosed = NO;
         self.client.delegate = self;
         [self.client center];
-        [self.client setFrameAutosaveName:@"AgentReviewClient"];
-        ARStack *root = [[ARStack alloc] initWithFrame:NSMakeRect(0, 0, 848, 560)];
+        [self.client setFrameAutosaveName:@"AgentReviewClientV2"];
+        ARStack *root = [[ARStack alloc] initWithFrame:NSMakeRect(0, 0, 888, 592)];
         root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         self.client.contentView = root;
-        self.sidebar = [[ARSidebar alloc] initWithFrame:NSMakeRect(0, 0, 210, 560)];
+        self.sidebar = [[ARSidebar alloc] initWithFrame:NSMakeRect(0, 0, 224, 592)];
         self.sidebar.autoresizingMask = NSViewHeightSizable;
         [root addSubview:self.sidebar];
-        self.detail = [[ARSheet alloc] initWithFrame:NSMakeRect(210, 0, 638, 560)];
+        self.detail = [[ARSheet alloc] initWithFrame:NSMakeRect(224, 0, 664, 592)];
         self.detail.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [root addSubview:self.detail];
-        NSBox *div = rule(root, 209, 0, 1, 560);
+        NSView *div = [[NSView alloc] initWithFrame:NSMakeRect(223, 0, 1, 592)];
+        div.wantsLayer = YES;
+        div.layer.backgroundColor = arHairlineColor().CGColor;
         div.autoresizingMask = NSViewHeightSizable;
+        [root addSubview:div];
     }
     [NSApp activateIgnoringOtherApps:YES];
     if (self.client.isMiniaturized)
@@ -112,49 +118,62 @@
     NSView *side = self.sidebar;
     if (!side)
         return;
+    CGFloat sw = side.bounds.size.width;
     CGFloat sh = side.bounds.size.height;
     side.subviews = @[];
-    NSTextField *small =
-        caption(side, L(@"接收批注", @"RECEIVERS"), NSMakeRect(18, 18, 120, 17), 11.5, YES);
-    small.textColor = NSColor.secondaryLabelColor;
-    NSButton *refresh =
-        control(side, @"", NSMakeRect(164, 12, 28, 28), self, @selector(refreshCatalog:));
-    refresh.image = [NSImage imageWithSystemSymbolName:@"arrow.clockwise"
-                              accessibilityDescription:@"刷新"];
-    refresh.bordered = NO;
-    refresh.toolTip = @"重新检测 Agent 和在线对话";
 
-    CGFloat bottomReserved = 104;
-    CGFloat listH = MAX(120, sh - 46 - bottomReserved);
-    NSScrollView *list = scroller(side, NSMakeRect(10, 44, 190, listH));
-    list.documentView.frame = NSMakeRect(0, 0, 190, MAX(listH, 40 * self.agentRows.count));
+    // Branded header nestled cleanly beneath macOS traffic lights
+    iconBadge(side, @"viewfinder.circle.fill", arAccentBlue(), NSMakeRect(16, 40, 24, 24));
+    NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(47, 42, 112, 20), 14, YES);
+    brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
+    NSString *verTag =
+        [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.5"];
+    pillBadge(side, verTag, NSMakeRect(sw - 58, 43, 44, 18), NSColor.secondaryLabelColor,
+              arSubtleSurface());
+
+    NSTextField *small =
+        caption(side, L(@"接收批注", @"RECEIVERS"), NSMakeRect(18, 79, 130, 15), 11, YES);
+    small.textColor = NSColor.tertiaryLabelColor;
+    ARActionButton *refresh =
+        actionBtn(side, @"", NSMakeRect(sw - 38, 74, 24, 24), self, @selector(refreshCatalog:),
+                  ARBtnGhost, @"arrow.clockwise");
+    refresh.cornerRadius = 6;
+    refresh.toolTip = L(@"重新检测 Agent 和在线对话", @"Rescan local coding agents");
+
+    CGFloat bottomReserved = 108;
+    CGFloat listTop = 104;
+    CGFloat listH = MAX(120, sh - listTop - bottomReserved);
+    NSScrollView *list = scroller(side, NSMakeRect(10, listTop, sw - 20, listH));
+    list.documentView.frame = NSMakeRect(0, 0, sw - 20, MAX(listH, 42 * self.agentRows.count));
     NSInteger n = 0;
     NSDictionary *symbols = @{
-        @"t3" : @"bubble.left.and.bubble.right",
-        @"claude" : @"sun.max",
-        @"codex" : @"terminal",
+        @"t3" : @"bubble.left.and.bubble.right.fill",
+        @"claude" : @"sun.max.fill",
+        @"codex" : @"terminal.fill",
         @"pi" : @"command",
-        @"agy" : @"paperplane",
-        @"manual" : @"doc.on.doc",
+        @"agy" : @"paperplane.fill",
+        @"manual" : @"doc.on.doc.fill",
         @"gemini" : @"sparkles"
     };
+    CGFloat rowW = sw - 22;
     for (NSDictionary *item in self.agentRows) {
         NSString *key = item[@"id"];
         BOOL selected =
             !self.showingSettings && !self.showingHistory && [key isEqual:self.selectedAgent[@"id"]];
-        ARRow *row = choiceRow(list.documentView, NSMakeRect(0, n * 40, 188, 37), self,
+        ARRow *row = choiceRow(list.documentView, NSMakeRect(0, n * 42, rowW, 38), self,
                                @selector(selectAgent:), n, selected, item[@"name"]);
-        NSImageView *icon = [NSImageView
-            imageViewWithImage:[NSImage imageWithSystemSymbolName:symbols[key]
-                                                                      ?: @"dot.radiowaves.left.and.right"
-                                         accessibilityDescription:nil]];
-        icon.frame = NSMakeRect(10, 9, 18, 18);
-        icon.contentTintColor = selected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
-        [row addSubview:icon];
-        NSTextField *name = caption(row, item[@"name"], NSMakeRect(36, 9, 126, 19), 13, selected);
+        NSString *sym = symbols[key] ?: @"dot.radiowaves.left.and.right";
+        iconBadge(row, sym, arAgentTint(key), NSMakeRect(10, 7, 24, 24));
+        NSTextField *name = caption(row, item[@"name"], NSMakeRect(42, 9, rowW - 66, 19), 13,
+                                    selected);
         name.textColor = NSColor.labelColor;
         if ([key isEqual:self.activeAgent]) {
-            NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(168, 15, 7, 7)];
+            NSView *halo = [[NSView alloc] initWithFrame:NSMakeRect(rowW - 22, 12, 14, 14)];
+            halo.wantsLayer = YES;
+            halo.layer.cornerRadius = 7;
+            halo.layer.backgroundColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.22].CGColor;
+            [row addSubview:halo];
+            NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(rowW - 18.5, 15.5, 7, 7)];
             dot.wantsLayer = YES;
             dot.layer.cornerRadius = 3.5;
             dot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
@@ -165,39 +184,30 @@
         n++;
     }
     CGFloat footerTop = sh - bottomReserved;
-    rule(side, 16, footerTop, 178, 1);
+    hairline(side, 16, footerTop, sw - 32);
 
-    ARRow *hist = choiceRow(side, NSMakeRect(10, footerTop + 10, 188, 37), self,
+    ARRow *hist = choiceRow(side, NSMakeRect(10, footerTop + 12, rowW, 38), self,
                             @selector(showHistory:), 0, self.showingHistory,
                             L(@"最近发送", @"History"));
-    NSImageView *clock = [NSImageView
-        imageViewWithImage:[NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath"
-                                     accessibilityDescription:nil]];
-    clock.frame = NSMakeRect(10, 9, 18, 18);
-    clock.contentTintColor =
-        self.showingHistory ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
-    [hist addSubview:clock];
-    NSTextField *histLbl = caption(hist, L(@"最近发送", @"History"), NSMakeRect(36, 9, 130, 19), 13,
-                                   self.showingHistory);
+    iconBadge(hist, @"clock.arrow.circlepath",
+              self.showingHistory ? arAccentBlue() : NSColor.secondaryLabelColor,
+              NSMakeRect(10, 7, 24, 24));
+    NSTextField *histLbl = caption(hist, L(@"最近发送", @"History"), NSMakeRect(42, 9, rowW - 56, 19),
+                                   13, self.showingHistory);
     histLbl.textColor = NSColor.labelColor;
 
-    ARRow *general = choiceRow(side, NSMakeRect(10, footerTop + 52, 188, 37), self,
+    ARRow *general = choiceRow(side, NSMakeRect(10, footerTop + 56, rowW, 38), self,
                                @selector(general:), 0, self.showingSettings,
                                L(@"通用设置", @"Settings"));
-    NSImageView *gear = [NSImageView
-        imageViewWithImage:[NSImage imageWithSystemSymbolName:@"gearshape"
-                                     accessibilityDescription:nil]];
-    gear.frame = NSMakeRect(10, 9, 18, 18);
-    gear.contentTintColor =
-        self.showingSettings ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
-    [general addSubview:gear];
-    NSTextField *genLbl = caption(general, L(@"通用设置", @"Settings"), NSMakeRect(36, 9, 92, 19),
-                                  13, self.showingSettings);
+    iconBadge(general, @"gearshape.fill",
+              self.showingSettings ? arAccentBlue() : NSColor.secondaryLabelColor,
+              NSMakeRect(10, 7, 24, 24));
+    NSTextField *genLbl = caption(general, L(@"通用设置", @"Settings"),
+                                  NSMakeRect(42, 9, rowW - 102, 19), 13, self.showingSettings);
     genLbl.textColor = NSColor.labelColor;
     if ([self.updateInfo[@"has_update"] boolValue]) {
-        pillBadge(general, L(@"新版本", @"New"), NSMakeRect(132, 9, 46, 19),
-                  NSColor.controlAccentColor,
-                  [NSColor.controlAccentColor colorWithAlphaComponent:0.16]);
+        pillBadge(general, L(@"新版本", @"New"), NSMakeRect(rowW - 52, 9, 46, 19),
+                  arAccentBlue(), [arAccentBlue() colorWithAlphaComponent:0.16]);
     }
 }
 - (void)selectAgent:(NSButton *)btn {
@@ -232,18 +242,38 @@
 
     NSString *key = agent[@"id"];
     BOOL manual = [key isEqual:@"manual"], online = [key hasPrefix:@"online:"];
-    caption(v, agent[@"name"], NSMakeRect(pad, 20, W - pad * 2 - 280, 30), 22, YES);
+    NSDictionary *hdrSyms = @{
+        @"t3" : @"bubble.left.and.bubble.right.fill",
+        @"claude" : @"sun.max.fill",
+        @"codex" : @"terminal.fill",
+        @"pi" : @"command",
+        @"agy" : @"paperplane.fill",
+        @"manual" : @"doc.on.doc.fill",
+        @"gemini" : @"sparkles"
+    };
+    iconBadge(v, hdrSyms[key] ?: @"dot.radiowaves.left.and.right", arAgentTint(key),
+              NSMakeRect(pad, 30, 32, 32));
+    NSTextField *hdrTitle =
+        caption(v, agent[@"name"], NSMakeRect(pad + 42, 26, W - pad * 2 - 300, 26), 20, YES);
+    hdrTitle.font = [NSFont systemFontOfSize:20 weight:NSFontWeightBold];
     caption(v,
             [NSString stringWithFormat:L(@"当前接收者 · %@", @"Active receiver · %@"),
                                        self.label ?: L(@"未连接", @"Not linked")],
-            NSMakeRect(pad, 54, W - pad * 2, 19), 12.5, NO);
+            NSMakeRect(pad + 42, 52, W - pad * 2 - 60, 17), 12, NO);
 
     CGFloat footY = H - 64;
-    rule(v, 0, footY, W, 1);
-    self.notice = caption(v, @"", NSMakeRect(pad, footY + 21, W - pad * 2 - 140, 20), 12.5, NO);
-    self.connect = control(v, L(@"设为接收者", @"Set Receiver"),
-                           NSMakeRect(W - pad - 126, footY + 16, 126, 30), self,
-                           @selector(bindClient:));
+    NSView *footBar = [[ARStack alloc] initWithFrame:NSMakeRect(0, footY, W, 64)];
+    footBar.wantsLayer = YES;
+    footBar.layer.backgroundColor = arCardBg().CGColor;
+    [v addSubview:footBar];
+    hairline(footBar, 0, 0, W);
+    self.notice = caption(footBar, @"", NSMakeRect(pad, 22, W - pad * 2 - 148, 20), 12.5, NO);
+    ARActionButton *connBtn =
+        actionBtn(footBar, L(@"设为接收者", @"Set Receiver"),
+                  NSMakeRect(W - pad - 132, 16, 132, 32), self, @selector(bindClient:),
+                  ARBtnPrimary, @"checkmark.circle.fill");
+    connBtn.cornerRadius = 8.5;
+    self.connect = connBtn;
     self.connect.keyEquivalent = @"\r";
     self.connect.enabled = NO;
 
@@ -252,68 +282,74 @@
         return;
     }
     if (manual || online) {
-        caption(v,
+        ARCardView *infoCard = cardBox(v, NSMakeRect(pad, 92, W - pad * 2, 128));
+        caption(infoCard,
                 manual ? L(@"复制到剪贴板（结构化 Markdown）",
                            @"Copy to Clipboard (Structured Markdown)")
                        : L(@"在原对话中接收一批批注", @"Receive One Batch in Live Chat"),
-                NSMakeRect(pad, 132, W - pad * 2, 24), 16, YES);
-        caption(v,
+                NSMakeRect(20, 20, W - pad * 2 - 40, 22), 15, YES);
+        caption(infoCard,
                 manual ? L(@"发送时复制含截图路径、元素路径与 OCR 的 Markdown，直接粘贴到任意 AI 即可。",
                            @"Copies self-contained Markdown with crop paths, element breadcrumbs & OCR.")
                        : L(@"此连接仅在对方等待期间有效，超时后请在原对话重新执行 listen。",
                            @"Active only while the chat listener is waiting. Run listen again after timeout."),
-                NSMakeRect(pad, 166, W - pad * 2, 22), 13, NO);
-        if ([agent[@"mode"] length])
-            caption(v, agent[@"mode"], NSMakeRect(pad, 198, W - pad * 2, 20), 12.5, NO);
+                NSMakeRect(20, 52, W - pad * 2 - 40, 20), 13, NO);
+        if ([agent[@"mode"] length]) {
+            pillBadge(infoCard, agent[@"mode"], NSMakeRect(20, 84, 240, 22), arAgentTint(key),
+                      [arAgentTint(key) colorWithAlphaComponent:0.12]);
+        }
         self.connect.enabled = YES;
         return;
     }
     CGFloat rightX = W - pad;
     if (![key isEqual:@"t3"]) {
-        rightX -= 92;
-        control(v, L(@"新对话…", @"New Chat…"), NSMakeRect(rightX, 22, 92, 28), self,
-                @selector(newClientSession:));
+        rightX -= 98;
+        actionBtn(v, L(@"新对话", @"New Chat"), NSMakeRect(rightX, 31, 98, 28), self,
+                  @selector(newClientSession:), ARBtnSecondary, @"plus");
     }
     if ([key isEqual:@"gemini"]) {
-        rightX -= 104;
-        control(v, L(@"指定会话…", @"Session ID…"), NSMakeRect(rightX, 22, 96, 28), self,
-                @selector(geminiSession:));
+        rightX -= 108;
+        actionBtn(v, L(@"指定会话", @"Session ID"), NSMakeRect(rightX, 31, 100, 28), self,
+                  @selector(geminiSession:), ARBtnSecondary, @"number");
     }
     if ([@[ @"claude", @"codex", @"cursor", @"gemini" ] containsObject:key]) {
         BOOL connected = [self.integrations[key] boolValue];
         NSString *btnTxt = self.integratingAgent
                                ? L(@"处理中…", @"Working…")
-                               : (connected ? L(@"断开 MCP", @"Disconnect MCP")
-                                            : L(@"一键接入 MCP", @"Connect MCP"));
+                               : (connected ? L(@"断开 MCP", @"Disconnect")
+                                            : L(@"接入 MCP", @"Connect MCP"));
         CGFloat mw = arUseEnglish() ? 116 : 104;
         rightX -= (mw + 8);
-        NSButton *mcpBtn = control(v, btnTxt, NSMakeRect(rightX, 22, mw, 28), self,
-                                   @selector(toggleAgentIntegration:));
+        ARActionButton *mcpBtn =
+            actionBtn(v, btnTxt, NSMakeRect(rightX, 31, mw, 28), self,
+                      @selector(toggleAgentIntegration:),
+                      connected ? ARBtnSecondary : ARBtnTint,
+                      connected ? @"link.badge.minus" : @"link.badge.plus");
         mcpBtn.enabled = !self.integratingAgent;
-        if (!connected)
-            mcpBtn.bezelColor = NSColor.controlAccentColor;
         CGFloat bw2 = arUseEnglish() ? 78 : 74;
         rightX -= (bw2 + 8);
-        pillBadge(v, connected ? L(@"MCP 已接入", @"MCP Ready") : L(@"未接入 MCP", @"No MCP"),
-                  NSMakeRect(rightX, 26, bw2, 20),
+        pillBadge(v, connected ? L(@"MCP 已接入", @"MCP Ready") : L(@"未接入", @"No MCP"),
+                  NSMakeRect(rightX, 35, bw2, 20),
                   connected ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-                  connected ? [NSColor.systemGreenColor colorWithAlphaComponent:0.15]
-                            : [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20]);
+                  connected ? [NSColor.systemGreenColor colorWithAlphaComponent:0.14]
+                            : arSubtleSurface());
     }
 
-    CGFloat folderW = 136;
+    CGFloat folderW = 138;
     self.search =
-        [[NSSearchField alloc] initWithFrame:NSMakeRect(pad, 88, W - pad * 2 - folderW - 10, 26)];
-    self.search.placeholderString = @"搜索对话、项目、分支或编号";
+        [[NSSearchField alloc] initWithFrame:NSMakeRect(pad, 86, W - pad * 2 - folderW - 10, 28)];
+    self.search.placeholderString =
+        L(@"搜索对话、项目、分支或编号", @"Search chats, projects, branches, or IDs");
     self.search.stringValue = searchText ?: @"";
     self.search.delegate = self;
     [v addSubview:self.search];
-    self.folderButton = control(
+    self.folderButton = actionBtn(
         v,
-        self.folder ? [@"清除 · " stringByAppendingString:self.folder.lastPathComponent]
-                    : @"选择项目…",
-        NSMakeRect(W - pad - folderW, 87, folderW, 28), self, @selector(filterFolder:));
-    self.folderButton.toolTip = self.folder ?: @"按项目筛选";
+        self.folder ? [L(@"清除 · ", @"Clear · ") stringByAppendingString:self.folder.lastPathComponent]
+                    : L(@"筛选项目", @"Project"),
+        NSMakeRect(W - pad - folderW, 86, folderW, 28), self, @selector(filterFolder:),
+        ARBtnSecondary, @"folder");
+    self.folderButton.toolTip = self.folder ?: L(@"按项目筛选", @"Filter by project folder");
 
     CGFloat listTop = 128;
     CGFloat listH = MAX(140, footY - listTop - 12);
@@ -383,20 +419,23 @@
         if (q.length && ![text localizedCaseInsensitiveContainsString:q])
             continue;
         BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 62, rowW, 58), self, @selector(selectSession:),
-                             tag, [self.chosen isEqual:item], item[@"title"]);
+        BOOL chosenRow = [self.chosen isEqual:item];
+        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 68, rowW, 60), self, @selector(selectSession:),
+                             tag, chosenRow, item[@"title"]);
+        r.cardStyle = YES;
         r.doubleAction = @selector(bindClient:);
 
         NSString *timeStr = relativeTimeText([item[@"updated_at"] doubleValue]);
-        CGFloat rightReserve = active ? 76 : (timeStr.length ? 92 : 14);
-        caption(r, item[@"title"] ?: @"未命名", NSMakeRect(12, 8, rowW - rightReserve - 16, 20), 13.5,
-                YES);
+        CGFloat rightReserve = active ? 80 : (timeStr.length ? 94 : 16);
+        caption(r, item[@"title"] ?: L(@"未命名", @"Untitled"),
+                NSMakeRect(14, 9, rowW - rightReserve - 18, 20), 13.5, YES);
 
         if (active) {
-            pillBadge(r, @"使用中", NSMakeRect(rowW - 66, 9, 54, 19), NSColor.systemGreenColor,
+            pillBadge(r, L(@"使用中", @"Active"), NSMakeRect(rowW - 68, 10, 56, 19),
+                      NSColor.systemGreenColor,
                       [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
         } else if (timeStr.length) {
-            NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rowW - 92, 10, 80, 16), 11.5, NO);
+            NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rowW - 94, 11, 80, 16), 11.5, NO);
             tLbl.alignment = NSTextAlignmentRight;
         }
 
@@ -410,21 +449,21 @@
             NSString *provTag = provider.length ? [NSString stringWithFormat:@"T3 · %@", provider] : @"T3 Code";
             [subParts addObject:provTag];
             if ([item[@"settled"] boolValue])
-                [subParts addObject:@"已结束"];
+                [subParts addObject:L(@"已结束", @"Settled")];
         }
         if (branch.length)
-            [subParts addObject:[NSString stringWithFormat:@"[%@]", branch]];
+            [subParts addObject:[NSString stringWithFormat:@"git:%@", branch]];
         if ([route isEqual:@"agy"]) {
-            [subParts addObject:@"独立 agy · 发送前选目录"];
+            [subParts addObject:L(@"独立 agy · 发送前选目录", @"Standalone agy")];
         } else if (rawProj.length) {
             [subParts addObject:[rawProj stringByAbbreviatingWithTildeInPath]];
         }
-        caption(r, [subParts componentsJoinedByString:@" · "], NSMakeRect(12, 32, rowW - 24, 17),
+        caption(r, [subParts componentsJoinedByString:@" · "], NSMakeRect(14, 34, rowW - 28, 17),
                 11.5, NO);
         r.toolTip = text;
         n++;
     }
-    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 62));
+    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 68));
     if (!self.chosen)
         [self updateSessionNoticeWithMatchCount:n];
     if (!n)
@@ -670,13 +709,8 @@
             cy += 22;
         cy += 8;
 
-        NSView *card = [[ARStack alloc] initWithFrame:NSMakeRect(0, y, cardW, cy)];
-        card.wantsLayer = YES;
-        card.layer.cornerRadius = 10;
-        card.layer.borderWidth = 1.0;
-        card.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
-        card.layer.backgroundColor =
-            [NSColor.controlBackgroundColor colorWithAlphaComponent:0.55].CGColor;
+        ARCardView *card = [[ARCardView alloc] initWithFrame:NSMakeRect(0, y, cardW, cy)];
+        card.cornerRadius = 12;
 
         CGFloat innerY = 12;
         NSString *kindBadge =
@@ -685,41 +719,44 @@
                                              (long)num, (long)MAX(1, (durMs + 500) / 1000)]
                 : [NSString stringWithFormat:L(@"#%ld 截图批注", @"#%ld Screenshot"), (long)num];
         ARPillView *kb = pillBadge(
-            card, kindBadge, NSMakeRect(12, innerY + 2, isRec ? 116 : 92, 20),
-            isRec ? NSColor.systemRedColor : NSColor.controlAccentColor,
-            [(isRec ? NSColor.systemRedColor : NSColor.controlAccentColor)
-                colorWithAlphaComponent:0.14]);
+            card, kindBadge, NSMakeRect(14, innerY + 2, isRec ? 116 : 92, 20),
+            isRec ? NSColor.systemRedColor : arAccentBlue(),
+            [(isRec ? NSColor.systemRedColor : arAccentBlue())
+                colorWithAlphaComponent:0.13]);
         CGFloat ctxX = NSMaxX(kb.frame) + 10;
-        CGFloat rightBtnX = cardW - 12;
+        CGFloat rightBtnX = cardW - 14;
 
         if (isRec && videoPath.length &&
             [NSFileManager.defaultManager isReadableFileAtPath:videoPath]) {
-            NSButton *rev = control(card, L(@"访达", @"Finder"),
-                                    NSMakeRect(rightBtnX - 58, innerY - 1, 58, 24), self,
-                                    @selector(revealHistoryFile:));
-            rev.controlSize = NSControlSizeSmall;
+            ARActionButton *rev =
+                actionBtn(card, L(@"访达", @"Finder"),
+                          NSMakeRect(rightBtnX - 66, innerY - 1, 66, 24), self,
+                          @selector(revealHistoryFile:), ARBtnSubtle, @"folder");
+            rev.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
             rev.identifier = videoPath;
-            rightBtnX -= 64;
-            NSButton *play = control(card, L(@"▶ 播放视频", @"▶ Play Video"),
-                                     NSMakeRect(rightBtnX - 94, innerY - 1, 94, 24), self,
-                                     @selector(openHistoryFile:));
-            play.controlSize = NSControlSizeSmall;
-            play.bezelColor = NSColor.controlAccentColor;
+            rightBtnX -= 72;
+            ARActionButton *play =
+                actionBtn(card, L(@"播放视频", @"Play Video"),
+                          NSMakeRect(rightBtnX - 96, innerY - 1, 96, 24), self,
+                          @selector(openHistoryFile:), ARBtnPrimary, @"play.fill");
+            play.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
             play.identifier = videoPath;
-            rightBtnX -= 100;
+            rightBtnX -= 102;
         } else if (hasCropImg) {
-            NSButton *rev = control(card, L(@"访达", @"Finder"),
-                                    NSMakeRect(rightBtnX - 58, innerY - 1, 58, 24), self,
-                                    @selector(revealHistoryFile:));
-            rev.controlSize = NSControlSizeSmall;
+            ARActionButton *rev =
+                actionBtn(card, L(@"访达", @"Finder"),
+                          NSMakeRect(rightBtnX - 66, innerY - 1, 66, 24), self,
+                          @selector(revealHistoryFile:), ARBtnSubtle, @"folder");
+            rev.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
             rev.identifier = cropPath;
-            rightBtnX -= 64;
-            NSButton *openImg = control(card, L(@"查看大图", @"Open Image"),
-                                        NSMakeRect(rightBtnX - 86, innerY - 1, 86, 24), self,
-                                        @selector(openHistoryFile:));
-            openImg.controlSize = NSControlSizeSmall;
+            rightBtnX -= 72;
+            ARActionButton *openImg =
+                actionBtn(card, L(@"查看大图", @"Open"),
+                          NSMakeRect(rightBtnX - 88, innerY - 1, 88, 24), self,
+                          @selector(openHistoryFile:), ARBtnSecondary, @"arrow.up.left.and.arrow.down.right");
+            openImg.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
             openImg.identifier = cropPath;
-            rightBtnX -= 92;
+            rightBtnX -= 94;
         }
         if (ctx.length && rightBtnX > ctxX + 40) {
             caption(card, ctx, NSMakeRect(ctxX, innerY + 3, rightBtnX - ctxX - 6, 18), 11.5, NO);
@@ -817,43 +854,47 @@
     NSView *v = self.detail;
     CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
     v.subviews = @[];
-    caption(v, L(@"最近发送", @"History"), NSMakeRect(pad, 20, 260, 30), 22, YES);
+    iconBadge(v, @"clock.arrow.circlepath", arAccentBlue(), NSMakeRect(pad, 30, 32, 32));
+    NSTextField *hTitle =
+        caption(v, L(@"最近发送", @"History"), NSMakeRect(pad + 42, 26, 260, 26), 20, YES);
+    hTitle.font = [NSFont systemFontOfSize:20 weight:NSFontWeightBold];
     caption(v,
             L(@"点击任意记录查看全部截图、录屏与批注详情，或直接复制 Markdown",
               @"Click any batch to view all screenshots, recordings & notes, or copy Markdown"),
-            NSMakeRect(pad, 54, W - pad * 2 - 90, 19), 12.5, NO);
-    control(v, L(@"刷新", @"Refresh"), NSMakeRect(W - pad - 76, 22, 76, 28), self,
-            @selector(showHistory:));
+            NSMakeRect(pad + 42, 52, W - pad * 2 - 140, 17), 12, NO);
+    actionBtn(v, L(@"刷新", @"Refresh"), NSMakeRect(W - pad - 82, 31, 82, 28), self,
+              @selector(showHistory:), ARBtnSecondary, @"arrow.clockwise");
 
-    CGFloat listH = MAX(140, H - 104);
+    CGFloat listH = MAX(140, H - 108);
     NSScrollView *list = scroller(v, NSMakeRect(pad, 88, W - pad * 2, listH));
     NSView *doc = list.documentView;
     CGFloat rowW = W - pad * 2 - 4;
     NSInteger n = 0;
     for (NSDictionary *item in self.historyItems) {
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 76, rowW, 70), self,
+        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 82, rowW, 74), self,
                              @selector(openHistoryDetail:), n, NO, item[@"name"]);
+        r.cardStyle = YES;
         NSString *thumbPath = item[@"thumb_path"] ?: @"";
         BOOL hasThumb = thumbPath.length &&
                         [NSFileManager.defaultManager isReadableFileAtPath:thumbPath];
-        CGFloat textX = 12;
+        CGFloat textX = 14;
         if (hasThumb) {
-            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 10, 74, 50)];
+            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 11, 78, 52)];
             iv.image = [[NSImage alloc] initWithContentsOfFile:thumbPath];
             iv.imageScaling = NSImageScaleProportionallyUpOrDown;
             iv.wantsLayer = YES;
-            iv.layer.cornerRadius = 6;
+            iv.layer.cornerRadius = 7;
             iv.layer.masksToBounds = YES;
-            iv.layer.borderWidth = 0.6;
-            iv.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
+            iv.layer.borderWidth = 0.8;
+            iv.layer.borderColor = arCardBorder().CGColor;
             [r addSubview:iv];
-            textX = 94;
+            textX = 102;
         }
 
         NSString *title = item[@"preview"];
         if (!title.length)
             title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
-        caption(r, title, NSMakeRect(textX, 11, rowW - textX - 186, 20), 13.5, YES);
+        caption(r, title, NSMakeRect(textX, 13, rowW - textX - 196, 20), 13.5, YES);
 
         NSString *statusLabel = L(@"已记录", @"Saved");
         NSColor *statusColor = NSColor.secondaryLabelColor;
@@ -862,7 +903,7 @@
             statusColor = NSColor.systemGreenColor;
         } else if ([item[@"delivery"] isEqual:@"sent"] || [item[@"delivery"] isEqual:@"launched"]) {
             statusLabel = L(@"已送达", @"Sent");
-            statusColor = NSColor.systemBlueColor;
+            statusColor = arAccentBlue();
         } else if ([item[@"delivery"] isEqual:@"local"]) {
             statusLabel = L(@"已复制", @"Copied");
             statusColor = NSColor.secondaryLabelColor;
@@ -870,13 +911,20 @@
             statusLabel = L(@"待确认", @"Pending");
             statusColor = NSColor.systemOrangeColor;
         }
-        pillBadge(r, statusLabel, NSMakeRect(rowW - 172, 25, 58, 20), statusColor,
-                  [statusColor colorWithAlphaComponent:0.14]);
-        NSButton *cpBtn = control(r, L(@"复制 MD", @"Copy MD"),
-                                  NSMakeRect(rowW - 106, 22, 94, 26), self,
-                                  @selector(copyHistoryRow:));
+        pillBadge(r, statusLabel, NSMakeRect(rowW - 196, 27, 58, 20), statusColor,
+                  [statusColor colorWithAlphaComponent:0.13]);
+        ARActionButton *cpBtn =
+            actionBtn(r, L(@"复制 MD", @"Copy MD"), NSMakeRect(rowW - 130, 24, 96, 26), self,
+                      @selector(copyHistoryRow:), ARBtnSecondary, @"doc.on.doc");
+        cpBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         cpBtn.tag = n;
         cpBtn.identifier = @"copyBtn";
+        NSImageView *chev = [NSImageView
+            imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right"
+                                         accessibilityDescription:nil]];
+        chev.frame = NSMakeRect(rowW - 24, 30, 12, 14);
+        chev.contentTintColor = NSColor.tertiaryLabelColor;
+        [r addSubview:chev];
 
         NSMutableArray *meta = [NSMutableArray array];
         if ([item[@"agent"] length])
@@ -893,15 +941,26 @@
         if ([item[@"delivery_error"] length])
             r.toolTip = item[@"delivery_error"];
         caption(r, [meta componentsJoinedByString:@" · "],
-                NSMakeRect(textX, 38, rowW - textX - 188, 17), 11.5, NO);
+                NSMakeRect(textX, 41, rowW - textX - 196, 17), 11.5, NO);
         n++;
     }
-    doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, n * 76));
-    if (!n)
-        caption(doc,
-                L(@"还没有发送过批注，按 ⌥⇧A 开始第一次桌面批注吧。",
-                  @"No annotations sent yet. Press ⌥⇧A anywhere to start."),
-                NSMakeRect(12, 36, rowW - 24, 24), 13.5, NO);
+    doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, n * 82));
+    if (!n) {
+        ARCardView *empty = cardBox(doc, NSMakeRect(0, 12, rowW, 136));
+        iconBadge(empty, @"viewfinder.circle.fill", arAccentBlue(),
+                  NSMakeRect(floor((rowW - 36) * 0.5), 24, 36, 36));
+        NSTextField *et = caption(
+            empty,
+            L(@"还没有发送过批注", @"No annotations sent yet"),
+            NSMakeRect(20, 70, rowW - 40, 20), 14, YES);
+        et.alignment = NSTextAlignmentCenter;
+        NSTextField *es = caption(
+            empty,
+            L(@"在任意窗口按下 ⌥⇧A 点选或框选，即可将视觉修改意见发给 AI。",
+              @"Press ⌥⇧A in any window to capture, mark up, and send visual feedback."),
+            NSMakeRect(20, 96, rowW - 40, 18), 12.5, NO);
+        es.alignment = NSTextAlignmentCenter;
+    }
 }
 - (void)copyHistoryRow:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
@@ -940,111 +999,127 @@
     NSView *v = self.detail;
     CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
     v.subviews = @[];
-    caption(v, L(@"通用设置", @"General Settings"), NSMakeRect(pad, 20, 420, 30), 22, YES);
+    iconBadge(v, @"gearshape.fill", arAccentBlue(), NSMakeRect(pad, 30, 32, 32));
+    NSTextField *gTitle =
+        caption(v, L(@"通用设置", @"General Settings"), NSMakeRect(pad + 42, 26, 360, 26), 20, YES);
+    gTitle.font = [NSFont systemFontOfSize:20 weight:NSFontWeightBold];
+    caption(v,
+            L(@"悬浮条、系统权限、快捷键、存储清理与版本更新",
+              @"Dock behavior, permissions, shortcuts, storage, and updates"),
+            NSMakeRect(pad + 42, 52, W - pad * 2 - 44, 17), 12, NO);
 
     CGFloat footY = H - 64;
-    NSScrollView *scroll = scroller(v, NSMakeRect(0, 62, W, MAX(120, footY - 64)));
+    NSScrollView *scroll = scroller(v, NSMakeRect(0, 78, W, MAX(120, footY - 82)));
     NSView *body = scroll.documentView;
     CGFloat bw = W - pad * 2;
-    CGFloat y = 8;
+    CGFloat y = 6;
+    CGFloat ip = 16; // inner card horizontal padding
 
-    caption(body, L(@"悬浮条", @"Floating Dock"), NSMakeRect(pad, y, 300, 20), 14, YES);
-    y += 28;
-    NSSwitch *toggle = [[NSSwitch alloc] initWithFrame:NSMakeRect(W - pad - 42, y - 2, 42, 24)];
+    // Card 1: Floating Dock
+    caption(body, L(@"悬浮条", @"FLOATING DOCK"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    NSUInteger hiddenCnt = arHiddenDockApps().count;
+    CGFloat dockH = hiddenCnt > 0 ? 142 : 98;
+    ARCardView *dockCard = cardBox(body, NSMakeRect(pad, y, bw, dockH));
+    NSSwitch *toggle = [[NSSwitch alloc] initWithFrame:NSMakeRect(bw - ip - 42, 13, 42, 24)];
     toggle.state =
         self.dockEnabled && !self.dockDismissed ? NSControlStateValueOn : NSControlStateValueOff;
     toggle.target = self;
     toggle.action = @selector(toggleDockEnabled:);
-    [body addSubview:toggle];
-    caption(body, L(@"自动显示在当前应用上方", @"Auto-show floating dock on active windows"),
-            NSMakeRect(pad, y, 360, 20), 13.5, NO)
+    [dockCard addSubview:toggle];
+    caption(dockCard, L(@"自动显示在当前应用上方", @"Auto-show floating dock on active windows"),
+            NSMakeRect(ip, 15, bw - ip * 2 - 54, 19), 13, NO)
         .textColor = NSColor.labelColor;
-    y += 34;
-    caption(body,
+    hairline(dockCard, ip, 49, bw - ip * 2);
+    caption(dockCard,
             L(@"拖动左侧六个点调整位置 · 右键可按应用屏蔽",
               @"Drag the six dots to move · right-click dock to hide per app"),
-            NSMakeRect(pad, y + 4, 360, 18), 12.5, NO);
-    control(body, L(@"恢复自动定位", @"Reset Position"), NSMakeRect(W - pad - 124, y - 2, 124, 28),
-            self, @selector(resetPlacement:));
-    y += 38;
-    NSUInteger hiddenCnt = arHiddenDockApps().count;
+            NSMakeRect(ip, 64, bw - ip * 2 - 134, 18), 12.5, NO);
+    actionBtn(dockCard, L(@"恢复默认位置", @"Reset Position"),
+              NSMakeRect(bw - ip - 118, 59, 118, 28), self, @selector(resetPlacement:),
+              ARBtnSecondary, @"arrow.counterclockwise");
     if (hiddenCnt > 0) {
-        caption(body,
+        hairline(dockCard, ip, 97, bw - ip * 2);
+        caption(dockCard,
                 [NSString stringWithFormat:L(@"已屏蔽 %lu 个应用的悬浮条",
                                              @"Dock hidden in %lu app(s)"),
                                            (unsigned long)hiddenCnt],
-                NSMakeRect(pad, y + 4, 340, 18), 12.5, NO);
-        control(body, L(@"清除应用屏蔽", @"Clear Hidden Apps"),
-                NSMakeRect(W - pad - 134, y - 2, 134, 28), self, @selector(clearHiddenDockApps:));
-        y += 36;
+                NSMakeRect(ip, 111, bw - ip * 2 - 140, 18), 12.5, NO);
+        actionBtn(dockCard, L(@"清除屏蔽", @"Clear Hidden"),
+                  NSMakeRect(bw - ip - 118, 106, 118, 28), self, @selector(clearHiddenDockApps:),
+                  ARBtnSubtle, @"eye");
     }
+    y += dockH + 18;
 
-    rule(body, pad, y, bw, 1);
-    y += 16;
-    caption(body, L(@"系统权限与签名", @"Permissions & Signing"), NSMakeRect(pad, y, 330, 20), 14,
-            YES);
-    y += 28;
+    // Card 2: Permissions & Signing
+    caption(body, L(@"系统权限与签名", @"PERMISSIONS & SIGNING"), NSMakeRect(pad + 4, y, 280, 16),
+            11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    ARCardView *permCard = cardBox(body, NSMakeRect(pad, y, bw, 148));
     for (int i = 0; i < 2; i++) {
+        CGFloat ry = i * 49;
         BOOL ok = i ? AXIsProcessTrusted() : CGPreflightScreenCaptureAccess();
-        caption(body,
+        caption(permCard,
                 i ? L(@"辅助功能 · 识别元素、层级与窗口", @"Accessibility · Element & URL inspection")
                   : L(@"屏幕录制 · 截图、OCR 与选区录屏", @"Screen Recording · Capture, OCR & video"),
-                NSMakeRect(pad, y, bw - 196, 20), 13.5, NO)
+                NSMakeRect(ip, ry + 15, bw - ip * 2 - 200, 19), 13, NO)
             .textColor = NSColor.labelColor;
         if (ok) {
-            pillBadge(body, L(@"已授权", @"Granted"), NSMakeRect(W - pad - 68, y, 68, 20),
+            pillBadge(permCard, L(@"已授权", @"Granted"), NSMakeRect(bw - ip - 68, ry + 15, 68, 20),
                       NSColor.systemGreenColor,
-                      [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
+                      [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
         } else {
-            pillBadge(body, L(@"未授权", @"Missing"), NSMakeRect(W - pad - 196, y, 62, 20),
-                      NSColor.systemOrangeColor,
-                      [NSColor.systemOrangeColor colorWithAlphaComponent:0.15]);
-            control(body, L(@"打开系统设置", @"Open Settings"),
-                    NSMakeRect(W - pad - 124, y - 4, 124, 28), self,
-                    i ? @selector(access:) : @selector(openScreenSettings:));
+            pillBadge(permCard, L(@"未授权", @"Missing"),
+                      NSMakeRect(bw - ip - 210, ry + 15, 66, 20), NSColor.systemOrangeColor,
+                      [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
+            actionBtn(permCard, L(@"打开系统设置", @"Open Settings"),
+                      NSMakeRect(bw - ip - 136, ry + 11, 136, 28), self,
+                      i ? @selector(access:) : @selector(openScreenSettings:), ARBtnSecondary,
+                      @"arrow.up.forward.square");
         }
-        y += 36;
+        hairline(permCard, ip, ry + 49, bw - ip * 2);
     }
-    caption(body,
+    caption(permCard,
             L(@"本地代码签名 · 更新重编后保留权限",
               @"Code Signing · Keeps TCC permissions across rebuilds"),
-            NSMakeRect(pad, y, bw - 220, 20), 13.5, NO)
+            NSMakeRect(ip, 113, bw - ip * 2 - 220, 19), 13, NO)
         .textColor = NSColor.labelColor;
     if (self.signingStable) {
-        pillBadge(body, L(@"持久化签名", @"Persistent"), NSMakeRect(W - pad - 82, y, 82, 20),
+        pillBadge(permCard, L(@"持久化签名", @"Persistent"), NSMakeRect(bw - ip - 82, 113, 82, 20),
                   NSColor.systemGreenColor,
-                  [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
+                  [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
     } else {
-        pillBadge(body, L(@"临时签名", @"Ad-hoc"), NSMakeRect(W - pad - 208, y, 66, 20),
+        pillBadge(permCard, L(@"临时签名", @"Ad-hoc"), NSMakeRect(bw - ip - 210, 113, 66, 20),
                   NSColor.systemOrangeColor,
-                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.15]);
-        NSButton *sigBtn = control(body,
-                                   self.settingUpSigning ? L(@"配置中…", @"Setting up…")
-                                                         : L(@"开启持久化签名", @"Enable Signing"),
-                                   NSMakeRect(W - pad - 134, y - 4, 134, 28), self,
-                                   @selector(setupSigningNow:));
+                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
+        ARActionButton *sigBtn =
+            actionBtn(permCard,
+                      self.settingUpSigning ? L(@"配置中…", @"Setting up…")
+                                            : L(@"开启持久化签名", @"Enable Signing"),
+                      NSMakeRect(bw - ip - 136, 109, 136, 28), self, @selector(setupSigningNow:),
+                      ARBtnPrimary, @"checkmark.seal.fill");
         sigBtn.enabled = !self.settingUpSigning;
     }
-    y += 38;
+    y += 148 + 18;
 
-    rule(body, pad, y, bw, 1);
-    y += 16;
-    caption(body, L(@"快捷键（点击按钮可自定义）", @"Global Shortcuts (Click to Record)"),
-            NSMakeRect(pad, y, 360, 20), 14, YES);
-    control(body, L(@"恢复默认", @"Reset Defaults"), NSMakeRect(W - pad - 102, y - 4, 102, 26), self,
-            @selector(resetHotkeys:));
-    y += 30;
+    // Card 3: Global Shortcuts
+    caption(body, L(@"快捷键（点击按钮可自定义）", @"GLOBAL SHORTCUTS (CLICK TO RECORD)"),
+            NSMakeRect(pad + 4, y, 360, 16), 11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    ARCardView *hkCard = cardBox(body, NSMakeRect(pad, y, bw, 92));
     uint32_t codeA = kVK_ANSI_A, modsA = optionKey | shiftKey;
     uint32_t codeR = kVK_ANSI_R, modsR = optionKey | shiftKey;
     arLoadHotkey(ARHotkeyAnnotateKey, kVK_ANSI_A, optionKey | shiftKey, &codeA, &modsA);
     arLoadHotkey(ARHotkeyRecordKey, kVK_ANSI_R, optionKey | shiftKey, &codeR, &modsR);
 
     __weak Desk *weakSelf = self;
-    caption(body, L(@"点选 / 框选批注", @"Annotate Screen"), NSMakeRect(pad, y + 3, 120, 20), 13, NO)
-        .textColor = NSColor.labelColor;
+    caption(hkCard, L(@"点选 / 框选", @"Annotate"), NSMakeRect(ip, 17, 92, 19), 13, NO).textColor =
+        NSColor.labelColor;
     ARHotkeyRecorderButton *recA =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(pad + 124, y - 1, 126, 26)];
-    recA.bezelStyle = NSBezelStyleRounded;
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 92, 12, 112, 28)];
     recA.currentKeyCode = codeA;
     recA.currentMods = modsA;
     [recA refreshTitle];
@@ -1057,13 +1132,12 @@
       }
       [weakSelf refreshPermissionMenu];
     };
-    [body addSubview:recA];
+    [hkCard addSubview:recA];
 
-    caption(body, L(@"选区录屏", @"Record Region"), NSMakeRect(pad + 270, y + 3, 96, 20), 13, NO)
-        .textColor = NSColor.labelColor;
+    caption(hkCard, L(@"选区录屏", @"Record"), NSMakeRect(ip + 224, 17, 74, 19), 13, NO).textColor =
+        NSColor.labelColor;
     ARHotkeyRecorderButton *recR =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(pad + 368, y - 1, 126, 26)];
-    recR.bezelStyle = NSBezelStyleRounded;
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 296, 12, 112, 28)];
     recR.currentKeyCode = codeR;
     recR.currentMods = modsR;
     [recR refreshTitle];
@@ -1072,20 +1146,27 @@
       [weakSelf registerGlobalHotkeys];
       [weakSelf refreshPermissionMenu];
     };
-    [body addSubview:recR];
-    y += 34;
-    caption(body,
-            L(@"框选时按 Tab / ↑ 或滚轮扩大到父容器，按 Space 选整窗，按 C 复制取色，Esc 取消。",
-              @"During capture: Tab / ↑ / scroll expands parent, Space snaps window, C copies #HEX, Esc cancels."),
-            NSMakeRect(pad, y, bw, 18), 12, NO);
-    y += 30;
+    [hkCard addSubview:recR];
+    actionBtn(hkCard, L(@"恢复默认", @"Reset"), NSMakeRect(bw - ip - 86, 12, 86, 28), self,
+              @selector(resetHotkeys:), ARBtnSubtle, nil);
+    hairline(hkCard, ip, 52, bw - ip * 2);
+    caption(hkCard,
+            L(@"框选时按 Tab / ↑ 或滚轮扩大到父容器 · Space 选整窗 · C 复制取色 · Esc 取消",
+              @"Capture: Tab / ↑ / scroll expands parent · Space snaps window · C copies #HEX · Esc cancels"),
+            NSMakeRect(ip, 62, bw - ip * 2, 18), 11.5, NO);
+    y += 92 + 18;
 
-    rule(body, pad, y, bw, 1);
-    y += 16;
-    caption(body, L(@"语言与启动", @"Language & Startup"), NSMakeRect(pad, y, 240, 20), 14, YES);
-    y += 28;
-    caption(body, L(@"界面语言 / Language", @"Interface Language"), NSMakeRect(pad, y + 2, 220, 20),
-            13, NO)
+    // Card 4: Language & Startup
+    caption(body, L(@"语言与启动", @"LANGUAGE & STARTUP"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    BOOL hasLoginRow = NO;
+    if (@available(macOS 13.0, *))
+        hasLoginRow = YES;
+    CGFloat langH = hasLoginRow ? 98 : 50;
+    ARCardView *langCard = cardBox(body, NSMakeRect(pad, y, bw, langH));
+    caption(langCard, L(@"界面语言 / Language", @"Interface Language"),
+            NSMakeRect(ip, 15, 220, 19), 13, NO)
         .textColor = NSColor.labelColor;
     NSSegmentedControl *langSeg = [NSSegmentedControl
         segmentedControlWithLabels:@[ L(@"跟随系统", @"Auto"), @"中文", @"English" ]
@@ -1096,15 +1177,15 @@
     NSString *langPref = [NSUserDefaults.standardUserDefaults stringForKey:ARLanguageKey] ?: @"auto";
     langSeg.selectedSegment =
         [langPref isEqualToString:@"zh"] ? 1 : ([langPref isEqualToString:@"en"] ? 2 : 0);
-    langSeg.frame = NSMakeRect(W - pad - 186, y, 186, 22);
-    [body addSubview:langSeg];
-    y += 34;
+    langSeg.frame = NSMakeRect(bw - ip - 188, 14, 188, 22);
+    [langCard addSubview:langSeg];
     if (@available(macOS 13.0, *)) {
+        hairline(langCard, ip, 49, bw - ip * 2);
         BOOL isAppBundle = [NSBundle.mainBundle.bundlePath hasSuffix:@".app"];
-        caption(body, L(@"登录 macOS 时自动启动 AgentReview", @"Launch AgentReview at login"),
-                NSMakeRect(pad, y, 320, 20), 13, NO)
+        caption(langCard, L(@"登录 macOS 时自动启动 AgentReview", @"Launch AgentReview at login"),
+                NSMakeRect(ip, 64, 340, 19), 13, NO)
             .textColor = NSColor.labelColor;
-        NSSwitch *loginSw = [[NSSwitch alloc] initWithFrame:NSMakeRect(W - pad - 42, y - 2, 42, 24)];
+        NSSwitch *loginSw = [[NSSwitch alloc] initWithFrame:NSMakeRect(bw - ip - 42, 62, 42, 24)];
         loginSw.enabled = isAppBundle;
         loginSw.toolTip = isAppBundle ? L(@"开机自动启动菜单栏客户端", @"Launch menu bar app at login")
                                       : L(@"仅从 .app 包运行时可用", @"Requires .app bundle");
@@ -1113,15 +1194,16 @@
                             : NSControlStateValueOff;
         loginSw.target = self;
         loginSw.action = @selector(toggleLaunchAtLogin:);
-        [body addSubview:loginSw];
-        y += 34;
+        [langCard addSubview:loginSw];
     }
+    y += langH + 18;
 
-    rule(body, pad, y, bw, 1);
-    y += 16;
-    caption(body, L(@"存储与自动清理", @"Storage & Auto-Cleanup"), NSMakeRect(pad, y, 260, 20), 14,
-            YES);
-    y += 28;
+    // Card 5: Storage & Auto-Cleanup
+    caption(body, L(@"存储与自动清理", @"STORAGE & AUTO-CLEANUP"), NSMakeRect(pad + 4, y, 260, 16),
+            11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    ARCardView *stoCard = cardBox(body, NSMakeRect(pad, y, bw, 98));
     NSString *usedStr = self.storageStats[@"formatted_size"] ?: @"--";
     NSInteger recCnt = [self.storageStats[@"review_count"] integerValue];
     NSInteger retDays =
@@ -1130,22 +1212,22 @@
     NSString *storageLine = [NSString
         stringWithFormat:L(@"本地缓存：%@ · %ld 条历史记录", @"Local storage: %@ · %ld record(s)"),
                          usedStr, (long)recCnt];
-    caption(body, storageLine, NSMakeRect(pad, y + 2, bw - 210, 20), 13, NO).textColor =
+    caption(stoCard, storageLine, NSMakeRect(ip, 15, bw - ip * 2 - 208, 19), 13, NO).textColor =
         NSColor.labelColor;
-    NSButton *clearAllBtn = control(body, L(@"清空全部", @"Clear All"),
-                                    NSMakeRect(W - pad - 84, y - 2, 84, 26), self,
-                                    @selector(clearAllHistoryNow:));
+    ARActionButton *clearAllBtn =
+        actionBtn(stoCard, L(@"清空全部", @"Clear All"), NSMakeRect(bw - ip - 86, 11, 86, 26), self,
+                  @selector(clearAllHistoryNow:), ARBtnDanger, @"trash");
     clearAllBtn.enabled = !self.pruningStorage && recCnt > 0;
-    NSButton *pruneBtn = control(body,
-                                 self.pruningStorage ? L(@"清理中…", @"Cleaning…")
-                                                     : L(@"立即清理", @"Clean Expired"),
-                                 NSMakeRect(W - pad - 186, y - 2, 96, 26), self,
-                                 @selector(pruneExpiredNow:));
+    ARActionButton *pruneBtn =
+        actionBtn(stoCard,
+                  self.pruningStorage ? L(@"清理中…", @"Cleaning…")
+                                      : L(@"立即清理", @"Clean Expired"),
+                  NSMakeRect(bw - ip - 190, 11, 98, 26), self, @selector(pruneExpiredNow:),
+                  ARBtnSecondary, @"sparkles");
     pruneBtn.enabled = !self.pruningStorage;
-    y += 34;
-
-    caption(body, L(@"自动清理过时记录", @"Auto-delete expired after"),
-            NSMakeRect(pad, y + 2, 190, 20), 13, NO)
+    hairline(stoCard, ip, 49, bw - ip * 2);
+    caption(stoCard, L(@"自动清理过时记录", @"Auto-delete expired after"),
+            NSMakeRect(ip, 64, 190, 19), 13, NO)
         .textColor = NSColor.labelColor;
     NSArray<NSString *> *retLabels = arUseEnglish()
                                          ? @[ @"7d", @"14d", @"30d", @"90d", @"Never" ]
@@ -1157,7 +1239,7 @@
                             action:@selector(retentionChanged:)];
     retSeg.controlSize = NSControlSizeSmall;
     retSeg.enabled = !self.pruningStorage;
-    NSInteger retIdx = 2; // 30d default
+    NSInteger retIdx = 2;
     if (retDays == 7)
         retIdx = 0;
     else if (retDays == 14)
@@ -1169,14 +1251,15 @@
     else if (retDays == 0)
         retIdx = 4;
     retSeg.selectedSegment = retIdx;
-    retSeg.frame = NSMakeRect(W - pad - 244, y, 244, 22);
-    [body addSubview:retSeg];
-    y += 34;
+    retSeg.frame = NSMakeRect(bw - ip - 244, 63, 244, 22);
+    [stoCard addSubview:retSeg];
+    y += 98 + 18;
 
-    rule(body, pad, y, bw, 1);
-    y += 16;
-    caption(body, L(@"版本与更新", @"Version & Updates"), NSMakeRect(pad, y, 240, 20), 14, YES);
-    y += 28;
+    // Card 6: Version & Updates
+    caption(body, L(@"版本与更新", @"VERSION & UPDATES"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
+        .textColor = NSColor.tertiaryLabelColor;
+    y += 22;
+    ARCardView *updCard = cardBox(body, NSMakeRect(pad, y, bw, 88));
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
@@ -1186,53 +1269,49 @@
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
     NSString *updErr = self.updateInfo[@"error"] ?: @"";
     NSString *verLine = [NSString stringWithFormat:L(@"当前版本 v%@", @"Version v%@"), curVer];
-    caption(body, verLine, NSMakeRect(pad, y + 1, 138, 20), 13.5, NO).textColor =
-        NSColor.labelColor;
+    caption(updCard, verLine, NSMakeRect(ip, 15, 134, 19), 13, YES).textColor = NSColor.labelColor;
     if (self.updatingApp) {
-        pillBadge(body, L(@"正在更新…", @"Updating…"), NSMakeRect(pad + 142, y + 1, 78, 20),
-                  NSColor.controlAccentColor,
-                  [NSColor.controlAccentColor colorWithAlphaComponent:0.15]);
+        pillBadge(updCard, L(@"正在更新…", @"Updating…"), NSMakeRect(ip + 136, 15, 78, 20),
+                  arAccentBlue(), [arAccentBlue() colorWithAlphaComponent:0.15]);
     } else if (self.checkingUpdate) {
-        pillBadge(body, L(@"检查中…", @"Checking…"), NSMakeRect(pad + 142, y + 1, 74, 20),
-                  NSColor.secondaryLabelColor,
-                  [NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20]);
+        pillBadge(updCard, L(@"检查中…", @"Checking…"), NSMakeRect(ip + 136, 15, 74, 20),
+                  NSColor.secondaryLabelColor, arSubtleSurface());
     } else if (hasUpd && latestVer.length) {
         NSString *badgeTxt = [NSString stringWithFormat:L(@"新版本 v%@", @"New v%@"), latestVer];
-        pillBadge(body, badgeTxt, NSMakeRect(pad + 142, y + 1, 96, 20),
-                  NSColor.controlAccentColor,
-                  [NSColor.controlAccentColor colorWithAlphaComponent:0.16]);
+        pillBadge(updCard, badgeTxt, NSMakeRect(ip + 136, 15, 96, 20), arAccentBlue(),
+                  [arAccentBlue() colorWithAlphaComponent:0.16]);
     } else if (updErr.length) {
-        pillBadge(body, L(@"检查失败", @"Check Failed"), NSMakeRect(pad + 142, y + 1, 82, 20),
+        pillBadge(updCard, L(@"检查失败", @"Check Failed"), NSMakeRect(ip + 136, 15, 82, 20),
                   NSColor.systemOrangeColor,
-                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.15]);
+                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
     } else if (self.updateInfo) {
-        pillBadge(body, L(@"已是最新", @"Up to Date"), NSMakeRect(pad + 142, y + 1, 74, 20),
+        pillBadge(updCard, L(@"已是最新", @"Up to Date"), NSMakeRect(ip + 136, 15, 74, 20),
                   NSColor.systemGreenColor,
-                  [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
+                  [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
     }
-    CGFloat rx = W - pad;
+    CGFloat rx = bw - ip;
     if (hasUpd) {
-        NSButton *actBtn = control(body,
-                                   canAuto ? L(@"立即更新", @"Update Now")
-                                           : L(@"打开发布页", @"Open Release"),
-                                   NSMakeRect(rx - 98, y - 3, 98, 28), self,
-                                   canAuto ? @selector(performUpdate:) : @selector(openReleasePage:));
-        actBtn.bezelColor = NSColor.controlAccentColor;
+        ARActionButton *actBtn =
+            actionBtn(updCard,
+                      canAuto ? L(@"立即更新", @"Update Now") : L(@"发布页", @"Open Release"),
+                      NSMakeRect(rx - 102, 11, 102, 26), self,
+                      canAuto ? @selector(performUpdate:) : @selector(openReleasePage:),
+                      ARBtnPrimary, @"arrow.down.circle.fill");
         actBtn.enabled = !self.updatingApp && !self.checkingUpdate;
-        rx -= 106;
+        rx -= 108;
         if (canAuto) {
-            NSButton *relBtn = control(body, L(@"发布页", @"Notes"),
-                                       NSMakeRect(rx - 68, y - 3, 68, 28), self,
-                                       @selector(openReleasePage:));
+            ARActionButton *relBtn =
+                actionBtn(updCard, L(@"日志", @"Notes"), NSMakeRect(rx - 62, 11, 62, 26), self,
+                          @selector(openReleasePage:), ARBtnSubtle, nil);
             relBtn.enabled = !self.updatingApp;
-            rx -= 76;
+            rx -= 68;
         }
     }
-    NSButton *chkBtn = control(body, L(@"检查更新", @"Check Updates"),
-                               NSMakeRect(rx - 96, y - 3, 96, 28), self,
-                               @selector(checkUpdateNow:));
+    ARActionButton *chkBtn =
+        actionBtn(updCard, L(@"检查更新", @"Check Updates"), NSMakeRect(rx - 98, 11, 98, 26), self,
+                  @selector(checkUpdateNow:), ARBtnSecondary, @"arrow.clockwise");
     chkBtn.enabled = !self.checkingUpdate && !self.updatingApp;
-    y += 32;
+    hairline(updCard, ip, 49, bw - ip * 2);
     NSString *updHint =
         L(@"从 GitHub Releases 检测新版本，支持原地自动更新与重启。",
           @"Checks GitHub Releases with zero-rate-limit fallback and in-place upgrade.");
@@ -1250,19 +1329,23 @@
                                @"v%@ is ready. Click Update Now to upgrade and relaunch."),
                              latestVer];
     }
-    caption(body, updHint, NSMakeRect(pad, y, bw, 18), 12, NO);
-    y += 28;
-    body.frame = NSMakeRect(0, 0, W, MAX(scroll.bounds.size.height, y + 10));
+    caption(updCard, updHint, NSMakeRect(ip, 59, bw - ip * 2, 18), 11.5, NO);
+    y += 88 + 20;
+    body.frame = NSMakeRect(0, 0, W, MAX(scroll.bounds.size.height, y));
 
-    rule(v, 0, footY, W, 1);
+    NSView *footBar = [[ARStack alloc] initWithFrame:NSMakeRect(0, footY, W, 64)];
+    footBar.wantsLayer = YES;
+    footBar.layer.backgroundColor = arCardBg().CGColor;
+    [v addSubview:footBar];
+    hairline(footBar, 0, 0, W);
     NSString *envInfo = [NSString
         stringWithFormat:L(@"FFmpeg: %@ · 更改系统权限后可能需要重启",
                            @"FFmpeg: %@ · Relaunch after changing macOS permissions"),
                          self.hasFfmpeg ? L(@"已就绪", @"Ready")
                                         : L(@"未安装（录屏将保存为 .mov）", @"Not installed")];
-    caption(v, envInfo, NSMakeRect(pad, footY + 21, bw - 134, 20), 12.5, NO);
-    control(v, L(@"重启应用", @"Relaunch"), NSMakeRect(W - pad - 118, footY + 16, 118, 30), self,
-            @selector(relaunch:));
+    caption(footBar, envInfo, NSMakeRect(pad, 22, bw - 134, 20), 12.5, NO);
+    actionBtn(footBar, L(@"重启应用", @"Relaunch"), NSMakeRect(W - pad - 116, 16, 116, 30), self,
+              @selector(relaunch:), ARBtnSecondary, @"arrow.triangle.2.circlepath");
 }
 - (void)toggleLaunchAtLogin:(NSSwitch *)sw {
     if (@available(macOS 13.0, *)) {
