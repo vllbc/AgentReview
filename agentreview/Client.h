@@ -46,22 +46,25 @@ static void arLoadThumbAsync(NSString *path, CGFloat maxPx, void (^apply)(NSImag
     });
 }
 
+static BOOL arUseEnglish(void);
+
 static NSString *relativeTimeText(double ts) {
     if (ts <= 1000)
         return @"";
     double diff = [[NSDate date] timeIntervalSince1970] - ts;
     if (diff < 0)
         diff = 0;
+    BOOL en = arUseEnglish();
     if (diff < 60)
-        return @"刚刚";
+        return en ? @"Just now" : @"刚刚";
     if (diff < 3600)
-        return [NSString stringWithFormat:@"%d 分钟前", (int)(diff / 60)];
+        return [NSString stringWithFormat:en ? @"%dm ago" : @"%d 分钟前", (int)(diff / 60)];
     if (diff < 86400)
-        return [NSString stringWithFormat:@"%d 小时前", (int)(diff / 3600)];
+        return [NSString stringWithFormat:en ? @"%dh ago" : @"%d 小时前", (int)(diff / 3600)];
     if (diff < 172800)
-        return @"昨天";
+        return en ? @"Yesterday" : @"昨天";
     if (diff < 86400 * 7)
-        return [NSString stringWithFormat:@"%d 天前", (int)(diff / 86400)];
+        return [NSString stringWithFormat:en ? @"%dd ago" : @"%d 天前", (int)(diff / 86400)];
     NSDateFormatter *fmt = [NSDateFormatter new];
     fmt.dateFormat = @"MM-dd";
     return [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]];
@@ -122,7 +125,12 @@ static NSColor *arStageBg(void) {
                           [NSColor colorWithRed:0.063 green:0.067 blue:0.082 alpha:1.0]);
 }
 static NSColor *arAccentBlue(void) {
-    return [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
+    return arDynamicColor([NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
+                          [NSColor colorWithRed:0.376 green:0.647 blue:0.980 alpha:1.0]);
+}
+static NSColor *arBranchIndigo(void) {
+    return arDynamicColor([NSColor colorWithRed:0.310 green:0.275 blue:0.898 alpha:1.0],
+                          [NSColor colorWithRed:0.506 green:0.549 blue:0.973 alpha:1.0]);
 }
 static NSColor *arAccentBlueTop(void) {
     return [NSColor colorWithRed:0.220 green:0.467 blue:0.976 alpha:1.0];
@@ -159,6 +167,53 @@ static NSColor *arAgentTint(NSString *key) {
 @implementation ARStack
 - (BOOL)isFlipped {
     return YES;
+}
+@end
+
+// Live appearance-reactive surface view (never freezes CGColor on macOS Light <-> Dark switches).
+@interface ARDynamicBox : NSView
+@property(strong) NSColor *bgColor;
+@property(strong) NSColor *borderColor;
+@property CGFloat cornerRadius;
+@property CGFloat borderWidth;
+@property BOOL flippedCoords;
+@property BOOL elevatedShadow;
+@end
+@implementation ARDynamicBox
+- (BOOL)isFlipped {
+    return self.flippedCoords;
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect b = (self.borderColor && self.borderWidth > 0)
+                   ? NSInsetRect(self.bounds, self.borderWidth * 0.5, self.borderWidth * 0.5)
+                   : self.bounds;
+    NSBezierPath *path = self.cornerRadius > 0
+                             ? [NSBezierPath bezierPathWithRoundedRect:b
+                                                               xRadius:self.cornerRadius
+                                                               yRadius:self.cornerRadius]
+                             : [NSBezierPath bezierPathWithRect:b];
+    if (self.bgColor) {
+        if (self.elevatedShadow) {
+            [NSGraphicsContext saveGraphicsState];
+            NSShadow *sh = [NSShadow new];
+            sh.shadowBlurRadius = dark ? 4.0 : 5.0;
+            sh.shadowOffset = NSMakeSize(0, -1.0);
+            sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.25 : 0.05];
+            [sh set];
+            [self.bgColor setFill];
+            [path fill];
+            [NSGraphicsContext restoreGraphicsState];
+        } else {
+            [self.bgColor setFill];
+            [path fill];
+        }
+    }
+    if (self.borderColor && self.borderWidth > 0) {
+        [self.borderColor setStroke];
+        path.lineWidth = self.borderWidth;
+        [path stroke];
+    }
 }
 @end
 
@@ -287,6 +342,8 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 @property ARBtnStyle btnStyle;
 @property(copy) NSString *symbolName;
 @property CGFloat cornerRadius;
+@property CGFloat symbolPointSize;
+@property BOOL symbolTrailing;
 @property BOOL hovered;
 @property BOOL activeState;
 @end
@@ -452,8 +509,9 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 
     NSImage *iconImg = nil;
     if (self.symbolName.length) {
+        CGFloat ptSz = self.symbolPointSize > 0 ? self.symbolPointSize : 12.0;
         NSImageSymbolConfiguration *cfg =
-            [NSImageSymbolConfiguration configurationWithPointSize:12.0
+            [NSImageSymbolConfiguration configurationWithPointSize:ptSz
                                                             weight:NSFontWeightMedium];
         NSImage *raw = [[NSImage imageWithSystemSymbolName:self.symbolName
                                   accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
@@ -469,19 +527,36 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
     CGFloat gap = (iconImg && label.length) ? 5.0 : 0.0;
     CGFloat totalW = (iconImg ? iconImg.size.width : 0) + gap + txtSz.width;
     CGFloat x = floor((self.bounds.size.width - totalW) * 0.5);
-    if (iconImg) {
-        CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
-        [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
-                   fromRect:NSZeroRect
-                  operation:NSCompositingOperationSourceOver
-                   fraction:1.0
-             respectFlipped:YES
-                      hints:nil];
-        x += iconImg.size.width + gap;
-    }
-    if (label.length) {
-        CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
-        [label drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
+    if (self.symbolTrailing) {
+        if (label.length) {
+            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
+            [label drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
+            x += txtSz.width + gap;
+        }
+        if (iconImg) {
+            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
+            [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
+                       fromRect:NSZeroRect
+                      operation:NSCompositingOperationSourceOver
+                       fraction:1.0
+                 respectFlipped:YES
+                          hints:nil];
+        }
+    } else {
+        if (iconImg) {
+            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
+            [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
+                       fromRect:NSZeroRect
+                      operation:NSCompositingOperationSourceOver
+                       fraction:1.0
+                 respectFlipped:YES
+                          hints:nil];
+            x += iconImg.size.width + gap;
+        }
+        if (label.length) {
+            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
+            [label drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
+        }
     }
     [NSGraphicsContext restoreGraphicsState];
 }
@@ -555,8 +630,14 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 
 @interface ARClientWindow : NSWindow
 @property(copy) void (^onFocusSearch)(void);
+@property(copy) BOOL (^onKeyNav)(NSEvent *event);
 @end
 @implementation ARClientWindow
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && self.onKeyNav && self.onKeyNav(event))
+        return;
+    [super sendEvent:event];
+}
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
@@ -589,7 +670,6 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 // Bespoke Craft search bar matching the rounded card system with leading icon, ⌘F hint & clear button.
 @interface ARSearchBar : ARStack
 @property(strong) NSTextField *field;
-@property(strong) NSView *shortcutHint;
 @property(strong) NSButton *clearBtn;
 @property BOOL focused;
 @end
@@ -604,7 +684,7 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
                                   accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
         NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(11, floor((h - 16) * 0.5), 16, 16)];
         icon.image = mag;
-        icon.contentTintColor = NSColor.tertiaryLabelColor;
+        icon.contentTintColor = NSColor.secondaryLabelColor;
         [self addSubview:icon];
 
         _field = [[NSTextField alloc] initWithFrame:NSMakeRect(32, floor((h - 19) * 0.5) + 0.5, w - 72, 19)];
@@ -617,19 +697,6 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         _field.usesSingleLineMode = YES;
         [self addSubview:_field];
 
-        NSTextField *hint = [NSTextField labelWithString:@"⌘F"];
-        hint.frame = NSMakeRect(w - 34, floor((h - 18) * 0.5), 25, 18);
-        hint.alignment = NSTextAlignmentCenter;
-        hint.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-        hint.textColor = NSColor.tertiaryLabelColor;
-        hint.wantsLayer = YES;
-        hint.layer.cornerRadius = 4.5;
-        hint.layer.backgroundColor = arSubtleSurface().CGColor;
-        hint.layer.borderWidth = 0.75;
-        hint.layer.borderColor = arCardBorder().CGColor;
-        [self addSubview:hint];
-        _shortcutHint = hint;
-
         NSImage *clr = [[NSImage imageWithSystemSymbolName:@"xmark.circle.fill"
                                   accessibilityDescription:nil]
             imageWithSymbolConfiguration:[NSImageSymbolConfiguration
@@ -639,7 +706,7 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         _clearBtn.bordered = NO;
         _clearBtn.title = @"";
         _clearBtn.image = clr;
-        _clearBtn.contentTintColor = NSColor.tertiaryLabelColor;
+        _clearBtn.contentTintColor = NSColor.secondaryLabelColor;
         _clearBtn.target = self;
         _clearBtn.action = @selector(clearText:);
         _clearBtn.hidden = YES;
@@ -661,7 +728,7 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 - (void)syncAccessories {
     BOOL hasText = self.field.stringValue.length > 0;
     self.clearBtn.hidden = !hasText;
-    self.shortcutHint.hidden = hasText;
+    [self setNeedsDisplay:YES];
 }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self.field];
@@ -687,6 +754,30 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         path.lineWidth = 1.0;
     }
     [path stroke];
+
+    // Draw mathematically centered, live appearance-reactive ⌘F keycap when empty
+    if (!self.field.stringValue.length) {
+        CGFloat kw = 26.0, kh = 18.0;
+        NSRect kr = NSMakeRect(self.bounds.size.width - kw - 9.0,
+                               floor((self.bounds.size.height - kh) * 0.5), kw, kh);
+        NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(kr, 0.4, 0.4)
+                                                           xRadius:4.5
+                                                           yRadius:4.5];
+        [arSubtleSurface() setFill];
+        [kp fill];
+        [arCardBorder() setStroke];
+        kp.lineWidth = 0.75;
+        [kp stroke];
+        NSString *hint = @"⌘F";
+        NSDictionary *hattrs = @{
+            NSFontAttributeName : [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName : [NSColor.secondaryLabelColor colorWithAlphaComponent:0.78],
+        };
+        NSSize hsz = [hint sizeWithAttributes:hattrs];
+        [hint drawAtPoint:NSMakePoint(floor(kr.origin.x + (kr.size.width - hsz.width) * 0.5),
+                                      floor(kr.origin.y + (kr.size.height - hsz.height) * 0.5))
+           withAttributes:hattrs];
+    }
 }
 @end
 
@@ -1078,13 +1169,15 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     }
 }
 - (void)drawRect:(NSRect)dirtyRect {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
     [arStageBg() setFill];
     NSRectFill(self.bounds);
-    // Subtle micro-dot grid for CleanShot X studio canvas depth
-    [[NSColor.labelColor colorWithAlphaComponent:0.06] setFill];
+    // Subtle micro-dot grid (SourceOver blending avoids white pegboard dots in Dark Mode)
+    [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.08 : 0.055] setFill];
     for (CGFloat gx = 12; gx < self.bounds.size.width; gx += 16) {
         for (CGFloat gy = 12; gy < self.bounds.size.height; gy += 16) {
-            NSRectFill(NSMakeRect(gx, gy, 1.2, 1.2));
+            NSRectFillUsingOperation(NSMakeRect(gx, gy, 1.2, 1.2),
+                                     NSCompositingOperationSourceOver);
         }
     }
     if (!self.image)
@@ -1338,9 +1431,8 @@ static ARBadgeIcon *iconBadge(NSView *parent, NSString *symbol, NSColor *tint, N
     return b;
 }
 static NSView *hairline(NSView *parent, CGFloat x, CGFloat y, CGFloat w) {
-    NSView *line = [[NSView alloc] initWithFrame:NSMakeRect(x, y, w, 1)];
-    line.wantsLayer = YES;
-    line.layer.backgroundColor = arHairlineColor().CGColor;
+    ARDynamicBox *line = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(x, y, w, 1)];
+    line.bgColor = arHairlineColor();
     [parent addSubview:line];
     return line;
 }
@@ -1410,6 +1502,69 @@ static void arHideDockForBundleId(NSString *bundleId) {
 }
 static void arClearHiddenDockApps(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:ARDockHiddenAppsKey];
+}
+
+// --- Tactile macOS Haptic Feedback ---
+static void arHaptic(NSHapticFeedbackPattern pattern) {
+    [NSHapticFeedbackManager.defaultPerformer
+        performFeedbackPattern:pattern
+               performanceTime:NSHapticFeedbackPerformanceTimeNow];
+}
+
+// --- Recent Receivers (1-click quick-switch in compose modal & menu bar) ---
+static NSString *const ARRecentReceiversKey = @"AR.recentReceivers.v1";
+static NSArray<NSDictionary *> *arLoadRecentReceivers(void) {
+    NSArray *arr = [NSUserDefaults.standardUserDefaults arrayForKey:ARRecentReceiversKey];
+    return [arr isKindOfClass:NSArray.class] ? arr : @[];
+}
+static void arRecordRecentReceiver(NSString *target, NSString *label, NSString *agent,
+                                   NSString *session, NSString *folder) {
+    if (!target.length || !label.length)
+        return;
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    [list addObject:@{
+        @"target" : target,
+        @"label" : label,
+        @"agent" : agent ?: @"",
+        @"session" : session ?: @"",
+        @"folder" : folder ?: @"",
+    }];
+    for (id item in arLoadRecentReceivers()) {
+        if (![item isKindOfClass:NSDictionary.class])
+            continue;
+        if ([item[@"target"] isEqual:target])
+            continue;
+        [list addObject:item];
+        if (list.count >= 6)
+            break;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:list forKey:ARRecentReceiversKey];
+}
+
+// --- Pinned Favorite Sessions ---
+static NSString *const ARPinnedSessionsKey = @"AR.pinnedSessions.v1";
+static NSArray<NSString *> *arPinnedSessions(void) {
+    NSArray *arr = [NSUserDefaults.standardUserDefaults arrayForKey:ARPinnedSessionsKey];
+    return [arr isKindOfClass:NSArray.class] ? arr : @[];
+}
+static BOOL arIsSessionPinned(NSString *pinKey) {
+    return pinKey.length && [arPinnedSessions() containsObject:pinKey];
+}
+static BOOL arTogglePinnedSession(NSString *pinKey) {
+    if (!pinKey.length)
+        return NO;
+    NSMutableArray<NSString *> *list = [arPinnedSessions() mutableCopy];
+    BOOL pinned = NO;
+    if ([list containsObject:pinKey]) {
+        [list removeObject:pinKey];
+    } else {
+        [list insertObject:pinKey atIndex:0];
+        if (list.count > 24)
+            [list removeLastObject];
+        pinned = YES;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:list forKey:ARPinnedSessionsKey];
+    return pinned;
 }
 
 // --- Customizable global hotkeys ---
@@ -1616,7 +1771,10 @@ static NSArray<NSValue *> *arDetectSecretRects(NSImage *img) {
     dispatch_once(&once, ^{
       NSString *pat =
           @"(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
-          @"AIza[0-9A-Za-z_-]{26,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\\s+[A-Za-z0-9._-]{16,}|"
+          @"AIza[0-9A-Za-z_-]{26,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+          @"eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|"
+          @"(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis)://[^\\s'\"`<>]{6,}|"
+          @"Bearer\\s+[A-Za-z0-9._-]{16,}|"
           @"-----BEGIN [A-Z ]*PRIVATE KEY-----)";
       re = [NSRegularExpression regularExpressionWithPattern:pat options:0 error:nil];
     });

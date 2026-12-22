@@ -295,6 +295,9 @@ def history(limit: int = 30):
                             "element": el.get("element"),
                             "ocr_text": el.get("ocr_text"),
                             "relative_box": el.get("relative_box"),
+                            "size_pt": el.get("size_pt"),
+                            "scale": el.get("scale"),
+                            "appearance": el.get("appearance"),
                             "crop_path": crop_p or None,
                         }
                     )
@@ -416,16 +419,59 @@ def request(data):
         return updater.apply_update(data.get("tag") or None)
     if op == "connect_agent":
         t = str(data.get("target") or "skill")
-        if t not in ("claude", "codex", "cursor", "gemini", "skill", "auto"):
+        if t not in ("claude", "codex", "cursor", "gemini", "windsurf", "opencode", "skill", "auto"):
             raise ValueError(f"不支持的接入目标: {t}")
         res = installer.install(target=t)
         res["integrations"] = installer.integration_status()
         return res
     if op == "disconnect_agent":
         t = str(data.get("target") or "")
-        if t not in ("claude", "codex", "cursor", "gemini", "skill"):
+        if t not in ("claude", "codex", "cursor", "gemini", "windsurf", "opencode", "skill"):
             raise ValueError(f"不支持的解绑目标: {t}")
         return installer.disconnect(target=t)
+    if op == "delete_history":
+        rid = str(data.get("id") or "")
+        res = server.delete_review(rid)
+        invalidate_caches(storage=True)
+        return res
+    if op == "resend_history":
+        rid = str(data.get("id") or "")
+        tid = data.get("target") or None
+        if not tid:
+            raise ValueError("当前未绑定接收者，请先选择目标 Agent 会话")
+        with server.db(True) as con:
+            s = server.get(con, rid)
+            batch = s.get("batch") or s.get("completed")
+            if not batch:
+                raise ValueError("该历史记录没有可重发的批次")
+            s["linked"] = True
+            s["agent"] = agents.label(tid)
+            s["batch"] = batch
+            s["delivery"] = "sending"
+            s.pop("delivery_error", None)
+            server.save(con, s)
+            con.execute(
+                "INSERT OR REPLACE INTO bindings VALUES(?,?,?,?)",
+                (rid, tid, s.get("version", 1), ""),
+            )
+            snapshot_s = dict(s)
+        delivery, err = agents.deliver_with_reason(tid, snapshot_s, batch)
+        with server.db(True) as con:
+            s = server.get(con, rid)
+            s["delivery"] = delivery
+            if err:
+                s["delivery_error"] = err
+            else:
+                s.pop("delivery_error", None)
+            server.save(con, s)
+        out = {
+            "ok": delivery in ("sent", "launched"),
+            "delivery": delivery,
+            "agent": agents.label(tid),
+        }
+        if err:
+            out["delivery_error"] = err
+        return out
     if op == "setup_signing":
         res = desktop.setup_local_signing()
         invalidate_caches(signing=True)

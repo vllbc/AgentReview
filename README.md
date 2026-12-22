@@ -14,6 +14,15 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
+## Why AgentReview?
+
+| | `⌘⇧4` → `⌘V` | Browser-only toolbars (Agentation / Stagewise) | **AgentReview** |
+| :--- | :--- | :--- | :--- |
+| **Works in any app** (logged-in Chrome/Brave, Figma, Keynote, PDF, Xcode, native apps) | Screenshot only | Local dev web apps only | **Yes — OS-level macOS Accessibility + AVFoundation** |
+| **Structured AI context** (element breadcrumbs, pixel size `pt @2x`, Light/Dark, `#HEX`, OCR) | Manual typing | DOM only | **Automatic on every capture** |
+| **Secret protection** (`sk-`, `ghp_`, JWT, DB URLs, private keys) | Easy to leak | Manual | **Vision auto-redact mosaic + automatic text `[REDACTED]`** |
+| **Delivery & footprint** | 1 image per paste | Dev script or heavy IDE | **1–2 ms warm RPC · ~600 KB native Objective-C AppKit · routes straight into T3 / Codex / Claude / Antigravity / Pi / MCP** |
+
 <a id="install"></a>
 
 ## Quick Install
@@ -26,7 +35,7 @@ Automatically installs `uv` (and Python 3.11+ if needed), sets up `agentreview` 
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-To also configure a specific MCP client (`claude`, `codex`, `cursor`, `gemini`, or `auto`):
+To also configure a specific MCP client (`claude`, `codex`, `cursor`, `gemini`, `windsurf`, `opencode`, or `auto`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
@@ -54,7 +63,7 @@ Install AgentReview from https://github.com/vllbc/AgentReview for this coding ag
 ### Update & Clean Uninstall
 
 - **In-app or CLI update**: Click **Check Updates → Update Now** in General Settings, or run `agentreview update`.
-- **Clean uninstall**: Surgically removes only `agentreview` entries from Claude Code / Codex / Cursor / Gemini configs, plus the app bundle and CLI symlink (preserving `~/.agentreview` unless `--purge` is passed):
+- **Clean uninstall**: Surgically removes only `agentreview` entries from Claude Code / Codex / Cursor / Gemini / Windsurf / OpenCode configs, plus the app bundle and CLI symlink (preserving `~/.agentreview` unless `--purge` is passed):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
@@ -86,11 +95,11 @@ Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, 
   <img src="docs/client.png" width="49%" alt="Native macOS client with multi-agent routing">
 </p>
 
-- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe** and **`#HEX` color picker** (press **C** to copy the exact hex color, and automatically attach sampled colors to context).
-- **Pro visual markup & automatic secret redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** with 4 color swatches (`⌘1`–`⌘6`). On-device macOS Vision automatically scans crops for leaked API keys / tokens (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, private keys) and offers a **1-click Auto-Redact** button before sending.
-- **Native multi-agent routing & 1-click MCP setup**: Automatically discovers local **T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, and Cursor** sessions; connect or disconnect MCP/Skill integrations directly inside the native window without touching terminal configs. Manual copy mode generates **self-contained structured Markdown** with crop paths, element breadcrumbs, and post-redaction Vision OCR for any non-MCP agent.
-- **Customizable shortcuts, per-app dock & bilingual UI**: Click-to-record custom global shortcuts in Settings, right-click the floating dock to hide it per app (`Hide Dock in <App>`), switch between **Auto / 中文 / English** UI on the fly, check/apply updates in-app (`agentreview update`), and enable persistent local code signing (`agentreview setup-signing`) so rebuilds preserve macOS permissions.
-- **Region recording (`Option+Shift+R`) & persistent queue**: Live red recording frame with 10-second countdown warning, **in-modal video playback preview**, even-dimension H.264 MP4 + evenly spaced keyframes, `0600` crash-safe queue persistence, Queue Manager, and **History** tab.
+- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe**, **`#HEX` color picker** (press **C**), and automatic **logical pixel dimensions (`pt @2x`) + Light/Dark Mode** context.
+- **Pro visual markup, `⌘⇧C` image copy & full-chain secret redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** (`⌘1`–`⌘6`). Click **Copy Annotated Image (`⌘⇧C`)** anytime to paste directly into Slack, Linear, Cursor, or ChatGPT. On-device Vision scans for leaked API keys, JWTs, DB URLs, and private keys for **1-click Auto-Redact**, while text/OCR redaction masks secrets to `[REDACTED]` automatically.
+- **1-second receiver switching & 1-click MCP setup**: Automatically discovers local **T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor, Windsurf, and OpenCode**. Switch target chats right inside the Compose modal (`● T3 ⌄`) or Menu Bar without losing your capture, pin favorite chats, navigate with **Raycast-style keyboard shortcuts (`⌘F`, `↑`/`↓`, `↩`, `Esc`)**, and toggle **1-click MCP integrations for 6 hosts** directly in Settings.
+- **Native speed (~1.5 ms RPC), History & auto-cleanup**: Pure Objective-C AppKit (~600 KB DMG) talking over warm loopback HTTP Keep-Alive (~1.5 ms clicks vs 240 ms cold spawns) with hardware `ImageIO` thumbnails, searchable **History** (view all crops/recordings, **1-click Resend** to another agent, or delete single items), configurable **auto-cleanup retention** (`7/14/30/90d/Never` + `agentreview prune`), bilingual **EN / 中文** Light & Dark UI, persistent local signing (`agentreview setup-signing`), and in-app auto-updates (`agentreview update`).
+- **Region recording (`Option+Shift+R`) & crash-safe queue**: Live red recording frame with 10-second countdown warning, **in-modal video playback preview**, even-dimension H.264 MP4 + evenly spaced keyframes, `0600` queue persistence, and Queue Manager with inline receiver switching.
 
 **Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **Set Receiver** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
 
@@ -148,7 +157,7 @@ Click a highlighted object, drag across several, or record a walkthrough with a 
 | Static HTML | DOM selectors and text, scripts disabled | Chrome or Playwright Chromium |
 | PNG, JPEG, WebP | Crop and page image | Included |
 
-The viewer is in Chinese. Font substitution, grouped or rotated shapes, repeated text and rasterized charts can affect matching. A chart is selectable as an object, individual data points may require interpretation.
+The native macOS desktop app is fully bilingual (**English / 简体中文**); the optional document web viewer is currently in Chinese. Font substitution, grouped or rotated shapes, repeated text and rasterized charts can affect matching. A chart is selectable as an object, individual data points may require interpretation.
 
 ## Choose your default agent
 

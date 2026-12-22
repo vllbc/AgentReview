@@ -1012,3 +1012,21 @@ def maybe_auto_prune() -> None:
         return
     with suppress(OSError, ValueError, sqlite3.Error):
         prune_expired(days=cfg["days"], vacuum=True)
+
+
+def delete_review(rid: str) -> dict:
+    """Delete a single review record and its artifact directory."""
+    if not rid or not isinstance(rid, str) or len(rid) > 64 or "/" in rid or "\\" in rid or ".." in rid:
+        raise ValueError("无效的记录 ID")
+    home = agents.home()
+    deleted = 0
+    if (home / "review.db").is_file():
+        with db(True) as con:
+            cur = con.execute("DELETE FROM reviews WHERE id=?", (rid,))
+            deleted = cur.rowcount
+            for table in ("images", "bindings", "structures"):
+                con.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
+    art_dir = home / "artifacts" / rid
+    if art_dir.exists():
+        shutil.rmtree(art_dir, ignore_errors=True)
+    return {"ok": True, "deleted": deleted, **storage_stats()}

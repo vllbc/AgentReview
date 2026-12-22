@@ -136,6 +136,10 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (getenv("AR_TEST_DARK"))
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        else
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         DemoClient *desk = [DemoClient new];
         desk.label = @"Codex · c00112";
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -167,6 +171,19 @@ int main(void) {
                                if (desk.historyItems.count != 2)
                                    exit(53);
                                snapshot(desk.client.contentView, @"history");
+                               // Verify live history search filtering
+                               desk.historySearch.stringValue = @"Keynote";
+                               [desk controlTextDidChange:
+                                         [NSNotification
+                                             notificationWithName:NSControlTextDidChangeNotification
+                                                           object:desk.historySearch]];
+                               if (desk.historyScroll.documentView.subviews.count != 1)
+                                   exit(56);
+                               desk.historySearch.stringValue = @"";
+                               [desk controlTextDidChange:
+                                         [NSNotification
+                                             notificationWithName:NSControlTextDidChangeNotification
+                                                           object:desk.historySearch]];
                                // Verify ARMarkupCanvas compositing (arrow, rect, pin, pen, mosaic redact) & undo
                                ARMarkupCanvas *cv = [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
                                cv.image = [NSImage imageWithSize:NSMakeSize(200, 120)

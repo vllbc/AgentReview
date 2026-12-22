@@ -161,6 +161,10 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (getenv("AR_TEST_DARK"))
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        else
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         Desk *desk = [Desk new];
         gTestDesk = desk;
         dispatch_async(dispatch_get_main_queue(), ^{

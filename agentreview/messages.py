@@ -1,5 +1,27 @@
+import re
 import shlex
 import shutil
+
+_SECRET_TEXT_RE = re.compile(
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{26,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s'\"`<>]{6,}"
+    r"|Bearer\s+[A-Za-z0-9._-]{16,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r")"
+)
+
+
+def redact_secrets(text: str | None) -> str:
+    """Mask leaked API keys, JWTs, DB URLs, and private keys before sending text to AI."""
+    if not text:
+        return ""
+    return _SECRET_TEXT_RE.sub("[REDACTED]", text)
 
 
 def cli_command() -> str:
@@ -68,10 +90,25 @@ def desktop_markdown(rid, batch, entries, cli=None):
             lines.append(
                 f"- **窗口内相对位置**: `x={rb[0]:.2f}, y={rb[1]:.2f}, w={rb[2]:.2f}, h={rb[3]:.2f}`"
             )
+        dim_bits = []
+        size_pt = entry.get("size_pt")
+        if isinstance(size_pt, (list, tuple)) and len(size_pt) == 2:
+            w_pt, h_pt = round(float(size_pt[0])), round(float(size_pt[1]))
+            if w_pt > 0 and h_pt > 0:
+                sc = float(entry.get("scale") or 0)
+                dim_bits.append(
+                    f"{w_pt}×{h_pt} pt @{sc:g}x" if sc > 0 else f"{w_pt}×{h_pt} pt"
+                )
+        app_mode = entry.get("appearance")
+        if app_mode in ("dark", "light"):
+            dim_bits.append("Dark Mode" if app_mode == "dark" else "Light Mode")
+        if dim_bits:
+            lines.append(f"- **尺寸与外观**: `{' · '.join(dim_bits)}`")
         if entry.get("cursor_hex"):
             lines.append(f"- **取色色值**: `{entry['cursor_hex']}`")
         if entry.get("ocr_text"):
-            lines.append(f"- **截图文字 (OCR)**: {entry['ocr_text'][:240]}")
+            safe_ocr = redact_secrets(str(entry["ocr_text"]))[:240]
+            lines.append(f"- **截图文字 (OCR)**: {safe_ocr}")
         if entry.get("crop_path"):
             lines.append(f"- **截图文件**: {_code_span(entry['crop_path'])}")
         if entry.get("video_file_path"):

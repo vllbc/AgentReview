@@ -100,6 +100,16 @@ def _has_claude_mcp(json_path: Path) -> bool:
         return False
 
 
+def _has_opencode_mcp(json_path: Path) -> bool:
+    if not json_path.exists():
+        return False
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        return "agentreview" in (data.get("mcp") or {})
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def integration_status() -> dict[str, bool]:
     """Return whether AgentReview MCP/Skill integration is active for each host."""
     home = _config_home()
@@ -109,6 +119,8 @@ def integration_status() -> dict[str, bool]:
         "codex": _has_codex_mcp(home / ".codex/config.toml"),
         "cursor": _has_claude_mcp(home / ".cursor/mcp.json"),
         "gemini": _has_claude_mcp(home / ".gemini/settings.json"),
+        "windsurf": _has_claude_mcp(home / ".codeium/windsurf/mcp_config.json"),
+        "opencode": _has_opencode_mcp(home / ".config/opencode/opencode.json"),
     }
 
 
@@ -149,6 +161,7 @@ def disconnect(target: str, dry_run: bool = False) -> dict:
         ("claude", home / ".claude.json"),
         ("cursor", home / ".cursor/mcp.json"),
         ("gemini", home / ".gemini/settings.json"),
+        ("windsurf", home / ".codeium/windsurf/mcp_config.json"),
     ]:
         if target not in (client, "all") or not cfg.exists():
             continue
@@ -164,6 +177,22 @@ def disconnect(target: str, dry_run: bool = False) -> dict:
         if changed and not dry_run:
             del servers["agentreview"]
             atomic_write(cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    if target in ("opencode", "all"):
+        oc_cfg = home / ".config/opencode/opencode.json"
+        if oc_cfg.exists():
+            with suppress(OSError, ValueError):
+                data = json.loads(oc_cfg.read_text(encoding="utf-8"))
+                mcp_map = data.get("mcp") if isinstance(data, dict) else None
+                changed = isinstance(mcp_map, dict) and "agentreview" in mcp_map
+                actions.append(
+                    {"action": "remove_opencode_mcp", "path": str(oc_cfg), "changed": changed}
+                )
+                if changed and not dry_run:
+                    del mcp_map["agentreview"]
+                    atomic_write(
+                        oc_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                    )
 
     if target in ("codex", "all"):
         codex_cfg = home / ".codex/config.toml"
@@ -300,6 +329,8 @@ def status(port: int = 7823) -> dict:
             "gemini_mcp": _has_claude_mcp(home / ".gemini/settings.json"),
             "claude_mcp": _has_claude_mcp(home / ".claude.json"),
             "codex_mcp": _has_codex_mcp(home / ".codex/config.toml"),
+            "windsurf_mcp": _has_claude_mcp(home / ".codeium/windsurf/mcp_config.json"),
+            "opencode_mcp": _has_opencode_mcp(home / ".config/opencode/opencode.json"),
         },
         "executable": _executable_path(),
     }
@@ -332,6 +363,7 @@ def install(target: str = "auto", dry_run: bool = False) -> dict:
         ("claude", home / ".claude.json"),
         ("cursor", home / ".cursor/mcp.json"),
         ("gemini", home / ".gemini/settings.json"),
+        ("windsurf", home / ".codeium/windsurf/mcp_config.json"),
     ]:
         auto = want_claude if client == "claude" else cfg.parent.is_dir()
         if target not in (client, "all") and not (target == "auto" and auto):
@@ -359,6 +391,22 @@ def install(target: str = "auto", dry_run: bool = False) -> dict:
         if changed and not dry_run:
             servers["agentreview"] = entry
             atomic_write(cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    oc_cfg = home / ".config/opencode/opencode.json"
+    if target in ("opencode", "all") or (target == "auto" and oc_cfg.parent.is_dir()):
+        try:
+            data = json.loads(oc_cfg.read_text(encoding="utf-8")) if oc_cfg.exists() else {}
+            if not isinstance(data, dict) or not isinstance(data.setdefault("mcp", {}), dict):
+                raise TypeError("expected an mcp object")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"无法合并 {oc_cfg}: {exc}") from exc
+        entry = {"type": "local", "command": [exe, "mcp"], "enabled": True}
+        current = data["mcp"].get("agentreview", {})
+        changed = current != entry
+        actions.append({"action": "opencode_mcp", "path": str(oc_cfg), "changed": changed})
+        if changed and not dry_run:
+            data["mcp"]["agentreview"] = entry
+            atomic_write(oc_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     want_codex = target in ("codex", "all") or (
         target == "auto" and (home / ".codex").exists()

@@ -288,3 +288,71 @@ def test_sessions_swr_cache_and_force_refresh(monkeypatch, tmp_path):
         {"client": "sessions", "agent": "t3", "folder": str(tmp_path), "force": True}
     )["sessions"]
     assert r3[0]["id"] == "t2" and len(calls) == 2
+
+
+def test_secret_redaction_and_rich_context(monkeypatch, tmp_path):
+    import base64
+
+    from test_review import img
+
+    from agentreview import desktop, messages
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789"
+    res = desktop.send(
+        {
+            "application": "Brave",
+            "text": "修复按钮对齐",
+            "ocr_text": f"token={jwt} db=postgres://user:pass@localhost/prod",
+            "size_pt": [320, 48],
+            "scale": 2.0,
+            "appearance": "dark",
+            "png": base64.b64encode(img()[1]).decode(),
+        },
+        None,
+    )
+    md = res["markdown"]
+    assert "320×48 pt @2x · Dark Mode" in md
+    assert jwt not in md and "postgres://user:pass" not in md
+    assert md.count("[REDACTED]") >= 2
+    assert messages.redact_secrets("sk-proj-1234567890abcdef1234") == "[REDACTED]"
+
+    # Resend history batch to a new receiver
+    delivered = []
+
+    def fake_deliver(tid, state, batch):
+        delivered.append((tid, state["id"], batch))
+        return "sent", None
+
+    monkeypatch.setattr(agents, "deliver_with_reason", fake_deliver)
+    resend_res = client.request(
+        {"client": "resend_history", "id": res["id"], "target": "t3-demo-thread"}
+    )
+    assert resend_res["ok"] is True and resend_res["delivery"] == "sent"
+    assert len(delivered) == 1 and delivered[0][0] == "t3-demo-thread"
+
+    # Delete single history item
+    hist = client.request({"client": "history", "limit": 10})["items"]
+    assert len(hist) == 1 and hist[0]["delivery"] == "sent"
+    del_res = client.request({"client": "delete_history", "id": res["id"]})
+    assert del_res["deleted"] == 1
+    assert client.request({"client": "history", "limit": 10})["items"] == []
+
+
+def test_windsurf_and_opencode_mcp_integration(monkeypatch, tmp_path):
+    from agentreview import install as installer
+
+    monkeypatch.setenv("AGENTREVIEW_CONFIG_HOME", str(tmp_path))
+    r_ws = client.request({"client": "connect_agent", "target": "windsurf"})
+    assert r_ws["integrations"]["windsurf"] is True
+    assert (tmp_path / ".codeium/windsurf/mcp_config.json").is_file()
+
+    r_oc = client.request({"client": "connect_agent", "target": "opencode"})
+    assert r_oc["integrations"]["opencode"] is True
+    oc_data = json.loads((tmp_path / ".config/opencode/opencode.json").read_text())
+    assert oc_data["mcp"]["agentreview"]["type"] == "local"
+
+    installer.disconnect("windsurf")
+    installer.disconnect("opencode")
+    st = installer.integration_status()
+    assert st["windsurf"] is False and st["opencode"] is False

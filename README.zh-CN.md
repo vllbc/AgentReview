@@ -14,6 +14,15 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
+## 为什么选 AgentReview？
+
+| 维度 | 系统截图 `⌘⇧4` → `⌘V` | 仅限浏览器的前端工具 (Agentation / Stagewise) | **AgentReview** |
+| :--- | :--- | :--- | :--- |
+| **适用范围**（已登录 Chrome/Brave、Figma、Keynote、PDF、Xcode、任意桌面软件） | 只有一张静态图 | 仅限本地前端开发网页 | **全系统通吃：原生 macOS 辅助功能 + AVFoundation 录屏** |
+| **AI 视觉上下文**（元素层级、逻辑像素 `pt @2x`、深浅色外观、`#HEX`、OCR） | 需手动打字解释 | 仅 DOM | **每次框选自动采集并结构化附带** |
+| **敏感密钥防泄露**（`sk-`、`ghp_`、JWT、数据库连接串、私钥） | 极易误发泄露 | 需手动遮挡 | **本地 Vision 一键马赛克 + OCR/Markdown 自动 `[REDACTED]` 脱敏** |
+| **投递与体量** | 一次贴一张 | 需注入代码或重型 IDE | **1–2 ms 热连接 RPC · ~600 KB 纯原生 AppKit · 直达 T3 / Codex / Claude / Antigravity / Pi / MCP** |
+
 <a id="install"></a>
 
 ## 快速安装
@@ -26,7 +35,7 @@
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-如需同时写入指定助手的 MCP 配置（`claude` / `codex` / `cursor` / `gemini` / `auto`）：
+如需同时写入指定助手的 MCP 配置（`claude` / `codex` / `cursor` / `gemini` / `windsurf` / `opencode` / `auto`）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
@@ -54,7 +63,7 @@ agentreview doctor    # 一键检查环境与权限
 ### 更新与一键干净卸载
 
 - **应用内 / 命令行更新**：在客户端「通用设置 → 版本与更新」点 **检查更新 → 立即更新**，或终端运行 `agentreview update`。
-- **一键干净卸载**：精准只撤回写入 Claude Code / Codex / Cursor / Gemini 的 `agentreview` 条目，移除 `.app` 与命令行软链（默认保留 `~/.agentreview` 历史，追加 `--purge` 一并清理）：
+- **一键干净卸载**：精准只撤回写入 Claude Code / Codex / Cursor / Gemini / Windsurf / OpenCode 的 `agentreview` 条目，移除 `.app` 与命令行软链（默认保留 `~/.agentreview` 历史，追加 `--purge` 一并清理）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
@@ -84,11 +93,11 @@ uv run --frozen --no-dev agentreview desktop
   <img src="docs/client.png" width="49%" alt="原生 Mac 客户端：自动发现本机 Agent 与对话">
 </p>
 
-- **跨多屏精准选取、冻结画面与 6× 取色放大镜**：悬停自动识别网页与原生 App 控件，按 **Tab / ↑** 或滚轮向上扩选父容器，按 **Space** 一键选中整窗，按住拖拽自由框选；触发前自动冻结屏幕留住下拉菜单与 Hover 状态，附带 **6× 像素放大镜与实时 `#HEX` 取色器**（按 **C** 直接复制色值并附带给 AI）。
-- **专业涂鸦 + 本地敏感密钥自动检测打码**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔** 与 **不可逆安全马赛克打码**（4 色切换 + `⌘1`–`⌘6`）。本地 macOS Vision 自动扫描截图中疑似泄露的 API Key / Token（`sk-...`、`ghp_...`、`AKIA...`、`AIza...`、`Bearer ...`、私钥），出现提醒后点 **一键打码** 自动遮挡。
-- **跨 Agent 原会话直达 + 客户端内一键接入 MCP**：自动扫描本机 **T3 Code / Codex / Claude Code / Antigravity / Pi / Gemini / Cursor**；在客户端内即可直接查看 MCP 接入状态并 **一键接入 / 断开**，无需手改配置文件。手动模式自动复制自带本地截图路径、元素层级与打码后 OCR 的结构化 Markdown。
-- **自定义快捷键、按应用屏蔽悬浮条、中英双语 & 应用内更新**：通用设置支持点击录制自定义全局快捷键、悬浮条右键一键 **「不在当前应用显示」**、**跟随系统 / 中文 / English** 即时切换、**持久化签名** 一键开启，以及 **检查更新 → 立即更新** 自动升级重启。
-- **选区录屏（⌥⇧R）与持久化队列**：录制时红框提示 + 末尾 10 秒倒计时，录完弹窗内直接 **▶ 播放预览**，自动转码偶数分辨率 H.264 MP4 并全时长均匀抽帧；待发队列 `0600` 权限落盘，重启不丢，支持队列管理与 **最近发送** 历史回查。
+- **跨多屏精准选取、冻结画面与丰富视觉上下文**：悬停自动识别网页与原生 App 控件（按 **Tab / ↑** 或滚轮扩选父容器，**Space** 选中整窗，拖拽自由框选）；触发前自动冻结下拉菜单与 Hover 状态，附带 **6× 像素放大镜、`#HEX` 取色器（按 C 复制）**，并自动向 AI 附带 **选区逻辑像素尺寸（`pt @2x`）与深/浅色外观模式**。
+- **专业标注、`⌘⇧C` 复制带标注图片 & 全链路密钥脱敏**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔** 与 **不可逆安全马赛克**（`⌘1`–`⌘6`）。随时点击工具栏 **复制带标注图片（`⌘⇧C`）** 直接粘进飞书/Slack/Cursor/ChatGPT；本地 Vision 自动扫描 API Key、JWT、数据库连接串与私钥并提供 **一键打码**，同时在 OCR 与 Markdown 文本层自动脱敏为 `[REDACTED]`。
+- **批注窗内 1 秒秒切会话 + 6 大助手一键 MCP 接入**：自动发现本机 **T3 Code / Codex / Claude Code / Antigravity / Pi / Gemini / Cursor / Windsurf / OpenCode**；在批注窗右上角（`● T3 ⌄`）或菜单栏即可随时切接收者且不丢当前标注，支持 **常用会话星标置顶**、**Raycast 式全键盘流（`⌘F` / `↑`/`↓` / `↩` / `Esc`）**，以及设置页 **6 大主流助手一键 MCP 开关**。
+- **毫秒级原生性能（1–2 ms RPC）、历史重发与自动磁盘清理**：纯原生 Objective-C AppKit（~600 KB DMG），复用常驻热连接 RPC 与硬件 `ImageIO` 异步缩略图；历史页支持 **实时搜索、查看全部截图与录屏、一键重发给当前接收者、单条删除**，设置页可自定义 **自动清理过时记录周期**（`7/14/30/90 天 / 从不` + `agentreview prune`）、深浅双色自适应、中英双语、持久化本地签名与应用内自动更新。
+- **选区录屏（⌥⇧R）与防丢队列**：录制红框 + 末尾 10 秒倒计时、录完弹窗内直接 **播放预览** 与 **1 秒切接收者**、自动转码 H.264 MP4 与均匀抽帧、`0600` 队列落盘重启不丢。
 
 **直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
 

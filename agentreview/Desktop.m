@@ -367,6 +367,8 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
 
 @interface ComposePanel : NSPanel
 @property(copy) void (^onSelectTool)(NSInteger toolIndex);
+@property(copy) void (^onCopyImage)(void);
+@property(copy) BOOL (^onUndoMarkup)(void);
 @end
 @implementation ComposePanel
 - (BOOL)canBecomeKeyWindow {
@@ -387,6 +389,8 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
             [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
             return YES;
         }
+        if ([key isEqual:@"z"] && self.onUndoMarkup && self.onUndoMarkup())
+            return YES;
         if (self.onSelectTool && key.length == 1) {
             unichar ch = [key characterAtIndex:0];
             if (ch >= '1' && ch <= '6') {
@@ -403,6 +407,11 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
         }[key];
         if (action && [NSApp sendAction:NSSelectorFromString(action) to:self.firstResponder from:self])
             return YES;
+    } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqual:@"c"]) {
+        if (self.onCopyImage) {
+            self.onCopyImage();
+            return YES;
+        }
     } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqual:@"z"]) {
         if ([NSApp sendAction:@selector(redo:) to:self.firstResponder from:self])
             return YES;
@@ -848,6 +857,22 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSMenuItem *dockMenuQueueItem;
 @property(strong) NSMenuItem *dockMenuHideAppItem;
 @property(strong) NSMenuItem *updateMenuItem;
+@property(strong) NSMenuItem *recentMenuItem;
+@property(strong) NSMenuItem *lastMdMenuItem;
+@property(copy) NSString *lastSentMarkdown;
+@property(strong) NSArray *filteredSessions;
+@property(strong) NSTextField *historySearch;
+@property(strong) ARSearchBar *historySearchBar;
+@property(strong) NSScrollView *historyScroll;
+@property(weak) ARActionButton *composeReceiverBtn;
+@property(weak) ARActionButton *composeSendBtn;
+@property(weak) ARActionButton *composeQueueBtn;
+@property(weak) ARActionButton *composeMdBtn;
+@property(weak) ARActionButton *composeCopyImgBtn;
+@property(weak) NSTextField *composeSubLabel;
+@property(weak) NSMutableDictionary *composeActiveInfo;
+@property CGFloat composePanelWidth;
+@property(strong) NSPanel *toastPanel;
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
 @property(strong) NSDictionary *storageStats;
@@ -1192,6 +1217,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
     self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: L(@"自动适配", @"Auto");
+    if (self.target.length && self.label.length && ![self.target hasPrefix:@"online:"])
+        arRecordRecentReceiver(self.target, self.label, @"", @"", @"");
 
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
@@ -1202,6 +1229,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                         action:@selector(showClient:)
                  keyEquivalent:@","];
     self.openClientMenuItem.target = self;
+    self.recentMenuItem =
+        [menu addItemWithTitle:L(@"快速切换会话", @"Quick Switch Receiver")
+                        action:nil
+                 keyEquivalent:@""];
+    self.recentMenuItem.submenu = [NSMenu new];
     self.updateMenuItem =
         [menu addItemWithTitle:L(@"发现新版本…", @"Update available…")
                         action:@selector(openUpdateSettings:)
@@ -1241,6 +1273,12 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                         action:@selector(pasteShot:)
                  keyEquivalent:@""];
     self.pasteMenuItem.target = self;
+    self.lastMdMenuItem =
+        [menu addItemWithTitle:L(@"复制上一条批注 MD", @"Copy Last Batch MD")
+                        action:@selector(copyLastMarkdown:)
+                 keyEquivalent:@""];
+    self.lastMdMenuItem.target = self;
+    self.lastMdMenuItem.hidden = YES;
     [menu addItem:NSMenuItem.separatorItem];
 
     self.dockToggleItem =
@@ -1249,7 +1287,9 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                  keyEquivalent:@""];
     self.dockToggleItem.target = self;
     self.dockResetItem =
-        [menu addItemWithTitle:@"恢复悬浮条自动定位" action:@selector(resetPlacement:) keyEquivalent:@""];
+        [menu addItemWithTitle:L(@"恢复悬浮条自动定位", @"Reset Dock Position")
+                        action:@selector(resetPlacement:)
+                 keyEquivalent:@""];
     self.dockResetItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
     self.quitMenuItem =
@@ -1290,6 +1330,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
             if (reply[@"label"]) {
                 self.target = reply[@"target"] ?: @"";
                 self.label = reply[@"label"];
+                if (self.target.length && self.label.length && ![self.target hasPrefix:@"online:"])
+                    arRecordRecentReceiver(self.target, self.label, @"", @"", @"");
                 [self updateLabel];
                 if ([reply[@"first_run"] boolValue])
                     [self showClient:nil];
@@ -1362,10 +1404,14 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [pill addSubview:topRim];
     NSMenu *dockMenu = [NSMenu new];
     dockMenu.delegate = self;
-    [dockMenu addItemWithTitle:@"打开 AgentReview…" action:@selector(showClient:) keyEquivalent:@""].target =
-        self;
+    [dockMenu addItemWithTitle:L(@"打开 AgentReview…", @"Open AgentReview…")
+                        action:@selector(showClient:)
+                 keyEquivalent:@""]
+        .target = self;
     self.dockMenuQueueItem =
-        [dockMenu addItemWithTitle:@"管理待发队列…" action:@selector(manageQueue:) keyEquivalent:@""];
+        [dockMenu addItemWithTitle:L(@"管理待发队列…", @"Manage Queue…")
+                            action:@selector(manageQueue:)
+                     keyEquivalent:@""];
     self.dockMenuQueueItem.target = self;
     [dockMenu addItem:NSMenuItem.separatorItem];
     [dockMenu addItemWithTitle:L(@"恢复悬浮条自动定位", @"Reset Dock Position")
@@ -1701,9 +1747,106 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [self syncFloatingDock];
 }
 
+- (void)rebuildRecentReceiversMenu:(NSMenu *)sub forCompose:(BOOL)forCompose {
+    [sub removeAllItems];
+    NSArray<NSDictionary *> *recents = arLoadRecentReceivers();
+    SEL act = forCompose ? @selector(pickComposeReceiver:) : @selector(quickSwitchReceiver:);
+    NSUInteger addedCount = 0;
+    for (NSDictionary *rec in recents) {
+        NSString *lbl = rec[@"label"] ?: @"";
+        NSString *tgt = rec[@"target"] ?: @"";
+        NSString *ag = rec[@"agent"] ?: @"";
+        if (!lbl.length || !tgt.length || [ag hasPrefix:@"online:"] || [tgt hasPrefix:@"online:"])
+            continue;
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:lbl action:act keyEquivalent:@""];
+        mi.target = self;
+        mi.representedObject = rec;
+        mi.state = [tgt isEqual:self.target] ? NSControlStateValueOn : NSControlStateValueOff;
+        [sub addItem:mi];
+        addedCount++;
+    }
+    if (addedCount > 0)
+        [sub addItem:NSMenuItem.separatorItem];
+    NSMenuItem *manual = [[NSMenuItem alloc]
+        initWithTitle:L(@"手动复制 (Markdown)", @"Manual Copy (Markdown)")
+               action:act
+        keyEquivalent:@""];
+    manual.target = self;
+    manual.representedObject = @{@"target" : @"", @"label" : L(@"手动复制", @"Copy MD"), @"agent" : @"manual"};
+    manual.state = self.target.length == 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    [sub addItem:manual];
+    if (forCompose) {
+        [sub addItem:NSMenuItem.separatorItem];
+        NSMenuItem *openAll = [[NSMenuItem alloc]
+            initWithTitle:L(@"打开全部会话…", @"Browse All Chats…")
+                   action:@selector(openClientFromCompose:)
+            keyEquivalent:@""];
+        openAll.target = self;
+        [sub addItem:openAll];
+    }
+}
+
+- (void)applyQuickReceiverDict:(NSDictionary *)rec {
+    NSString *tgt = rec[@"target"] ?: @"";
+    NSString *lbl = rec[@"label"] ?: (tgt.length ? @"Agent" : L(@"手动复制", @"Copy MD"));
+    NSString *agent = rec[@"agent"] ?: @"";
+    NSString *session = rec[@"session"] ?: @"";
+    self.target = tgt;
+    self.label = lbl;
+    if (agent.length)
+        self.activeAgent = agent;
+    else if (!tgt.length)
+        self.activeAgent = @"manual";
+    self.activeSession = session.length ? session : (tgt.length ? self.activeSession : @"");
+    if (tgt.length && ![agent hasPrefix:@"online:"] && ![tgt hasPrefix:@"online:"])
+        arRecordRecentReceiver(tgt, lbl, agent, session, rec[@"folder"]);
+    for (NSMutableDictionary *entry in self.queue)
+        entry[@"target"] = tgt;
+    [self saveQueueToDisk];
+    [self updateLabel];
+    if (self.client.isVisible)
+        [self drawSidebar];
+    arHaptic(NSHapticFeedbackPatternAlignment);
+    // Sync active agent config to backend asynchronously
+    if (agent.length) {
+        NSDictionary *payload = @{
+            @"client" : @"bind",
+            @"agent" : agent,
+            @"folder" : rec[@"folder"] ?: @"",
+            @"session" : session
+        };
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          [self bridge:payload];
+        });
+    }
+}
+
+- (void)quickSwitchReceiver:(NSMenuItem *)sender {
+    if (![sender.representedObject isKindOfClass:NSDictionary.class])
+        return;
+    [self applyQuickReceiverDict:sender.representedObject];
+    [self flashDockToast:[NSString stringWithFormat:@"→ %@", self.label ?: @""]];
+}
+
+- (void)copyLastMarkdown:(id)sender {
+    if (!self.lastSentMarkdown.length)
+        return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:self.lastSentMarkdown forType:NSPasteboardTypeString];
+    [self flashDockToast:L(@"✓ 已复制上一条 MD", @"✓ Copied Last MD")];
+}
+
 - (void)refreshPermissionMenu {
     if (self.openClientMenuItem)
         self.openClientMenuItem.title = L(@"打开 AgentReview…", @"Open AgentReview…");
+    if (self.recentMenuItem) {
+        self.recentMenuItem.title = L(@"快速切换会话", @"Quick Switch Receiver");
+        [self rebuildRecentReceiversMenu:self.recentMenuItem.submenu forCompose:NO];
+    }
+    if (self.lastMdMenuItem) {
+        self.lastMdMenuItem.title = L(@"复制上一条批注 MD", @"Copy Last Batch MD");
+        self.lastMdMenuItem.hidden = self.lastSentMarkdown.length == 0;
+    }
     if (self.capMenuItem)
         self.capMenuItem.title = L(@"点选 / 框选批注", @"Annotate Screen");
     if (self.pasteMenuItem)
@@ -2000,6 +2143,9 @@ static void flushWindowServer(void) {
         if (r.size.width >= 4 && r.size.height >= 4) {
             info[@"screen_rect"] =
                 @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
+            info[@"size_pt"] = @[ @(round(r.size.width)), @(round(r.size.height)) ];
+            info[@"scale"] = @(mouseScreen ? mouseScreen.backingScaleFactor : 2.0);
+            info[@"appearance"] = arIsDarkAppearance(nil) ? @"dark" : @"light";
             NSImage *img = cropped;
             if (!img) {
                 flushWindowServer();
@@ -2199,17 +2345,73 @@ static void flushWindowServer(void) {
 - (NSString *)composeSendTitleForLinked:(BOOL)linked {
     NSUInteger queued = self.queue.count;
     if (linked)
-        return queued > 0 ? [NSString stringWithFormat:@"发送全部 (%lu)", (unsigned long)(queued + 1)]
-                          : @"立即发送";
-    return queued > 0 ? [NSString stringWithFormat:@"复制全部 (%lu)", (unsigned long)(queued + 1)]
-                      : @"复制 Markdown";
+        return queued > 0 ? [NSString stringWithFormat:L(@"发送全部 (%lu)", @"Send All (%lu)"),
+                                                       (unsigned long)(queued + 1)]
+                          : L(@"立即发送", @"Send Now");
+    return queued > 0 ? [NSString stringWithFormat:L(@"复制全部 (%lu)", @"Copy All (%lu)"),
+                                                   (unsigned long)(queued + 1)]
+                      : L(@"复制 Markdown", @"Copy Markdown");
+}
+
+- (void)showFloatingHudToast:(NSString *)text {
+    if (!text.length)
+        return;
+    NSFont *f = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    CGFloat w = MAX(124, MIN(300, ceil([text sizeWithAttributes:@{NSFontAttributeName : f}].width) + 32));
+    CGFloat h = 36;
+    NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+    NSRect frame = NSMakeRect(NSMaxX(vis) - w - 20, vis.origin.y + 22, w, h);
+    if (!self.toastPanel) {
+        NSPanel *p = [[DockPanel alloc] initWithContentRect:frame
+                                                  styleMask:NSWindowStyleMaskBorderless |
+                                                            NSWindowStyleMaskNonactivatingPanel
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+        p.level = NSFloatingWindowLevel;
+        p.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        p.opaque = NO;
+        p.backgroundColor = NSColor.clearColor;
+        p.hasShadow = YES;
+        p.ignoresMouseEvents = YES;
+        self.toastPanel = p;
+    }
+    [self.toastPanel setFrame:frame display:NO];
+    NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    pill.material = NSVisualEffectMaterialHUDWindow;
+    pill.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    pill.state = NSVisualEffectStateActive;
+    pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    pill.wantsLayer = YES;
+    pill.layer.cornerRadius = 18;
+    pill.layer.backgroundColor = [NSColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.88].CGColor;
+    pill.layer.borderWidth = 1.0;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    pill.layer.masksToBounds = YES;
+    NSTextField *lbl = [NSTextField labelWithString:text];
+    lbl.frame = NSMakeRect(12, 9, w - 24, 18);
+    lbl.alignment = NSTextAlignmentCenter;
+    lbl.font = f;
+    lbl.textColor = NSColor.whiteColor;
+    [pill addSubview:lbl];
+    self.toastPanel.contentView = pill;
+    [self.toastPanel orderFrontRegardless];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      if (!self.dockToast.length)
+          [self.toastPanel orderOut:nil];
+    });
 }
 
 - (void)flashDockToast:(NSString *)text {
+    arHaptic(NSHapticFeedbackPatternGeneric);
     self.dockToast = text;
     self.item.button.title = @" ✓";
+    if (!self.dockPanel.isVisible)
+        [self showFloatingHudToast:text];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       self.dockToast = nil;
+      [self.toastPanel orderOut:nil];
       [self updateBadgeTitle];
       [self syncFloatingDock];
     });
@@ -2270,9 +2472,8 @@ static void flushWindowServer(void) {
     panel.level = NSFloatingWindowLevel;
     panel.hasShadow = YES;
 
-    NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    bg.wantsLayer = YES;
-    bg.layer.backgroundColor = arCanvasBg().CGColor;
+    ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.bgColor = arCanvasBg();
     panel.contentView = bg;
 
     iconBadge(bg, @"video.fill", NSColor.systemRedColor, NSMakeRect(20, H - 52, 30, 30));
@@ -2285,24 +2486,31 @@ static void flushWindowServer(void) {
     titleLabel.textColor = NSColor.labelColor;
     [bg addSubview:titleLabel];
 
+    NSString *agentTag =
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+               : L(@"手动复制", @"Copy MD");
+    NSFont *badgeFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    CGFloat bw = MIN(200, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 34));
+    ARActionButton *recSwitch =
+        actionBtn(bg, agentTag, NSMakeRect(W - bw - 20, H - 48, bw, 24), self,
+                  @selector(showComposeReceiverMenu:), linked ? ARBtnTint : ARBtnSubtle,
+                  @"chevron.down");
+    recSwitch.cornerRadius = 12;
+    recSwitch.font = badgeFont;
+    recSwitch.symbolTrailing = YES;
+    recSwitch.symbolPointSize = 9.5;
+    recSwitch.toolTip = L(@"点击 1 秒切换接收 Agent 或会话", @"Click to switch receiver agent/chat");
+    self.composeReceiverBtn = recSwitch;
+    self.composeActiveInfo = info;
+    self.composePanelWidth = W;
+
     NSTextField *subLabel = [NSTextField labelWithString:contextLine];
-    subLabel.frame = NSMakeRect(58, H - 56, W - 260, 15);
+    subLabel.frame = NSMakeRect(58, H - 56, MAX(80, recSwitch.frame.origin.x - 68), 15);
     subLabel.font = [NSFont systemFontOfSize:11.5];
     subLabel.textColor = NSColor.secondaryLabelColor;
     subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:subLabel];
-
-    NSString *agentTag =
-        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
-               : L(@"手动复制", @"Copy MD");
-    NSFont *badgeFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    CGFloat bw = MIN(200, MAX(68, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 22));
-    ARPillView *recBadge = pillBadge(
-        bg, agentTag, NSMakeRect(W - bw - 20, H - 46, bw, 22),
-        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.13] : arSubtleSurface());
-    if (linked)
-        recBadge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.30];
+    self.composeSubLabel = subLabel;
 
     NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 166, W - 40, 214)];
     previewFrame.wantsLayer = YES;
@@ -2353,12 +2561,11 @@ static void flushWindowServer(void) {
     }
     [bg addSubview:previewFrame];
 
-    NSView *fieldBox = [[NSView alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
-    fieldBox.wantsLayer = YES;
-    fieldBox.layer.cornerRadius = 10;
-    fieldBox.layer.borderWidth = 1.0;
-    fieldBox.layer.borderColor = arCardBorder().CGColor;
-    fieldBox.layer.backgroundColor = arCardBg().CGColor;
+    ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
+    fieldBox.cornerRadius = 10;
+    fieldBox.borderWidth = 1.0;
+    fieldBox.borderColor = arCardBorder();
+    fieldBox.bgColor = arCardBg();
     [bg addSubview:fieldBox];
 
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
@@ -2369,34 +2576,30 @@ static void flushWindowServer(void) {
     field.placeholderString =
         L(@"补充一句修改说明（可选），回车直接发给 AI…",
           @"Add a short note (optional), press Return to send…");
-    field.target = self;
-    field.action = @selector(submitComposer:);
+    field.delegate = self;
     [fieldBox addSubview:field];
+    self.activeField = field;
 
-    NSView *recFooter = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, 60)];
-    recFooter.wantsLayer = YES;
-    recFooter.layer.backgroundColor = arCardBg().CGColor;
+    ARDynamicBox *recFooter = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 60)];
+    recFooter.bgColor = arCardBg();
     [bg addSubview:recFooter];
     hairline(recFooter, 0, 59, W);
 
     NSString *sendTitle = [self composeSendTitleForLinked:linked];
-    CGFloat sw = MAX(124, ceil([sendTitle sizeWithAttributes:@{
-                              NSFontAttributeName : [NSFont systemFontOfSize:12.5
-                                                                      weight:NSFontWeightMedium]
-                          }]
-                                   .width) +
-                              40);
     ARActionButton *sendBtn =
-        actionBtn(recFooter, sendTitle, NSMakeRect(W - sw - 20, 14, sw, 32), self,
+        actionBtn(recFooter, sendTitle, NSMakeRect(W - 144, 14, 124, 32), self,
                   @selector(submitComposer:), ARBtnPrimary, @"paperplane.fill");
     sendBtn.cornerRadius = 8.5;
     sendBtn.keyEquivalent = @"\r";
+    self.composeSendBtn = sendBtn;
 
-    CGFloat qw = arUseEnglish() ? 86 : 94;
     ARActionButton *queueBtn =
-        actionBtn(recFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - sw - qw - 28, 14, qw, 32),
+        actionBtn(recFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - 246, 14, 94, 32),
                   self, @selector(queueComposer:), ARBtnSecondary, @"tray.and.arrow.down");
     queueBtn.cornerRadius = 8.5;
+    self.composeQueueBtn = queueBtn;
+    self.composeMdBtn = nil;
+    [self reflowComposeFooterForLinked:linked];
 
     ARActionButton *cancelBtn =
         actionBtn(recFooter, L(@"丢弃", @"Discard"), NSMakeRect(20, 14, 72, 32), self,
@@ -2850,6 +3053,8 @@ static void flushWindowServer(void) {
         self.sending = NO;
         self.busy = YES;
         [self updateBadgeTitle];
+        if (reply[@"markdown"] || reply[@"message"])
+            self.lastSentMarkdown = reply[@"markdown"] ?: reply[@"message"];
         if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
             ![reply[@"delivery"] isEqual:@"launched"]) {
             NSString *clip = reply[@"markdown"] ?: reply[@"message"];
@@ -2859,12 +3064,15 @@ static void flushWindowServer(void) {
             if (linked) {
                 NSString *detail =
                     reason.length
-                        ? [NSString stringWithFormat:@"原因：%@\n\n已将结构化 Markdown 复制到剪贴板，可直接粘贴给 AI。",
+                        ? [NSString stringWithFormat:L(@"原因：%@\n\n已将结构化 Markdown 复制到剪贴板，可直接粘贴给 AI。",
+                                                       @"Reason: %@\n\nStructured Markdown copied to clipboard."),
                                                      reason]
-                        : @"请检查接收端，未收到时可直接粘贴已复制的结构化 Markdown。";
-                alert(@"自动发送未确认，已复制 Markdown", detail);
+                        : L(@"请检查接收端，未收到时可直接粘贴已复制的结构化 Markdown。",
+                            @"Check the target agent, or paste the copied structured Markdown.");
+                alert(L(@"自动发送未确认，已复制 Markdown", @"Delivery Unconfirmed — Copied Markdown"),
+                      detail);
             } else {
-                [self flashDockToast:@"✓ 已复制"];
+                [self flashDockToast:L(@"✓ 已复制 MD", @"✓ Copied MD")];
             }
         } else if (!reply[@"message"]) {
             [self.queue
@@ -2872,9 +3080,14 @@ static void flushWindowServer(void) {
                     atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, items.count)]];
             [self saveQueueToDisk];
             [self updateBadgeTitle];
-            alert(@"未能提交，已放回队列", reply[@"error"] ?: @"请检查本地服务。");
+            alert(L(@"未能提交，已放回队列", @"Failed to Send — Kept in Queue"),
+                  reply[@"error"] ?: L(@"请检查本地服务。", @"Check local service."));
         } else {
-            [self flashDockToast:@"✓ 已发送"];
+            NSString *sentToast =
+                self.label.length ? [NSString stringWithFormat:L(@"✓ 已送达 %@", @"✓ Sent to %@"),
+                                                               self.label]
+                                  : L(@"✓ 已发送", @"✓ Sent");
+            [self flashDockToast:sentToast];
         }
         self.busy = NO;
         [self syncFloatingDock];
@@ -2908,6 +3121,133 @@ static void flushWindowServer(void) {
 }
 - (void)markupClear:(id)sender {
     [self.activeCanvas clearAll];
+}
+- (void)copyAnnotatedImage:(id)sender {
+    NSImage *rendered = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
+    if (!rendered)
+        return;
+    NSData *pngData = pngFor(rendered);
+    if (!pngData.length)
+        return;
+    // Write a single NSPasteboardItem with PNG so Slack/Cursor/Chrome/Linear never double-paste
+    NSPasteboardItem *pbItem = [NSPasteboardItem new];
+    [pbItem setData:pngData forType:NSPasteboardTypePNG];
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb writeObjects:@[ pbItem ]];
+    arHaptic(NSHapticFeedbackPatternGeneric);
+    ARActionButton *btn = self.composeCopyImgBtn;
+    if (btn) {
+        btn.symbolName = @"checkmark";
+        btn.activeState = YES;
+        [btn setNeedsDisplay:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.4 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+                         btn.symbolName = @"photo.on.rectangle";
+                         btn.activeState = NO;
+                         [btn setNeedsDisplay:YES];
+                       });
+    }
+    [self showFloatingHudToast:L(@"✓ 已复制带标注图片", @"✓ Annotated Image Copied")];
+}
+- (void)reflowComposeFooterForLinked:(BOOL)linked {
+    if (!self.composeSendBtn || self.composePanelWidth <= 0)
+        return;
+    CGFloat W = self.composePanelWidth;
+    CGFloat y = self.composeSendBtn.frame.origin.y;
+    NSString *sendTitle = [self composeSendTitleForLinked:linked];
+    self.composeSendBtn.title = sendTitle;
+    CGFloat sw = MAX(124, ceil([sendTitle sizeWithAttributes:@{
+                              NSFontAttributeName : [NSFont systemFontOfSize:12.5
+                                                                      weight:NSFontWeightMedium]
+                          }]
+                                   .width) +
+                              42);
+    self.composeSendBtn.frame = NSMakeRect(W - sw - 20, y, sw, 32);
+    [self.composeSendBtn setNeedsDisplay:YES];
+    CGFloat x = W - sw - 20;
+    if (self.composeQueueBtn) {
+        CGFloat qw = arUseEnglish() ? 86 : 94;
+        x -= (qw + 8);
+        self.composeQueueBtn.frame = NSMakeRect(x, y, qw, 32);
+        [self.composeQueueBtn setNeedsDisplay:YES];
+    }
+    if (self.composeMdBtn) {
+        self.composeMdBtn.hidden = !linked;
+        if (linked) {
+            CGFloat mw = arUseEnglish() ? 94 : 102;
+            x -= (mw + 8);
+            self.composeMdBtn.frame = NSMakeRect(x, y, mw, 32);
+            [self.composeMdBtn setNeedsDisplay:YES];
+        }
+    }
+}
+- (void)showComposeReceiverMenu:(NSButton *)sender {
+    NSMenu *menu = [NSMenu new];
+    [self rebuildRecentReceiversMenu:menu forCompose:YES];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:sender];
+}
+- (void)pickComposeReceiver:(NSMenuItem *)sender {
+    if (![sender.representedObject isKindOfClass:NSDictionary.class])
+        return;
+    [self applyQuickReceiverDict:sender.representedObject];
+    BOOL linked = self.target.length > 0;
+    if (self.composeActiveInfo)
+        self.composeActiveInfo[@"target"] = self.target ?: @"";
+    if (self.composeReceiverBtn) {
+        NSString *tag =
+            linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+                   : L(@"手动复制", @"Copy MD");
+        self.composeReceiverBtn.title = tag;
+        self.composeReceiverBtn.btnStyle = linked ? ARBtnTint : ARBtnSubtle;
+        NSFont *bf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        CGFloat bw = MIN(220, MAX(84, ceil([tag sizeWithAttributes:@{NSFontAttributeName : bf}].width) + 34));
+        NSRect f = self.composeReceiverBtn.frame;
+        CGFloat rightEdge = NSMaxX(f);
+        self.composeReceiverBtn.frame = NSMakeRect(rightEdge - bw, f.origin.y, bw, f.size.height);
+        [self.composeReceiverBtn setNeedsDisplay:YES];
+        if (self.composeSubLabel) {
+            NSRect sf = self.composeSubLabel.frame;
+            sf.size.width = MAX(80, self.composeReceiverBtn.frame.origin.x - sf.origin.x - 10);
+            self.composeSubLabel.frame = sf;
+        }
+    }
+    [self reflowComposeFooterForLinked:linked];
+    if (self.queueWindow.isVisible)
+        [self redrawQueueWindow];
+}
+- (void)openClientFromCompose:(id)sender {
+    // Lossless stash: preserve in-progress recording OR screenshot + markup + note before switching
+    if (self.composeActiveInfo && [self.composeActiveInfo[@"video_path"] length]) {
+        [self showFloatingHudToast:L(@"录屏已暂存至待发队列", @"Recording Stashed to Queue")];
+        if (NSApp.modalWindow)
+            [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [self showClient:nil];
+        });
+        return;
+    }
+    if (self.composeActiveInfo && self.activeCanvas) {
+        NSImage *finalImg = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
+        NSData *pngData = finalImg ? pngFor(finalImg) : nil;
+        if (pngData.length) {
+            NSMutableDictionary *stashed = [self.composeActiveInfo mutableCopy];
+            stashed[@"png"] = [pngData base64EncodedStringWithOptions:0];
+            NSString *txt = [self.activeField.stringValue
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (txt.length)
+                stashed[@"text"] = txt;
+            [self.queue addObject:stashed];
+            [self saveQueueToDisk];
+            [self updateBadgeTitle];
+            [self showFloatingHudToast:L(@"已暂存至待发队列", @"Stashed to Queue")];
+        }
+    }
+    if (NSApp.modalWindow)
+        [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self showClient:nil];
+    });
 }
 - (void)insertPresetChip:(NSButton *)btn {
     if (!self.activeField)
@@ -2990,7 +3330,7 @@ static void flushWindowServer(void) {
         [parts addObject:winTitle];
     NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
 
-    CGFloat W = 584, H = 544;
+    CGFloat W = 612, H = 544;
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
@@ -3003,12 +3343,11 @@ static void flushWindowServer(void) {
     panel.level = NSFloatingWindowLevel;
     panel.hasShadow = YES;
 
-    NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    bg.wantsLayer = YES;
-    bg.layer.backgroundColor = arCanvasBg().CGColor;
+    ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.bgColor = arCanvasBg();
     panel.contentView = bg;
 
-    // Header: branded gradient squircle + title + context + active receiver pill
+    // Header: branded gradient squircle + title + context + active receiver switcher pill
     ARBadgeIcon *cmpBadge =
         iconBadge(bg, @"viewfinder", arAccentBlue(), NSMakeRect(20, H - 52, 30, 30));
     cmpBadge.brandStyle = YES;
@@ -3021,36 +3360,40 @@ static void flushWindowServer(void) {
     titleLabel.textColor = NSColor.labelColor;
     [bg addSubview:titleLabel];
 
+    NSString *agentTag =
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+               : L(@"手动复制", @"Copy MD");
+    NSFont *badgeFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    CGFloat bw = MIN(220, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 34));
+    ARActionButton *recvSwitch =
+        actionBtn(bg, agentTag, NSMakeRect(W - bw - 20, H - 48, bw, 24), self,
+                  @selector(showComposeReceiverMenu:), linked ? ARBtnTint : ARBtnSubtle,
+                  @"chevron.down");
+    recvSwitch.cornerRadius = 12;
+    recvSwitch.font = badgeFont;
+    recvSwitch.symbolTrailing = YES;
+    recvSwitch.symbolPointSize = 9.5;
+    recvSwitch.toolTip = L(@"点击 1 秒切换接收 Agent 或会话", @"Click to switch receiver agent/chat");
+    self.composeReceiverBtn = recvSwitch;
+    self.composeActiveInfo = info;
+    self.composePanelWidth = W;
+
     NSTextField *subLabel = [NSTextField labelWithString:contextLine];
-    subLabel.frame = NSMakeRect(58, H - 56, W - 260, 15);
+    subLabel.frame = NSMakeRect(58, H - 56, MAX(80, recvSwitch.frame.origin.x - 68), 15);
     subLabel.font = [NSFont systemFontOfSize:11.5];
     subLabel.textColor = NSColor.secondaryLabelColor;
     subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:subLabel];
+    self.composeSubLabel = subLabel;
 
-    NSString *agentTag =
-        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
-               : L(@"手动复制", @"Copy MD");
-    NSFont *badgeFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    CGFloat bw = MIN(220, MAX(68, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 22));
-    ARPillView *hdrBadge = pillBadge(
-        bg, agentTag, NSMakeRect(W - bw - 20, H - 46, bw, 22),
-        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.13] : arSubtleSurface());
-    if (linked)
-        hdrBadge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.30];
-
-    // CleanShot X-style elevated markup toolbar card
-    NSView *toolBar = [[NSView alloc] initWithFrame:NSMakeRect(20, H - 102, W - 40, 38)];
-    toolBar.wantsLayer = YES;
-    toolBar.layer.cornerRadius = 10.5;
-    toolBar.layer.backgroundColor = arCardBg().CGColor;
-    toolBar.layer.borderWidth = 1.0;
-    toolBar.layer.borderColor = arCardBorder().CGColor;
-    toolBar.layer.shadowColor = NSColor.blackColor.CGColor;
-    toolBar.layer.shadowOpacity = 0.05;
-    toolBar.layer.shadowRadius = 4.0;
-    toolBar.layer.shadowOffset = CGSizeMake(0, -1.0);
+    // CleanShot X-style elevated markup toolbar card (right-anchored groups -> zero overlap in EN/ZH)
+    CGFloat tbW = W - 40;
+    ARDynamicBox *toolBar = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, H - 102, tbW, 38)];
+    toolBar.cornerRadius = 10.5;
+    toolBar.borderWidth = 1.0;
+    toolBar.borderColor = arCardBorder();
+    toolBar.bgColor = arCardBg();
+    toolBar.elevatedShadow = YES;
     [bg addSubview:toolBar];
 
     NSArray<NSString *> *toolLabels = arUseEnglish()
@@ -3063,7 +3406,7 @@ static void flushWindowServer(void) {
     NSMutableArray<ARActionButton *> *toolBtns = [NSMutableArray array];
     CGFloat tx = 8;
     for (NSInteger i = 0; i < 6; i++) {
-        CGFloat tw = arUseEnglish() ? (i == 5 ? 64 : 56) : 54;
+        CGFloat tw = arUseEnglish() ? (i == 5 ? 60 : 52) : 52;
         ARActionButton *tb =
             actionBtn(toolBar, toolLabels[i], NSMakeRect(tx, 5, tw, 28), self,
                       @selector(markupToolChanged:), ARBtnGhost, toolSyms[i]);
@@ -3072,22 +3415,33 @@ static void flushWindowServer(void) {
         tb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         tb.activeState = (i == ARMarkupToolArrow);
         [toolBtns addObject:tb];
-        tx += tw + 3;
+        tx += tw + 2;
     }
     self.markupToolBtns = toolBtns;
     __weak Desk *weakSelf = self;
     panel.onSelectTool = ^(NSInteger idx) {
       [weakSelf selectMarkupToolIndex:idx];
     };
+    panel.onCopyImage = ^{
+      [weakSelf copyAnnotatedImage:nil];
+    };
+    panel.onUndoMarkup = ^BOOL {
+      if (weakSelf.activeCanvas.shapes.count &&
+          (!weakSelf.activeField.stringValue.length ||
+           weakSelf.activeField.currentEditor == nil)) {
+          [weakSelf markupUndo:nil];
+          return YES;
+      }
+      return NO;
+    };
 
-    NSView *tSep = [[NSView alloc] initWithFrame:NSMakeRect(tx + 8, 9, 1, 20)];
-    tSep.wantsLayer = YES;
-    tSep.layer.backgroundColor = arHairlineColor().CGColor;
+    ARDynamicBox *tSep = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(tbW - 213, 9, 1, 20)];
+    tSep.bgColor = arHairlineColor();
     [toolBar addSubview:tSep];
 
     NSArray<NSColor *> *palette = markupPalette();
     NSMutableArray<NSButton *> *swatches = [NSMutableArray array];
-    CGFloat sx = tx + 16.5;
+    CGFloat sx = tbW - 204;
     for (NSUInteger i = 0; i < palette.count; i++) {
         ARSwatchButton *sb = [[ARSwatchButton alloc] initWithFrame:NSMakeRect(sx, 8, 22, 22)];
         sb.tag = (NSInteger)i;
@@ -3097,28 +3451,34 @@ static void flushWindowServer(void) {
         sb.action = @selector(markupColorChanged:);
         [toolBar addSubview:sb];
         [swatches addObject:sb];
-        sx += 24;
+        sx += 23;
     }
     self.colorSwatchBtns = swatches;
 
-    NSView *tSep2 = [[NSView alloc] initWithFrame:NSMakeRect(W - 40 - 76, 9, 1, 20)];
-    tSep2.wantsLayer = YES;
-    tSep2.layer.backgroundColor = arHairlineColor().CGColor;
+    ARDynamicBox *tSep2 = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(tbW - 105, 9, 1, 20)];
+    tSep2.bgColor = arHairlineColor();
     [toolBar addSubview:tSep2];
 
+    ARActionButton *copyImgBtn =
+        actionBtn(toolBar, @"", NSMakeRect(tbW - 96, 5, 28, 28), self,
+                  @selector(copyAnnotatedImage:), ARBtnGhost, @"photo.on.rectangle");
+    copyImgBtn.cornerRadius = 7;
+    copyImgBtn.toolTip = L(@"复制带标注图片 (⌘⇧C)", @"Copy Annotated Image (⌘⇧C)");
+    self.composeCopyImgBtn = copyImgBtn;
+
+    ARActionButton *undoBtn =
+        actionBtn(toolBar, @"", NSMakeRect(tbW - 66, 5, 28, 28), self, @selector(markupUndo:),
+                  ARBtnGhost, @"arrow.uturn.backward");
+    undoBtn.cornerRadius = 7;
+    undoBtn.enabled = NO;
+    undoBtn.toolTip = L(@"撤销上一笔 (⌘Z)", @"Undo last stroke (⌘Z)");
+
     ARActionButton *clearBtn =
-        actionBtn(toolBar, @"", NSMakeRect(W - 40 - 36, 5, 28, 28), self, @selector(markupClear:),
+        actionBtn(toolBar, @"", NSMakeRect(tbW - 36, 5, 28, 28), self, @selector(markupClear:),
                   ARBtnGhost, @"trash");
     clearBtn.cornerRadius = 7;
     clearBtn.enabled = NO;
     clearBtn.toolTip = L(@"清除全部标注", @"Clear all markup");
-
-    ARActionButton *undoBtn =
-        actionBtn(toolBar, @"", NSMakeRect(W - 40 - 68, 5, 28, 28), self, @selector(markupUndo:),
-                  ARBtnGhost, @"arrow.uturn.backward");
-    undoBtn.cornerRadius = 7;
-    undoBtn.enabled = NO;
-    undoBtn.toolTip = L(@"撤销上一笔", @"Undo last stroke");
 
     // Studio canvas frame (zero harsh black border; soft drop-shadowed crop on micro-dot backdrop)
     NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
@@ -3201,12 +3561,11 @@ static void flushWindowServer(void) {
     }
 
     // Elevated input card
-    NSView *fieldBox = [[NSView alloc] initWithFrame:NSMakeRect(20, 76, W - 40, 88)];
-    fieldBox.wantsLayer = YES;
-    fieldBox.layer.cornerRadius = 10;
-    fieldBox.layer.borderWidth = 1.0;
-    fieldBox.layer.borderColor = arCardBorder().CGColor;
-    fieldBox.layer.backgroundColor = arCardBg().CGColor;
+    ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 76, W - 40, 88)];
+    fieldBox.cornerRadius = 10;
+    fieldBox.borderWidth = 1.0;
+    fieldBox.borderColor = arCardBorder();
+    fieldBox.bgColor = arCardBg();
     [bg addSubview:fieldBox];
 
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 8, W - 64, 72)];
@@ -3233,40 +3592,31 @@ static void flushWindowServer(void) {
     [bg addSubview:valLabel];
 
     // Elevated footer bar matching the main client window architecture
-    NSView *cmpFooter = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
-    cmpFooter.wantsLayer = YES;
-    cmpFooter.layer.backgroundColor = arCardBg().CGColor;
+    ARDynamicBox *cmpFooter = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
+    cmpFooter.bgColor = arCardBg();
     [bg addSubview:cmpFooter];
     hairline(cmpFooter, 0, 61, W);
 
     NSString *sendTitle = [self composeSendTitleForLinked:linked];
-    CGFloat sw = MAX(124, ceil([sendTitle sizeWithAttributes:@{
-                              NSFontAttributeName : [NSFont systemFontOfSize:12.5
-                                                                      weight:NSFontWeightMedium]
-                          }]
-                                   .width) +
-                              40);
     ARActionButton *sendBtn =
-        actionBtn(cmpFooter, sendTitle, NSMakeRect(W - sw - 20, 15, sw, 32), self,
+        actionBtn(cmpFooter, sendTitle, NSMakeRect(W - 144, 15, 124, 32), self,
                   @selector(submitComposer:), ARBtnPrimary, @"paperplane.fill");
     sendBtn.cornerRadius = 8.5;
     sendBtn.keyEquivalent = @"\r";
+    self.composeSendBtn = sendBtn;
 
-    NSString *qTitle = L(@"加入队列", @"Queue");
-    CGFloat qw = arUseEnglish() ? 86 : 94;
     ARActionButton *queueBtn =
-        actionBtn(cmpFooter, qTitle, NSMakeRect(W - sw - qw - 28, 15, qw, 32), self,
+        actionBtn(cmpFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - 246, 15, 94, 32), self,
                   @selector(queueComposer:), ARBtnSecondary, @"tray.and.arrow.down");
     queueBtn.cornerRadius = 8.5;
+    self.composeQueueBtn = queueBtn;
 
-    if (linked) {
-        NSString *mTitle = L(@"仅复制 MD", @"Copy MD");
-        CGFloat mw = arUseEnglish() ? 94 : 102;
-        ARActionButton *mdBtn =
-            actionBtn(cmpFooter, mTitle, NSMakeRect(W - sw - qw - mw - 36, 15, mw, 32), self,
-                      @selector(copyMarkdownComposer:), ARBtnSecondary, @"doc.on.doc");
-        mdBtn.cornerRadius = 8.5;
-    }
+    ARActionButton *mdBtn =
+        actionBtn(cmpFooter, L(@"仅复制 MD", @"Copy MD"), NSMakeRect(W - 356, 15, 102, 32), self,
+                  @selector(copyMarkdownComposer:), ARBtnSecondary, @"doc.on.doc");
+    mdBtn.cornerRadius = 8.5;
+    self.composeMdBtn = mdBtn;
+    [self reflowComposeFooterForLinked:linked];
 
     ARActionButton *cancelBtn =
         actionBtn(cmpFooter, L(@"取消", @"Cancel"), NSMakeRect(20, 15, 72, 32), self,
@@ -3381,18 +3731,17 @@ static void flushWindowServer(void) {
     NSString *agentTag =
         linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
                : L(@"手动复制", @"Copy MD");
-    CGFloat bw = MIN(200, MAX(68, ceil([agentTag sizeWithAttributes:@{
-                                      NSFontAttributeName : [NSFont systemFontOfSize:11
-                                                                              weight:NSFontWeightSemibold]
-                                  }]
-                                           .width) +
-                                      22));
-    ARPillView *badge = pillBadge(
-        root, agentTag, NSMakeRect(W - bw - 20, 38, bw, 22),
-        linked ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-        linked ? [NSColor.systemGreenColor colorWithAlphaComponent:0.13] : arSubtleSurface());
-    if (linked)
-        badge.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.30];
+    NSFont *qbf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    CGFloat bw = MIN(200, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : qbf}].width) + 34));
+    ARActionButton *qSwitch =
+        actionBtn(root, agentTag, NSMakeRect(W - bw - 20, 36, bw, 24), self,
+                  @selector(showComposeReceiverMenu:), linked ? ARBtnTint : ARBtnSubtle,
+                  @"chevron.down");
+    qSwitch.cornerRadius = 12;
+    qSwitch.font = qbf;
+    qSwitch.symbolTrailing = YES;
+    qSwitch.symbolPointSize = 9.5;
+    qSwitch.toolTip = L(@"点击 1 秒切换接收 Agent 或会话", @"Click to switch receiver agent/chat");
 
     NSScrollView *list = scroller(root, NSMakeRect(20, 80, W - 40, listAreaH));
     NSView *doc = list.documentView;
@@ -3438,9 +3787,9 @@ static void flushWindowServer(void) {
     }
     doc.frame = NSMakeRect(0, 0, W - 40, MAX(listAreaH, n * 74));
 
-    NSView *foot = [[ARStack alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
-    foot.wantsLayer = YES;
-    foot.layer.backgroundColor = arCardBg().CGColor;
+    ARDynamicBox *foot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
+    foot.flippedCoords = YES;
+    foot.bgColor = arCardBg();
     [root addSubview:foot];
     hairline(foot, 0, 0, W);
 

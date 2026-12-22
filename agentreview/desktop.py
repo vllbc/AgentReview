@@ -284,13 +284,23 @@ def send(data, tid):
         ):
             v = entry.get(k)
             if isinstance(v, str) and v.strip():
-                item[k] = v.strip()[:limit]
+                val = v.strip()[:limit]
+                if k == "ocr_text":
+                    val = messages.redact_secrets(val)
+                item[k] = val
         if safe_url:
-            item["url"] = safe_url
+            item["url"] = messages.redact_secrets(safe_url)
         for rk in ("screen_rect", "window_rect", "relative_box"):
             rect = _clean_rect(entry.get(rk))
             if rect:
                 item[rk] = rect
+        size_pt = _clean_rect(entry.get("size_pt"), length=2)
+        if size_pt and size_pt[0] > 0 and size_pt[1] > 0:
+            item["size_pt"] = size_pt
+        if isinstance(entry.get("scale"), (int, float)) and 0.5 <= float(entry["scale"]) <= 4.0:
+            item["scale"] = round(float(entry["scale"]), 2)
+        if entry.get("appearance") in ("dark", "light"):
+            item["appearance"] = entry["appearance"]
         elem = _sanitize_element(entry.get("element"))
         if elem:
             item["element"] = elem
@@ -302,6 +312,9 @@ def send(data, tid):
             ocr_text=item.get("ocr_text"),
             cursor_hex=item.get("cursor_hex"),
             relative_box=item.get("relative_box"),
+            size_pt=item.get("size_pt"),
+            scale=item.get("scale"),
+            appearance=item.get("appearance"),
             crop_path=str(crop_file),
         )
         rich_entries.append(meta)
