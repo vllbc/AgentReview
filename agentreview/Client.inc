@@ -354,7 +354,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         ARRow *row = choiceRow(list.documentView, NSMakeRect(0, n * 42, rowW, 38), self,
                                @selector(selectAgent:), n, selected, item[@"name"]);
         NSString *sym = symbols[key] ?: @"dot.radiowaves.left.and.right";
-        iconBadge(row, sym, arAgentTint(key), NSMakeRect(10, 7, 24, 24));
+        agentIconBadge(row, key, item[@"app"], sym, NSMakeRect(10, 7, 24, 24));
         NSTextField *name = caption(row, item[@"name"], NSMakeRect(42, 9, rowW - 66, 19), 13,
                                     selected);
         name.textColor = NSColor.labelColor;
@@ -442,8 +442,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         @"manual" : @"doc.on.doc.fill",
         @"gemini" : @"sparkles"
     };
-    iconBadge(v, hdrSyms[key] ?: @"dot.radiowaves.left.and.right", arAgentTint(key),
-              NSMakeRect(pad, 30, 32, 32));
+    agentIconBadge(v, key, agent[@"app"], hdrSyms[key] ?: @"dot.radiowaves.left.and.right",
+                   NSMakeRect(pad, 30, 32, 32));
     NSTextField *hdrTitle =
         caption(v, agent[@"name"], NSMakeRect(pad + 42, 26, W - pad * 2 - 300, 26), 20, YES);
     hdrTitle.font = [NSFont systemFontOfSize:20 weight:NSFontWeightBold];

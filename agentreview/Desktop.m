@@ -561,8 +561,8 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 - (void)drawRect:(NSRect)dirtyRect {
     NSColor *bg = self.hovered ? (self.hoverColor ?: self.fillColor) : self.fillColor;
     NSRect pillR = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:pillR xRadius:12.5 yRadius:12.5];
     if ((bg && bg.alphaComponent > 0.001) || self.borderColor) {
-        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:pillR xRadius:12.5 yRadius:12.5];
         if (bg && bg.alphaComponent > 0.001) {
             [bg setFill];
             [bp fill];
@@ -574,14 +574,19 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
             [bp stroke];
         }
     }
+    [NSGraphicsContext saveGraphicsState];
+    [bp addClip];
     NSString *text = self.pillTitle ?: @"";
     NSColor *fg = self.textColor ?: NSColor.whiteColor;
     NSFont *font = self.isMonospace
                        ? [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold]
                        : [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
     NSDictionary *attrs = @{
         NSFontAttributeName : font,
         NSForegroundColorAttributeName : fg,
+        NSParagraphStyleAttributeName : ps,
     };
     NSSize sz = text.length ? [text sizeWithAttributes:attrs] : NSZeroSize;
 
@@ -601,9 +606,13 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
             [iconImg unlockFocus];
         }
     }
+    CGFloat padX = text.length ? 9.0 : 0.0;
     CGFloat gap = (iconImg && text.length) ? 4.5 : 0.0;
-    CGFloat totalW = (iconImg ? iconImg.size.width : 0) + gap + sz.width;
-    CGFloat x = floor((self.bounds.size.width - totalW) * 0.5);
+    CGFloat iconW = iconImg ? iconImg.size.width : 0.0;
+    CGFloat maxTextW = MAX(0.0, self.bounds.size.width - padX * 2.0 - iconW - gap);
+    CGFloat drawTextW = MIN(ceil(sz.width), maxTextW);
+    CGFloat totalW = iconW + gap + drawTextW;
+    CGFloat x = MAX(padX, floor((self.bounds.size.width - totalW) * 0.5));
     if (iconImg) {
         CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
         [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
@@ -612,12 +621,13 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
                    fraction:1.0
              respectFlipped:YES
                       hints:nil];
-        x += iconImg.size.width + gap;
+        x += iconW + gap;
     }
-    if (text.length) {
+    if (text.length && drawTextW > 1.0) {
         CGFloat ty = floor((self.bounds.size.height - sz.height) * 0.5) - 0.5;
-        [text drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
+        [text drawInRect:NSMakeRect(x, ty, drawTextW + 1.0, sz.height + 2.0) withAttributes:attrs];
     }
+    [NSGraphicsContext restoreGraphicsState];
 }
 @end
 
@@ -895,6 +905,7 @@ static NSImage *statusIcon(void) {
 
 @interface Desk : NSObject <NSApplicationDelegate, NSMenuDelegate, AVCaptureFileOutputRecordingDelegate, NSWindowDelegate, NSSearchFieldDelegate, NSTextFieldDelegate>
 @property(strong) NSStatusItem *item;
+@property(strong) NSMenu *statusMenu;
 @property(copy) NSString *target;
 @property(copy) NSString *label;
 @property(copy) NSString *pythonPath;
@@ -1443,7 +1454,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [self updateLabel];
     [self refreshPermissionMenu];
 
-    self.item.menu = menu;
+    self.statusMenu = menu;
+    self.item.menu = nil;
+    self.item.button.target = self;
+    self.item.button.action = @selector(statusItemClicked:);
+    [self.item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
     [self loadQueueFromDisk];
 
     [self setupFloatingDock];
@@ -1685,9 +1700,12 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         self.dockSendBtn.hoverColor = self.dockSendBtn.fillColor;
         self.dockSendBtn.symbolName = @"checkmark.circle.fill";
         self.dockSendBtn.symbolColor = NSColor.whiteColor;
-        self.dockSendBtn.pillTitle = self.dockToast;
+        NSString *toastClean = self.dockToast;
+        if ([toastClean hasPrefix:@"✓ "])
+            toastClean = [toastClean substringFromIndex:2];
+        self.dockSendBtn.pillTitle = toastClean;
         NSFont *tf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-        CGFloat tw = MIN(220, MAX(86, ceil([self.dockToast sizeWithAttributes:@{NSFontAttributeName : tf}].width) + 34));
+        CGFloat tw = MIN(288, MAX(88, ceil([toastClean sizeWithAttributes:@{NSFontAttributeName : tf}].width) + 38));
         self.dockSendBtn.frame = NSMakeRect(x, 6, tw, 26);
         [self.dockSendBtn setNeedsDisplay:YES];
         x += tw + 4;
@@ -2639,16 +2657,37 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     });
 }
 
+- (void)statusItemClicked:(id)sender {
+    NSEvent *ev = NSApp.currentEvent;
+    BOOL rightClick = (ev.type == NSEventTypeRightMouseUp) ||
+                      ((ev.modifierFlags & NSEventModifierFlagControl) != 0);
+    if (rightClick) {
+        self.item.menu = self.statusMenu;
+        [self.item.button performClick:nil];
+        self.item.menu = nil;
+    } else {
+        [self showClient:nil];
+    }
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    if (menu == self.statusMenu)
+        self.item.menu = nil;
+}
+
 - (void)flashDockToast:(NSString *)text {
     arHaptic(NSHapticFeedbackPatternGeneric);
     self.dockToast = text;
     self.item.button.title = @" ✓";
-    if (!self.dockPanel.isVisible)
+    if (self.dockPanel.isVisible)
+        [self layoutFloatingDock];
+    else
         [self showFloatingHudToast:text];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       self.dockToast = nil;
       [self.toastPanel orderOut:nil];
       [self updateBadgeTitle];
+      [self layoutFloatingDock];
       [self syncFloatingDock];
     });
 }
@@ -2878,6 +2917,231 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     [self dispatchItems:batch];
 }
 
+static BOOL isCanvasSlideApp(NSString *bundleId) {
+    if (!bundleId.length)
+        return NO;
+    for (NSString *prefix in @[
+             @"com.microsoft.Powerpoint", @"com.apple.iWork.Keynote", @"com.kingsoft.wpsoffice",
+             @"com.apple.Preview", @"com.figma.", @"com.bohemiancoding.sketch",
+             @"com.adobe.Acrobat", @"com.adobe.Reader", @"com.readdle.PDFExpert",
+             @"com.apple.freeform"
+         ]) {
+        if ([bundleId hasPrefix:prefix])
+            return YES;
+    }
+    return NO;
+}
+
+static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect screenFrame,
+                                                      CGFloat primaryTop, NSRect winQuartz) {
+    if (!cg)
+        return @[];
+    CGRect screenQ = CGRectMake(screenFrame.origin.x, primaryTop - NSMaxY(screenFrame),
+                                screenFrame.size.width, screenFrame.size.height);
+    CGRect roiQ = (!NSIsEmptyRect(winQuartz) && winQuartz.size.width > 80 && winQuartz.size.height > 80)
+                      ? CGRectIntersection(NSRectToCGRect(winQuartz), screenQ)
+                      : screenQ;
+    if (CGRectIsEmpty(roiQ) || roiQ.size.width < 60 || roiQ.size.height < 60)
+        roiQ = screenQ;
+
+    size_t pw = CGImageGetWidth(cg), ph = CGImageGetHeight(cg);
+    if (pw < 32 || ph < 32)
+        return @[];
+    CGFloat sx = (CGFloat)pw / MAX(1.0, screenQ.size.width);
+    CGFloat sy = (CGFloat)ph / MAX(1.0, screenQ.size.height);
+    CGRect cropPx = CGRectIntersection(
+        CGRectIntegral(CGRectMake((roiQ.origin.x - screenQ.origin.x) * sx,
+                                  (roiQ.origin.y - screenQ.origin.y) * sy,
+                                  roiQ.size.width * sx, roiQ.size.height * sy)),
+        CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph));
+    if (CGRectIsEmpty(cropPx) || cropPx.size.width < 32 || cropPx.size.height < 32)
+        return @[];
+    CGImageRef roiCG = CGImageCreateWithImageInRect(cg, cropPx);
+    if (!roiCG)
+        return @[];
+
+    VNRecognizeTextRequest *textReq = [[VNRecognizeTextRequest alloc] init];
+    textReq.recognitionLevel = VNRequestTextRecognitionLevelFast;
+    textReq.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
+    textReq.usesLanguageCorrection = NO;
+
+    VNDetectRectanglesRequest *rectReq = [[VNDetectRectanglesRequest alloc] init];
+    rectReq.maximumObservations = 18;
+    rectReq.minimumConfidence = 0.55f;
+    rectReq.minimumSize = 0.04f;
+    rectReq.minimumAspectRatio = 0.12f;
+
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:roiCG options:@{}];
+    [handler performRequests:@[ textReq, rectReq ] error:nil];
+    CGImageRelease(roiCG);
+
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *textLines = [NSMutableArray array];
+    CGFloat roiArea = roiQ.size.width * roiQ.size.height;
+
+    for (VNRecognizedTextObservation *obs in textReq.results) {
+        VNRecognizedText *top = [obs topCandidates:1].firstObject;
+        NSString *str = [top.string
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!str.length)
+            continue;
+        CGRect bb = obs.boundingBox;
+        CGFloat qx = roiQ.origin.x + bb.origin.x * roiQ.size.width - 4.0;
+        CGFloat qy = roiQ.origin.y + (1.0 - CGRectGetMaxY(bb)) * roiQ.size.height - 3.0;
+        CGFloat qw = bb.size.width * roiQ.size.width + 8.0;
+        CGFloat qh = bb.size.height * roiQ.size.height + 6.0;
+        if (qw < 12 || qh < 10)
+            continue;
+        NSRect qr = NSMakeRect(qx, qy, qw, qh);
+        NSString *shortTxt = str.length > 22 ? [[str substringToIndex:22] stringByAppendingString:@"…"] : str;
+        NSDictionary *entry = @{
+            @"rect" : [NSValue valueWithRect:qr],
+            @"label" : [NSString stringWithFormat:@"幻灯片文本 · %@", shortTxt],
+            @"meta" : @{@"role" : @"SlideText", @"text" : str},
+            @"text" : str,
+            @"is_visual" : @YES,
+        };
+        [textLines addObject:entry];
+        [out addObject:entry];
+    }
+
+    // Group vertically adjacent text lines into paragraph / bullet blocks for easy slide selection
+    [textLines sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      NSRect ra = [a[@"rect"] rectValue], rb = [b[@"rect"] rectValue];
+      if (fabs(ra.origin.y - rb.origin.y) > 8.0)
+          return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
+      return ra.origin.x < rb.origin.x ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    NSMutableArray<NSMutableDictionary *> *blocks = [NSMutableArray array];
+    for (NSDictionary *ln in textLines) {
+        NSRect r = [ln[@"rect"] rectValue];
+        NSMutableDictionary *merged = nil;
+        for (NSMutableDictionary *blk in blocks) {
+            NSRect br = [blk[@"rect"] rectValue];
+            CGFloat vGap = r.origin.y - NSMaxY(br);
+            CGFloat maxGap = MAX(18.0, r.size.height * 1.15);
+            BOOL hOverlap = (MIN(NSMaxX(br), NSMaxX(r)) - MAX(NSMinX(br), NSMinX(r))) > -24.0;
+            BOOL leftAligned = fabs(NSMinX(br) - NSMinX(r)) < 36.0;
+            if (vGap >= -r.size.height * 0.6 && vGap <= maxGap && (hOverlap || leftAligned)) {
+                merged = blk;
+                break;
+            }
+        }
+        if (merged) {
+            NSRect u = NSUnionRect([merged[@"rect"] rectValue], r);
+            merged[@"rect"] = [NSValue valueWithRect:u];
+            merged[@"count"] = @([merged[@"count"] integerValue] + 1);
+            [(NSMutableArray *)merged[@"lines"] addObject:ln[@"text"]];
+        } else {
+            [blocks addObject:[@{
+                @"rect" : [NSValue valueWithRect:r],
+                @"count" : @1,
+                @"lines" : [NSMutableArray arrayWithObject:ln[@"text"]],
+            } mutableCopy]];
+        }
+    }
+    for (NSMutableDictionary *blk in blocks) {
+        if ([blk[@"count"] integerValue] < 2)
+            continue;
+        NSRect br = NSInsetRect([blk[@"rect"] rectValue], -4.0, -3.0);
+        if (br.size.width * br.size.height > roiArea * 0.72)
+            continue;
+        NSString *joined = [(NSArray *)blk[@"lines"] componentsJoinedByString:@"\n"];
+        NSString *first = [(NSArray *)blk[@"lines"] firstObject] ?: @"";
+        NSString *shortTxt = first.length > 20 ? [[first substringToIndex:20] stringByAppendingString:@"…"] : first;
+        [out addObject:@{
+            @"rect" : [NSValue valueWithRect:br],
+            @"label" : [NSString stringWithFormat:@"文本框 · %@", shortTxt],
+            @"meta" : @{@"role" : @"SlideTextBlock", @"text" : joined},
+            @"text" : joined,
+            @"is_visual" : @YES,
+        }];
+    }
+
+    // Add detected cards, charts, tables, images & slide shapes
+    for (VNRectangleObservation *rob in rectReq.results) {
+        CGRect bb = rob.boundingBox;
+        CGFloat qx = roiQ.origin.x + bb.origin.x * roiQ.size.width;
+        CGFloat qy = roiQ.origin.y + (1.0 - CGRectGetMaxY(bb)) * roiQ.size.height;
+        CGFloat qw = bb.size.width * roiQ.size.width;
+        CGFloat qh = bb.size.height * roiQ.size.height;
+        CGFloat area = qw * qh;
+        if (qw < 28 || qh < 22 || area > roiArea * 0.76)
+            continue;
+        [out addObject:@{
+            @"rect" : [NSValue valueWithRect:NSMakeRect(qx, qy, qw, qh)],
+            @"label" : L(@"幻灯片图形 / 区块", @"Slide Shape / Card"),
+            @"meta" : @{@"role" : @"SlideShape"},
+            @"is_visual" : @YES,
+        }];
+    }
+    return out;
+}
+
+static NSArray<NSDictionary *> *visualElementChainAt(NSArray<NSDictionary *> *visElems, NSPoint qPt) {
+    if (!visElems.count)
+        return nil;
+    NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
+    for (NSDictionary *el in visElems) {
+        NSRect r = [el[@"rect"] rectValue];
+        if (NSPointInRect(qPt, NSInsetRect(r, -4.0, -4.0)))
+            [hits addObject:el];
+    }
+    if (!hits.count)
+        return nil;
+    [hits sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      NSRect ra = [a[@"rect"] rectValue], rb = [b[@"rect"] rectValue];
+      CGFloat aa = ra.size.width * ra.size.height, ab = rb.size.width * rb.size.height;
+      return aa < ab ? NSOrderedAscending : (aa > ab ? NSOrderedDescending : NSOrderedSame);
+    }];
+    // Deduplicate nearly identical boxes
+    NSMutableArray<NSDictionary *> *dedup = [NSMutableArray array];
+    for (NSDictionary *h in hits) {
+        NSRect r = [h[@"rect"] rectValue];
+        BOOL dup = NO;
+        for (NSDictionary *prev in dedup) {
+            NSRect pr = [prev[@"rect"] rectValue];
+            if (fabs(pr.origin.x - r.origin.x) < 6 && fabs(pr.origin.y - r.origin.y) < 6 &&
+                fabs(pr.size.width - r.size.width) < 10 && fabs(pr.size.height - r.size.height) < 10) {
+                dup = YES;
+                break;
+            }
+        }
+        if (!dup && dedup.count < 5)
+            [dedup addObject:h];
+    }
+    return dedup.count ? dedup : nil;
+}
+
+static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *axChain,
+                                                       NSArray<NSDictionary *> *visChain,
+                                                       NSRect winQuartz,
+                                                       BOOL preferVisual) {
+    if (!visChain.count)
+        return axChain;
+    if (!axChain.count)
+        return visChain;
+    NSDictionary *firstAX = axChain.firstObject;
+    NSRect axR = [firstAX[@"rect"] rectValue];
+    CGFloat winArea = NSIsEmptyRect(winQuartz) ? 0 : (winQuartz.size.width * winQuartz.size.height);
+    CGFloat axArea = axR.size.width * axR.size.height;
+    NSString *axRole = firstAX[@"meta"][@"role"] ?: @"";
+    BOOL axHasText = [firstAX[@"meta"][@"text"] length] > 0 || [firstAX[@"meta"][@"title"] length] > 0;
+    BOOL axIsCoarseCanvas =
+        (winArea > 0 && axArea > winArea * 0.36) ||
+        ([axRole isEqual:@"AXLayoutArea"] || [axRole isEqual:@"AXImage"] ||
+         ([axRole isEqual:@"AXGroup"] && !axHasText && axArea > 26000));
+    if (preferVisual || axIsCoarseCanvas) {
+        NSMutableArray<NSDictionary *> *merged = [visChain mutableCopy];
+        for (NSDictionary *a in axChain) {
+            if (merged.count < 6)
+                [merged addObject:a];
+        }
+        return merged;
+    }
+    return axChain;
+}
+
 - (NSRect)selectRegionForApp:(NSRunningApplication *)targetApp
                         info:(NSMutableDictionary *)info
                   allowHover:(BOOL)allowHover {
@@ -2906,13 +3170,13 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
 
     NSImage *frozenImg = info[@"_frozen_img"];
     NSScreen *frozenScreen = info[@"_frozen_screen"];
+    BOOL preferVisualSlide = isCanvasSlideApp(targetApp.bundleIdentifier);
+    BOOL hasVisualFallback = allowHover && frozenImg != nil && frozenScreen != nil;
     NSString *hintStr =
-        canInspect
-            ? @"悬停点选 · Tab/滚轮 扩父级 · Space 选整窗 · C 复制色值 · Esc 取消"
+        (canInspect || hasVisualFallback)
+            ? @"悬停点选元素 · Tab/滚轮 扩父级 · Space 选整窗 · C 复制色值 · Esc 取消"
             : (allowHover
-                   ? (AXIsProcessTrusted()
-                          ? @"拖拽框选区域 · C 复制色值 · Esc 取消"
-                          : @"拖拽框选区域 · C 复制色值 · 开启辅助功能可点选元素 · Esc 取消")
+                   ? @"拖拽框选区域 · C 复制色值 · Esc 取消"
                    : @"拖拽框选要录屏的区域（至少 20×20） · Esc 取消");
 
     NSMutableArray<SelectionPanel *> *panels = [NSMutableArray array];
@@ -2978,32 +3242,72 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     __block BOOL dragging = NO;
     BOOL movedEnough = NO;
 
-    // Async coalesced AX hover state (0 ms Main Thread stall even on heavy Chrome/Electron DOMs!)
+    // Async coalesced AX + Apple Vision slide-element hover state (0 ms Main Thread stall!)
     __block BOOL axProbeClosed = NO;
     __block BOOL axProbeBusy = NO;
     __block BOOL axHasPending = NO;
     __block NSPoint axPendingQuartz = NSZeroPoint;
     __block NSArray<NSDictionary *> *axLatestResult = nil;
     __block BOOL axHasResult = NO;
+    __block NSArray<NSDictionary *> *visualElements = nil;
     dispatch_queue_t hoverQ = self.hoverAxQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    // Kick off on-device Apple Vision slide/canvas element detection (~35 ms) in parallel!
+    if (hasVisualFallback && shades[activeIdx].backdropCG) {
+        CGImageRef scanCG = CGImageRetain(shades[activeIdx].backdropCG);
+        NSRect scanScreenFrame = frozenScreen.frame;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          NSArray<NSDictionary *> *built =
+              arBuildVisualElements(scanCG, scanScreenFrame, primaryTop, winQuartz);
+          CGImageRelease(scanCG);
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (axProbeClosed || !built.count)
+                return;
+            visualElements = built;
+            if (!dragging) {
+                NSPoint spNow = NSEvent.mouseLocation;
+                axPendingQuartz = NSMakePoint(spNow.x, primaryTop - spNow.y);
+                axHasPending = YES;
+                [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                                    location:NSZeroPoint
+                                               modifierFlags:0
+                                                   timestamp:0
+                                                windowNumber:0
+                                                     context:nil
+                                                     subtype:78
+                                                       data1:0
+                                                       data2:0]
+                         atStart:NO];
+            }
+          });
+        });
+    }
 
     __block void (^kickHoverProbe)(void);
     __weak __block void (^weakKickHoverProbe)(void);
     kickHoverProbe = ^{
-      if (axProbeClosed || axProbeBusy || !axHasPending || !targetEl)
+      if (axProbeClosed || axProbeBusy || !axHasPending)
+          return;
+      if (!targetEl && !visualElements.count)
           return;
       axProbeBusy = YES;
       axHasPending = NO;
       NSPoint qPt = axPendingQuartz;
-      AXUIElementRef retainedEl = (AXUIElementRef)CFRetain(targetEl);
+      NSArray<NSDictionary *> *visSnap = visualElements;
+      AXUIElementRef retainedEl = targetEl ? (AXUIElementRef)CFRetain(targetEl) : NULL;
       dispatch_async(hoverQ, ^{
-        NSArray<NSDictionary *> *found = inspectElementChainAt(retainedEl, qPt, winQuartz);
-        CFRelease(retainedEl);
+        NSArray<NSDictionary *> *axFound =
+            retainedEl ? inspectElementChainAt(retainedEl, qPt, winQuartz) : nil;
+        if (retainedEl)
+            CFRelease(retainedEl);
+        NSArray<NSDictionary *> *visFound = visualElementChainAt(visSnap, qPt);
+        NSArray<NSDictionary *> *merged =
+            mergeAXWithVisualChain(axFound, visFound, winQuartz, preferVisualSlide);
         dispatch_async(dispatch_get_main_queue(), ^{
           axProbeBusy = NO;
           if (axProbeClosed)
               return;
-          axLatestResult = found;
+          axLatestResult = merged;
           axHasResult = YES;
           [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                               location:NSZeroPoint
@@ -3088,11 +3392,17 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
             }
             continue;
         }
+        if (e.type == NSEventTypeApplicationDefined && e.subtype == 78) {
+            if (!dragging)
+                kickHoverProbe();
+            continue;
+        }
         if ((e.type == NSEventTypeKeyDown && e.keyCode == kVK_Escape) ||
             e.type == NSEventTypeRightMouseDown)
             break;
 
-        if (e.type == NSEventTypeScrollWheel && !dragging && canInspect && hoverChain.count > 1) {
+        if (e.type == NSEventTypeScrollWheel && !dragging && (canInspect || visualElements.count) &&
+            hoverChain.count > 1) {
             if (e.scrollingDeltaY > 1.5 && hoverDepth + 1 < hoverChain.count) {
                 hoverDepth++;
                 applyHoverVisual();
@@ -3121,7 +3431,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
                 }
                 continue;
             }
-            if (canInspect && hoverChain.count > 1 &&
+            if ((canInspect || visualElements.count) && hoverChain.count > 1 &&
                 (e.keyCode == kVK_Tab || e.keyCode == kVK_UpArrow || e.keyCode == kVK_DownArrow)) {
                 BOOL up = (e.keyCode == kVK_UpArrow) ||
                           (e.keyCode == kVK_Tab && !(e.modifierFlags & NSEventModifierFlagShift));
@@ -3156,7 +3466,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
                     }
                 }
             }
-            if (canInspect) {
+            if (canInspect || visualElements.count) {
                 axPendingQuartz = NSMakePoint(sp.x, primaryTop - sp.y);
                 axHasPending = YES;
                 kickHoverProbe();
@@ -3171,9 +3481,12 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
                 info[@"cursor_hex"] = shades[dragPanelIdx].cursorHex;
             dragging = YES;
             movedEnough = NO;
-            if (canInspect && !hoverChain.count) {
-                hoverChain = inspectElementChainAt(
-                    targetEl, NSMakePoint(startScreen.x, primaryTop - startScreen.y), winQuartz);
+            if ((canInspect || visualElements.count) && !hoverChain.count) {
+                NSPoint clickQ = NSMakePoint(startScreen.x, primaryTop - startScreen.y);
+                NSArray<NSDictionary *> *axClick =
+                    canInspect ? inspectElementChainAt(targetEl, clickQ, winQuartz) : nil;
+                NSArray<NSDictionary *> *visClick = visualElementChainAt(visualElements, clickQ);
+                hoverChain = mergeAXWithVisualChain(axClick, visClick, winQuartz, preferVisualSlide);
                 hoverDepth = 0;
             }
         } else if (dragging &&

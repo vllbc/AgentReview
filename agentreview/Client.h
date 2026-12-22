@@ -262,8 +262,185 @@ static NSColor *arAgentTint(NSString *key) {
 }
 @end
 
+static NSCache<NSString *, NSImage *> *arAgentIconCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      cache = [NSCache new];
+      cache.countLimit = 32;
+    });
+    return cache;
+}
+
+static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat size) {
+    NSString *key = agentKey ?: @"";
+    NSString *cacheKey = [NSString stringWithFormat:@"%@::%@::%.0f", key, appPath ?: @"", size];
+    NSImage *cached = [arAgentIconCache() objectForKey:cacheKey];
+    if (cached)
+        return cached;
+
+    // 1. Prefer the authentic official macOS .app icon when installed on this Mac
+    if (appPath.length && [NSFileManager.defaultManager fileExistsAtPath:appPath]) {
+        NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:appPath];
+        if (realIcon) {
+            NSImage *sized = [realIcon copy];
+            sized.size = NSMakeSize(size, size);
+            [arAgentIconCache() setObject:sized forKey:cacheKey];
+            return sized;
+        }
+    }
+    // Check common app bundle locations even for CLI-discovered agents
+    NSDictionary<NSString *, NSArray<NSString *> *> *knownApps = @{
+        @"t3" : @[ @"/Applications/T3 Code.app", @"/Applications/T3 Code (Beta).app" ],
+        @"claude" : @[ @"/Applications/Claude.app" ],
+        @"codex" : @[ @"/Applications/Codex.app" ],
+        @"agy" : @[ @"/Applications/Antigravity.app" ],
+        @"cursor" : @[ @"/Applications/Cursor.app" ],
+        @"windsurf" : @[ @"/Applications/Windsurf.app" ],
+        @"zed" : @[ @"/Applications/Zed.app" ],
+        @"vscode" : @[ @"/Applications/Visual Studio Code.app" ],
+    };
+    for (NSString *cand in knownApps[key] ?: @[]) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
+            NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:cand];
+            if (realIcon) {
+                NSImage *sized = [realIcon copy];
+                sized.size = NSMakeSize(size, size);
+                [arAgentIconCache() setObject:sized forKey:cacheKey];
+                return sized;
+            }
+        }
+    }
+
+    // 2. Crisp vector brand marks for CLI-only coding agents (Claude Code, Codex, Gemini, Pi, OpenCode, T3)
+    if (![@[ @"claude", @"codex", @"gemini", @"pi", @"opencode", @"t3", @"agy" ] containsObject:key])
+        return nil;
+
+    NSImage *brand = [NSImage imageWithSize:NSMakeSize(size, size)
+                                    flipped:NO
+                             drawingHandler:^BOOL(NSRect r) {
+                               NSRect b = NSInsetRect(r, 0.5, 0.5);
+                               CGFloat rad = b.size.width * 0.24;
+                               NSBezierPath *sq = [NSBezierPath bezierPathWithRoundedRect:b
+                                                                                  xRadius:rad
+                                                                                  yRadius:rad];
+                               CGFloat cx = NSMidX(b), cy = NSMidY(b), s = b.size.width;
+                               if ([key isEqual:@"claude"]) {
+                                   // Anthropic Claude warm terracotta squircle + 12-ray starburst
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.878 green:0.514 blue:0.369 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.796 green:0.408 blue:0.267 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   [NSColor.whiteColor setStroke];
+                                   for (int i = 0; i < 12; i++) {
+                                       CGFloat ang = (CGFloat)i * (M_PI / 6.0);
+                                       CGFloat inner = s * (i % 2 == 0 ? 0.08 : 0.11);
+                                       CGFloat outer = s * (i % 2 == 0 ? 0.34 : 0.26);
+                                       NSBezierPath *ray = [NSBezierPath bezierPath];
+                                       ray.lineWidth = MAX(1.2, s * (i % 2 == 0 ? 0.075 : 0.055));
+                                       ray.lineCapStyle = NSLineCapStyleRound;
+                                       [ray moveToPoint:NSMakePoint(cx + cos(ang) * inner, cy + sin(ang) * inner)];
+                                       [ray lineToPoint:NSMakePoint(cx + cos(ang) * outer, cy + sin(ang) * outer)];
+                                       [ray stroke];
+                                   }
+                               } else if ([key isEqual:@"codex"]) {
+                                   // OpenAI Codex obsidian squircle + hexagonal geometric blossom
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.125 green:0.149 blue:0.192 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.059 green:0.075 blue:0.102 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   [NSColor.whiteColor setStroke];
+                                   CGFloat radHex = s * 0.27;
+                                   for (int i = 0; i < 6; i++) {
+                                       CGFloat a0 = (CGFloat)i * (M_PI / 3.0) + M_PI / 6.0;
+                                       CGFloat a1 = a0 + M_PI / 1.5;
+                                       NSBezierPath *pet = [NSBezierPath bezierPath];
+                                       pet.lineWidth = MAX(1.2, s * 0.068);
+                                       pet.lineCapStyle = NSLineCapStyleRound;
+                                       [pet moveToPoint:NSMakePoint(cx + cos(a0) * radHex * 0.42, cy + sin(a0) * radHex * 0.42)];
+                                       [pet lineToPoint:NSMakePoint(cx + cos(a0) * radHex, cy + sin(a0) * radHex)];
+                                       [pet lineToPoint:NSMakePoint(cx + cos(a1) * radHex * 0.72, cy + sin(a1) * radHex * 0.72)];
+                                       [pet stroke];
+                                   }
+                               } else if ([key isEqual:@"gemini"]) {
+                                   // Google Gemini luminous sapphire-to-violet 4-point star
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.255 green:0.522 blue:0.957 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.569 green:0.353 blue:0.945 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-45.0];
+                                   NSBezierPath *star = [NSBezierPath bezierPath];
+                                   CGFloat rOut = s * 0.34, rIn = s * 0.09;
+                                   [star moveToPoint:NSMakePoint(cx, cy + rOut)];
+                                   [star curveToPoint:NSMakePoint(cx + rOut, cy)
+                                        controlPoint1:NSMakePoint(cx + rIn, cy + rIn)
+                                        controlPoint2:NSMakePoint(cx + rIn, cy + rIn)];
+                                   [star curveToPoint:NSMakePoint(cx, cy - rOut)
+                                        controlPoint1:NSMakePoint(cx + rIn, cy - rIn)
+                                        controlPoint2:NSMakePoint(cx + rIn, cy - rIn)];
+                                   [star curveToPoint:NSMakePoint(cx - rOut, cy)
+                                        controlPoint1:NSMakePoint(cx - rIn, cy - rIn)
+                                        controlPoint2:NSMakePoint(cx - rIn, cy - rIn)];
+                                   [star curveToPoint:NSMakePoint(cx, cy + rOut)
+                                        controlPoint1:NSMakePoint(cx - rIn, cy + rIn)
+                                        controlPoint2:NSMakePoint(cx - rIn, cy + rIn)];
+                                   [star closePath];
+                                   [NSColor.whiteColor setFill];
+                                   [star fill];
+                               } else if ([key isEqual:@"pi"]) {
+                                   // Pi indigo squircle + crisp bold π monogram
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.431 green:0.388 blue:0.965 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.310 green:0.275 blue:0.898 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   NSFont *f = [NSFont systemFontOfSize:s * 0.62 weight:NSFontWeightBold];
+                                   NSDictionary *at = @{NSFontAttributeName : f, NSForegroundColorAttributeName : NSColor.whiteColor};
+                                   NSSize tsz = [@"π" sizeWithAttributes:at];
+                                   [@"π" drawAtPoint:NSMakePoint(cx - tsz.width * 0.5, cy - tsz.height * 0.5 + s * 0.03) withAttributes:at];
+                               } else if ([key isEqual:@"t3"]) {
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   NSFont *f = [NSFont monospacedSystemFontOfSize:s * 0.44 weight:NSFontWeightBold];
+                                   NSDictionary *at = @{NSFontAttributeName : f, NSForegroundColorAttributeName : NSColor.whiteColor};
+                                   NSSize tsz = [@"T3" sizeWithAttributes:at];
+                                   [@"T3" drawAtPoint:NSMakePoint(cx - tsz.width * 0.5, cy - tsz.height * 0.5) withAttributes:at];
+                               } else if ([key isEqual:@"agy"]) {
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.055 green:0.647 blue:0.914 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   NSBezierPath *tri = [NSBezierPath bezierPath];
+                                   tri.lineWidth = MAX(1.6, s * 0.09);
+                                   tri.lineCapStyle = NSLineCapStyleRound;
+                                   tri.lineJoinStyle = NSLineJoinStyleRound;
+                                   [tri moveToPoint:NSMakePoint(cx - s * 0.24, cy - s * 0.22)];
+                                   [tri lineToPoint:NSMakePoint(cx, cy + s * 0.26)];
+                                   [tri lineToPoint:NSMakePoint(cx + s * 0.24, cy - s * 0.22)];
+                                   [NSColor.whiteColor setStroke];
+                                   [tri stroke];
+                               } else {
+                                   NSGradient *g = [[NSGradient alloc]
+                                       initWithStartingColor:[NSColor colorWithRed:0.14 green:0.16 blue:0.20 alpha:1.0]
+                                                 endingColor:[NSColor colorWithRed:0.08 green:0.10 blue:0.13 alpha:1.0]];
+                                   [g drawInBezierPath:sq angle:-90.0];
+                                   NSFont *f = [NSFont monospacedSystemFontOfSize:s * 0.40 weight:NSFontWeightBold];
+                                   NSDictionary *at = @{NSFontAttributeName : f, NSForegroundColorAttributeName : [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]};
+                                   NSSize tsz = [@">_" sizeWithAttributes:at];
+                                   [@">_" drawAtPoint:NSMakePoint(cx - tsz.width * 0.5, cy - tsz.height * 0.5) withAttributes:at];
+                               }
+                               [[NSColor colorWithWhite:1.0 alpha:0.20] setStroke];
+                               sq.lineWidth = 0.75;
+                               [sq stroke];
+                               return YES;
+                             }];
+    [arAgentIconCache() setObject:brand forKey:cacheKey];
+    return brand;
+}
+
 @interface ARBadgeIcon : NSView
 @property(copy) NSString *symbolName;
+@property(strong) NSImage *customImage;
 @property(strong) NSColor *tintColor;
 @property CGFloat cornerRadius;
 @property BOOL brandStyle;
@@ -277,6 +454,15 @@ static NSColor *arAgentTint(NSString *key) {
     return self;
 }
 - (void)drawRect:(NSRect)dirty {
+    if (self.customImage) {
+        [self.customImage drawInRect:self.bounds
+                            fromRect:NSZeroRect
+                           operation:NSCompositingOperationSourceOver
+                            fraction:1.0
+                      respectFlipped:YES
+                               hints:@{NSImageHintInterpolation : @(NSImageInterpolationHigh)}];
+        return;
+    }
     NSColor *tint = self.tintColor ?: arAccentBlue();
     NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b
@@ -1706,6 +1892,20 @@ static ARBadgeIcon *iconBadge(NSView *parent, NSString *symbol, NSColor *tint, N
     ARBadgeIcon *b = [[ARBadgeIcon alloc] initWithFrame:frame];
     b.symbolName = symbol;
     b.tintColor = tint;
+    [parent addSubview:b];
+    return b;
+}
+
+static ARBadgeIcon *agentIconBadge(NSView *parent, NSString *agentKey, NSString *appPath,
+                                   NSString *fallbackSymbol, NSRect frame) {
+    ARBadgeIcon *b = [[ARBadgeIcon alloc] initWithFrame:frame];
+    NSImage *real = arAgentBrandImage(agentKey, appPath, MAX(frame.size.width, frame.size.height));
+    if (real) {
+        b.customImage = real;
+    } else {
+        b.symbolName = fallbackSymbol;
+        b.tintColor = arAgentTint(agentKey);
+    }
     [parent addSubview:b];
     return b;
 }

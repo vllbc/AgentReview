@@ -188,7 +188,10 @@ def catalog(target, *, force: bool = False):
         if item["mode"] == "复制":
             copies.append(item["name"])
         else:
-            rows.append({k: item[k] for k in ("id", "name", "mode")})
+            row = {k: item[k] for k in ("id", "name", "mode")}
+            if item.get("app"):
+                row["app"] = item["app"]
+            rows.append(row)
     rows.append(
         {
             "id": "manual",
