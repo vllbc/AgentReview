@@ -121,16 +121,31 @@ def _macos_proc_args(lib, pid: int) -> str:
     return " ".join(args)
 
 
-def _host_from_ppid_chain(pid: int, tree: dict[int, tuple[int, str]]) -> str:
+def _macos_kinfo_parent(lib, pid: int) -> tuple[int, str] | None:
+    """Read (ppid, p_comm) via sysctl KERN_PROC_PID — works across root-owned `login`!"""
+    if not lib or pid <= 1:
+        return None
+    mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN=1, KERN_PROC=14, KERN_PROC_PID=1
+    buf = ctypes.create_string_buffer(648)
+    sz = ctypes.c_size_t(648)
+    if lib.sysctl(mib, 4, buf, ctypes.byref(sz), None, 0) != 0 or sz.value < 600:
+        return None
+    raw = buf.raw
+    comm = raw[243:260].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    ppid = struct.unpack_from("<i", raw, 560)[0]
+    return ppid, comm
+
+
+def _host_from_ppid_chain(pid: int, tree: dict[int, tuple[int, str]], lib=None) -> str:
     cur = pid
     for _ in range(14):
-        entry = tree.get(cur)
+        entry = tree.get(cur) or (_macos_kinfo_parent(lib, cur) if lib else None)
         if not entry:
             break
         ppid, _ = entry
         if ppid <= 1 or ppid == cur:
             break
-        parent = tree.get(ppid)
+        parent = tree.get(ppid) or (_macos_kinfo_parent(lib, ppid) if lib else None)
         if not parent:
             break
         cname = parent[1].lower()
@@ -201,7 +216,7 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
         cwd = _macos_proc_cwd(lib, pid)
         if not cwd:
             continue
-        host = _host_from_ppid_chain(pid, tree)
+        host = _host_from_ppid_chain(pid, tree, lib=lib)
         found.append(
             {
                 "pid": pid,
