@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from . import agents, desktop, discovery, inbox, messages, updater
@@ -58,6 +59,51 @@ def catalog(target):
     }
 
 
+def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> str:
+    """Return an on-disk PNG path for a comment, lazily extracting from SQLite images if needed."""
+    if existing_path and Path(existing_path).is_file():
+        return existing_path
+    v = int(comment.get("version") or 1)
+    p = int(comment.get("page") or 1)
+    cid = str(comment.get("id") or f"{v}-{p}")
+    safe_cid = "".join(ch for ch in cid if ch.isalnum() or ch in "-_")[:32] or f"{v}-{p}"
+    out = agents.home() / "artifacts" / rid / "crops" / f"history-v{v}-p{p}-{safe_cid}.png"
+    if out.is_file():
+        return str(out)
+    row = con.execute(
+        "SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, v, p)
+    ).fetchone()
+    if not row or not row[0]:
+        return ""
+    raw_bytes = bytes(row[0])
+    box = comment.get("box")
+    if (
+        isinstance(box, (list, tuple))
+        and len(box) == 4
+        and not (box[0] <= 0.01 and box[1] <= 0.01 and box[2] >= 0.99 and box[3] >= 0.99)
+    ):
+        with suppress(OSError, ValueError):
+            import io
+
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(raw_bytes))
+            iw, ih = im.size
+            x, y, w, h = (float(n) for n in box)
+            pad_x, pad_y = max(0.04, w * 0.12), max(0.04, h * 0.12)
+            left = max(0, int((x - pad_x) * iw))
+            top = max(0, int((y - pad_y) * ih))
+            right = min(iw, int((x + w + pad_x) * iw))
+            bottom = min(ih, int((y + h + pad_y) * ih))
+            if right - left >= 8 and bottom - top >= 8:
+                buf = io.BytesIO()
+                im.crop((left, top, right, bottom)).save(buf, format="PNG")
+                raw_bytes = buf.getvalue()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(raw_bytes)
+    return str(out)
+
+
 def history(limit: int = 30):
     from .server import db, page_elements
 
@@ -101,9 +147,7 @@ def history(limit: int = 30):
                 for c in comments:
                     elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
                     el = elems[0] if elems else {}
-                    crop_p = el.get("crop_path") or ""
-                    if crop_p and not Path(crop_p).is_file():
-                        crop_p = ""
+                    crop_p = _materialize_crop(con, rid, c, el.get("crop_path") or "")
                     entries.append(
                         {
                             "text": c.get("text", ""),
@@ -165,12 +209,13 @@ def history(limit: int = 30):
                 md = messages.desktop_markdown(rid, batch, entries)
             else:
                 for c in comments:
+                    crop_p = _materialize_crop(con, rid, c)
                     detail_entries.append(
                         {
                             "type": "comment",
                             "text": c.get("text", ""),
                             "context": f"Page {c.get('page', 1)}",
-                            "crop_path": "",
+                            "crop_path": crop_p,
                             "ocr_text": "",
                             "created": float(c.get("created") or 0),
                         }

@@ -124,3 +124,10 @@ def test_client_history(monkeypatch, tmp_path):
     assert rec_entry["type"] == "recording" and rec_entry["duration_ms"] == 4200
     assert Path(rec_entry["video_path"]).is_file()
     assert "# AgentReview 桌面批注" in item["markdown"]
+
+    # Simulate legacy review whose crop PNG was removed from disk (exists only in SQLite images)
+    Path(shot_entry["crop_path"]).unlink()
+    hist2 = client.request({"client": "history", "limit": 10})["items"]
+    restored = hist2[0]["entries"][0]["crop_path"]
+    assert restored and Path(restored).is_file()
+    assert hist2[0]["thumb_path"] == restored
