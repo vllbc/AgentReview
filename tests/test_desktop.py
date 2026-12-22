@@ -248,3 +248,27 @@ def test_portable_build_omits_host_python_path(tmp_path):
     plist = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
     assert "ARPythonPath" not in plist
     assert plist["CFBundleIdentifier"] == "local.agentreview.desktop"
+
+
+def test_resolve_codesign_identity_selection(monkeypatch):
+    monkeypatch.delenv("AGENTREVIEW_CODESIGN_ID", raising=False)
+    sample = (
+        '  1) AAA "Apple Development: dev@example.com (TEAM1)"\n'
+        '  2) BBB "AgentReview Local Signer"\n'
+        '  3) CCC "Developer ID Application: Acme Inc (TEAM2)"\n'
+        "     3 valid identities found\n"
+    )
+    monkeypatch.setattr(desktop.subprocess, "check_output", lambda *a, **k: sample)
+    assert desktop._resolve_codesign_identity(portable=False) == "AgentReview Local Signer"
+    assert (
+        desktop._resolve_codesign_identity(portable=True)
+        == "Developer ID Application: Acme Inc (TEAM2)"
+    )
+
+    local_only = '  1) BBB "AgentReview Local Signer"\n'
+    monkeypatch.setattr(desktop.subprocess, "check_output", lambda *a, **k: local_only)
+    assert desktop._resolve_codesign_identity(portable=False) == "AgentReview Local Signer"
+    assert desktop._resolve_codesign_identity(portable=True) == "-"
+
+    monkeypatch.setenv("AGENTREVIEW_CODESIGN_ID", "Custom Signer")
+    assert desktop._resolve_codesign_identity(portable=True) == "Custom Signer"

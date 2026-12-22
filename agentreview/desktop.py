@@ -413,6 +413,174 @@ def default_app_bundle() -> Path:
     return user_apps / "AgentReview.app"
 
 
+LOCAL_SIGNING_CERT = "AgentReview Local Signer"
+
+
+def _resolve_codesign_identity(*, portable: bool = False) -> str:
+    """Choose the most stable available macOS code-signing identity."""
+    explicit = os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip()
+    if explicit:
+        return explicit
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "-"
+    import re
+
+    names = re.findall(r'"([^"]+)"', out)
+    if portable:
+        for name in names:
+            if name.startswith("Developer ID Application:"):
+                return name
+        return "-"
+    if LOCAL_SIGNING_CERT in names:
+        return LOCAL_SIGNING_CERT
+    for prefix in ("Developer ID Application:", "Apple Development:"):
+        for name in names:
+            if name.startswith(prefix):
+                return name
+    return "-"
+
+
+def setup_local_signing() -> dict:
+    """Create a persistent self-signed code-signing cert in login Keychain so TCC survives rebuilds."""
+    if sys.platform != "darwin":
+        raise ValueError("本地签名证书仅支持 macOS")
+    if _resolve_codesign_identity(portable=False) == LOCAL_SIGNING_CERT:
+        binary = build(force=True)
+        return {
+            "ok": True,
+            "identity": LOCAL_SIGNING_CERT,
+            "already_configured": True,
+            "app": str(binary.parents[2]),
+            "next": "已使用持久化证书签名，后续更新不再重置录屏与辅助功能权限。",
+        }
+    keychain = str(Path.home() / "Library/Keychains/login.keychain-db")
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        cnf = td / "cert.cnf"
+        key = td / "key.pem"
+        cert = td / "cert.pem"
+        p12 = td / "identity.p12"
+        cnf.write_text(
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "x509_extensions = ext\n"
+            "prompt = no\n"
+            "[dn]\n"
+            f"CN = {LOCAL_SIGNING_CERT}\n"
+            "[ext]\n"
+            "basicConstraints = CA:FALSE\n"
+            "keyUsage = critical, digitalSignature\n"
+            "extendedKeyUsage = critical, codeSigning\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+                "-days",
+                "3650",
+                "-config",
+                str(cnf),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        p12_pass = "agentreview-local-cert"
+        exp = subprocess.run(
+            [
+                "openssl",
+                "pkcs12",
+                "-export",
+                "-legacy",
+                "-out",
+                str(p12),
+                "-inkey",
+                str(key),
+                "-in",
+                str(cert),
+                "-passout",
+                f"pass:{p12_pass}",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if exp.returncode != 0:
+            subprocess.run(
+                [
+                    "openssl",
+                    "pkcs12",
+                    "-export",
+                    "-out",
+                    str(p12),
+                    "-inkey",
+                    str(key),
+                    "-in",
+                    str(cert),
+                    "-passout",
+                    f"pass:{p12_pass}",
+                ],
+                check=True,
+                capture_output=True,
+            )
+        subprocess.run(
+            [
+                "/usr/bin/security",
+                "import",
+                str(p12),
+                "-k",
+                keychain,
+                "-P",
+                p12_pass,
+                "-T",
+                "/usr/bin/codesign",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        # Prompts Touch ID / login password once to trust this cert for Code Signing.
+        subprocess.run(
+            [
+                "/usr/bin/security",
+                "add-trusted-cert",
+                "-r",
+                "trustRoot",
+                "-p",
+                "codeSign",
+                "-k",
+                keychain,
+                str(cert),
+            ],
+            check=True,
+        )
+    if _resolve_codesign_identity(portable=False) != LOCAL_SIGNING_CERT:
+        raise RuntimeError(
+            "证书已导入但尚未生效，请在「钥匙串访问」中将 AgentReview Local Signer 设为代码签名始终信任"
+        )
+    binary = build(force=True)
+    return {
+        "ok": True,
+        "identity": LOCAL_SIGNING_CERT,
+        "already_configured": False,
+        "app": str(binary.parents[2]),
+        "next": "请最后一次在系统设置中重新勾选 AgentReview 的录屏与辅助功能权限并重启；此后所有重编更新都将永久保留权限。",
+    }
+
+
 def _ensure_clang():
     """Verify Xcode Command Line Tools are installed before invoking clang."""
     res = subprocess.run(
@@ -500,9 +668,18 @@ def build(
             subprocess.run(cmd, check=True)
             shutil.copy2(out, binary)
             binary.chmod(0o755)
-        subprocess.run(
-            ["/usr/bin/codesign", "--force", "-s", "-", str(bundle)], check=True
-        )
+        identity = _resolve_codesign_identity(portable=portable)
+        sign_cmd = ["/usr/bin/codesign", "--force"]
+        if identity.startswith("Developer ID Application:"):
+            sign_cmd.extend(["--options", "runtime", "--timestamp"])
+        sign_cmd.extend(["-s", identity, str(bundle)])
+        signed = subprocess.run(sign_cmd, check=False)
+        if signed.returncode != 0:
+            if os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-":
+                signed.check_returncode()
+            subprocess.run(
+                ["/usr/bin/codesign", "--force", "-s", "-", str(bundle)], check=True
+            )
         lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         if Path(lsreg).is_file():
             subprocess.run([lsreg, "-f", str(bundle)], check=False, capture_output=True)

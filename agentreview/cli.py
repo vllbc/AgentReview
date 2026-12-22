@@ -285,6 +285,10 @@ def main():
     desk.add_argument("--check", action="store_true")
     dmg = cmd.add_parser("build-dmg", help="Build drag-to-Applications macOS DMG")
     dmg.add_argument("--output", help="Output .dmg path")
+    cmd.add_parser(
+        "setup-signing",
+        help="Create a persistent local macOS code-signing cert so updates keep permissions",
+    )
     finish = cmd.add_parser("desktop-done")
     finish.add_argument("id")
     finish.add_argument("batch")
@@ -388,6 +392,11 @@ def main():
                     build_dmg(Path(a.output) if a.output else None), ensure_ascii=False
                 )
             )
+            return
+        if a.cmd == "setup-signing":
+            from .desktop import setup_local_signing
+
+            print(json.dumps(setup_local_signing(), ensure_ascii=False, indent=2))
             return
         if a.cmd == "desktop-done":
             from .live import complete

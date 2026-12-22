@@ -402,6 +402,23 @@ def doctor(port: int = 7823) -> dict:
                     True,
                     f"{bundle}（检测到 {info.get('displays', 1)} 块显示器）",
                 )
+                dr = subprocess.run(
+                    ["/usr/bin/codesign", "-d", "-r", "-", str(bundle)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                dr_out = (dr.stdout or "") + (dr.stderr or "")
+                stable_sig = "certificate leaf" in dr_out or "anchor apple" in dr_out
+                add(
+                    "signing",
+                    stable_sig,
+                    "持久化签名（更新重编后自动保留系统权限）"
+                    if stable_sig
+                    else "临时签名 (ad-hoc)，原生代码重编后需重授权限",
+                    "运行 agentreview setup-signing 创建本机持久化证书（只需一次）",
+                )
                 add(
                     "screen_recording",
                     bool(info.get("screen")),
