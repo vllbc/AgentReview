@@ -458,7 +458,7 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
     [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor];
 }
 - (void)drawRect:(NSRect)dirty {
-    [[NSColor colorWithWhite:1 alpha:.64] setFill];
+    [[NSColor colorWithWhite:1 alpha:0.62] setFill];
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 3; j++)
             [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(10 + 5 * i, 13 + 5 * j, 2.5, 2.5)] fill];
@@ -495,9 +495,41 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 }
 @end
 
+@interface ARDockCapsuleView : NSView
+@property BOOL recordingGlow;
+@end
+@implementation ARDockCapsuleView
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+    CGFloat r = b.size.height * 0.5;
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:b xRadius:r yRadius:r];
+    NSGradient *grad = [[NSGradient alloc]
+        initWithStartingColor:[NSColor colorWithRed:0.118 green:0.133 blue:0.173 alpha:0.96]
+                  endingColor:[NSColor colorWithRed:0.075 green:0.086 blue:0.114 alpha:0.97]];
+    [grad drawInBezierPath:bp angle:-90.0];
+
+    // Subtle inner top specular rim
+    [NSGraphicsContext saveGraphicsState];
+    [bp addClip];
+    NSBezierPath *sheen = [NSBezierPath bezierPath];
+    sheen.lineWidth = 1.0;
+    [sheen moveToPoint:NSMakePoint(r * 0.85, NSMaxY(b) - 0.5)];
+    [sheen lineToPoint:NSMakePoint(NSMaxX(b) - r * 0.85, NSMaxY(b) - 0.5)];
+    [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
+    [sheen stroke];
+    [NSGraphicsContext restoreGraphicsState];
+
+    bp.lineWidth = 1.0;
+    [(self.recordingGlow ? [NSColor colorWithRed:0.961 green:0.267 blue:0.267 alpha:0.92]
+                         : [NSColor colorWithWhite:1.0 alpha:0.18]) setStroke];
+    [bp stroke];
+}
+@end
+
 @interface DockPillButton : NSButton
 @property(strong) NSColor *fillColor;
 @property(strong) NSColor *hoverColor;
+@property(strong) NSColor *borderColor;
 @property(strong) NSColor *textColor;
 @property(copy) NSString *pillTitle;
 @property(copy) NSString *symbolName;
@@ -528,13 +560,17 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 }
 - (void)drawRect:(NSRect)dirtyRect {
     NSColor *bg = self.hovered ? (self.hoverColor ?: self.fillColor) : self.fillColor;
-    if (bg && bg.alphaComponent > 0.001) {
-        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:13 yRadius:13];
-        [bg setFill];
-        [bp fill];
-        if (self.hovered) {
-            [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
-            bp.lineWidth = 0.75;
+    NSRect pillR = NSInsetRect(self.bounds, 0.5, 0.5);
+    if ((bg && bg.alphaComponent > 0.001) || self.borderColor) {
+        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:pillR xRadius:12.5 yRadius:12.5];
+        if (bg && bg.alphaComponent > 0.001) {
+            [bg setFill];
+            [bp fill];
+        }
+        NSColor *bd = self.hovered ? [NSColor colorWithWhite:1.0 alpha:0.24] : self.borderColor;
+        if (bd) {
+            [bd setStroke];
+            bp.lineWidth = 0.85;
             [bp stroke];
         }
     }
@@ -1489,22 +1525,9 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.dockPanel.hasShadow = YES;
     self.dockPanel.ignoresMouseEvents = NO;
 
-    NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 224, 38)];
-    pill.material = NSVisualEffectMaterialHUDWindow;
-    pill.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    pill.state = NSVisualEffectStateActive;
-    pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    // High-contrast deep obsidian capsule (immune to macOS 26 Liquid Glass gray-wash over white pages)
+    ARDockCapsuleView *pill = [[ARDockCapsuleView alloc] initWithFrame:NSMakeRect(0, 0, 224, 38)];
     pill.wantsLayer = YES;
-    pill.layer.cornerRadius = 19;
-    pill.layer.backgroundColor = [NSColor colorWithRed:0.075 green:0.082 blue:0.105 alpha:0.84].CGColor;
-    pill.layer.borderWidth = 1.0;
-    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
-    pill.layer.masksToBounds = YES;
-    NSView *topRim = [[NSView alloc] initWithFrame:NSMakeRect(14, 36.5, 196, 1.0)];
-    topRim.autoresizingMask = NSViewWidthSizable;
-    topRim.wantsLayer = YES;
-    topRim.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
-    [pill addSubview:topRim];
     NSMenu *dockMenu = [NSMenu new];
     dockMenu.delegate = self;
     [dockMenu addItemWithTitle:L(@"打开 AgentReview…", @"Open AgentReview…")
@@ -1536,27 +1559,29 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.grip.toolTip=@"拖动悬浮条 · 菜单栏可恢复自动定位";
     [pill addSubview:self.grip];
 
-    self.dockPickBtn = makeDockButton(@"批注", self, @selector(capture:),
-                                      [NSColor colorWithWhite:1 alpha:0.13],
-                                      [NSColor colorWithWhite:1 alpha:0.24], NSColor.whiteColor);
+    self.dockPickBtn = makeDockButton(
+        @"批注", self, @selector(capture:),
+        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.24],
+        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.38], NSColor.whiteColor);
+    self.dockPickBtn.borderColor = [NSColor colorWithRed:0.376 green:0.647 blue:0.980 alpha:0.42];
     self.dockPickBtn.symbolName = @"viewfinder";
-    self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.47 green:0.69 blue:1.0 alpha:1.0];
+    self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.490 green:0.827 blue:0.988 alpha:1.0];
 
     self.dockRecBtn = makeDockButton(@"录制", self, @selector(toggleRecord:),
                                      NSColor.clearColor, [NSColor colorWithWhite:1 alpha:0.14],
-                                     [NSColor colorWithWhite:0.94 alpha:1.0]);
+                                     [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0]);
     self.dockRecBtn.symbolName = @"record.circle.fill";
-    self.dockRecBtn.symbolColor = [NSColor colorWithRed:0.973 green:0.369 blue:0.369 alpha:1.0];
+    self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.322 blue:0.353 alpha:1.0];
 
     self.dockSendBtn = makeDockButton(
         @"发送", self, @selector(sendQueue:),
-        [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0],
-        [NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0], NSColor.whiteColor);
+        [NSColor colorWithRed:0.145 green:0.435 blue:0.965 alpha:1.0],
+        [NSColor colorWithRed:0.114 green:0.345 blue:0.865 alpha:1.0], NSColor.whiteColor);
     self.dockSendBtn.symbolName = @"paperplane.fill";
 
     self.dockCloseBtn = makeDockButton(@"", self, @selector(snoozeDock:), NSColor.clearColor,
-                                       [NSColor colorWithWhite:1 alpha:0.14],
-                                       [NSColor colorWithWhite:0.68 alpha:1.0]);
+                                       [NSColor colorWithWhite:1 alpha:0.16],
+                                       [NSColor colorWithWhite:0.84 alpha:1.0]);
     self.dockCloseBtn.symbolName = @"xmark";
 
     [pill addSubview:self.dockPickBtn];
@@ -1572,16 +1597,18 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     BOOL recording = self.recSession != nil;
     NSUInteger qCount = self.queue.count;
 
-    self.dockPanel.contentView.layer.borderColor =
-        recording ? [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:0.85].CGColor
-                  : [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    if ([self.dockPanel.contentView isKindOfClass:ARDockCapsuleView.class]) {
+        ARDockCapsuleView *cap = (ARDockCapsuleView *)self.dockPanel.contentView;
+        cap.recordingGlow = recording;
+        [cap setNeedsDisplay:YES];
+    }
 
     CGFloat x = 25;
     if (!recording) {
         self.dockPickBtn.hidden = NO;
         self.dockPickBtn.pillTitle = L(@"批注", @"Annotate");
         self.dockPickBtn.symbolName = @"viewfinder";
-        self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.47 green:0.69 blue:1.0 alpha:1.0];
+        self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.490 green:0.827 blue:0.988 alpha:1.0];
         CGFloat pickW = arUseEnglish() ? 88 : 68;
         self.dockPickBtn.frame = NSMakeRect(x, 6, pickW, 26);
         [self.dockPickBtn setNeedsDisplay:YES];
@@ -1615,11 +1642,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     } else {
         self.dockRecBtn.pillTitle = L(@"录制", @"Record");
         self.dockRecBtn.symbolName = @"record.circle.fill";
-        self.dockRecBtn.symbolColor = [NSColor colorWithRed:0.973 green:0.369 blue:0.369 alpha:1.0];
+        self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.322 blue:0.353 alpha:1.0];
         self.dockRecBtn.isMonospace = NO;
         self.dockRecBtn.fillColor = NSColor.clearColor;
         self.dockRecBtn.hoverColor = [NSColor colorWithWhite:1 alpha:0.14];
-        self.dockRecBtn.textColor = [NSColor colorWithWhite:0.94 alpha:1.0];
+        self.dockRecBtn.textColor = [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0];
         CGFloat rW = arUseEnglish() ? 78 : 64;
         self.dockRecBtn.frame = NSMakeRect(x, 6, rW, 26);
         [self.dockRecBtn setNeedsDisplay:YES];
@@ -1629,8 +1656,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     if (qCount > 0 && !recording) {
         self.dockSendBtn.hidden = NO;
         self.dockSendBtn.enabled = !self.sending;
-        self.dockSendBtn.fillColor = [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
-        self.dockSendBtn.hoverColor = [NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0];
+        self.dockSendBtn.fillColor = [NSColor colorWithRed:0.145 green:0.435 blue:0.965 alpha:1.0];
+        self.dockSendBtn.hoverColor = [NSColor colorWithRed:0.114 green:0.345 blue:0.865 alpha:1.0];
         self.dockSendBtn.symbolName = @"paperplane.fill";
         self.dockSendBtn.symbolColor = NSColor.whiteColor;
         self.dockSendBtn.pillTitle =
@@ -1643,14 +1670,16 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     } else if (self.dockToast.length && !recording) {
         self.dockSendBtn.hidden = NO;
         self.dockSendBtn.enabled = NO;
-        self.dockSendBtn.fillColor = [NSColor colorWithRed:0.086 green:0.639 blue:0.290 alpha:0.95];
+        self.dockSendBtn.fillColor = [NSColor colorWithRed:0.063 green:0.651 blue:0.325 alpha:1.0];
         self.dockSendBtn.hoverColor = self.dockSendBtn.fillColor;
         self.dockSendBtn.symbolName = @"checkmark.circle.fill";
         self.dockSendBtn.symbolColor = NSColor.whiteColor;
         self.dockSendBtn.pillTitle = self.dockToast;
-        self.dockSendBtn.frame = NSMakeRect(x, 6, 82, 26);
+        NSFont *tf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        CGFloat tw = MIN(220, MAX(86, ceil([self.dockToast sizeWithAttributes:@{NSFontAttributeName : tf}].width) + 34));
+        self.dockSendBtn.frame = NSMakeRect(x, 6, tw, 26);
         [self.dockSendBtn setNeedsDisplay:YES];
-        x += 86;
+        x += tw + 4;
     } else {
         self.dockSendBtn.hidden = YES;
     }
@@ -2570,17 +2599,8 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         self.toastPanel = p;
     }
     [self.toastPanel setFrame:frame display:NO];
-    NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-    pill.material = NSVisualEffectMaterialHUDWindow;
-    pill.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    pill.state = NSVisualEffectStateActive;
-    pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    ARDockCapsuleView *pill = [[ARDockCapsuleView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     pill.wantsLayer = YES;
-    pill.layer.cornerRadius = 18;
-    pill.layer.backgroundColor = [NSColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.88].CGColor;
-    pill.layer.borderWidth = 1.0;
-    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
-    pill.layer.masksToBounds = YES;
     NSTextField *lbl = [NSTextField labelWithString:text];
     lbl.frame = NSMakeRect(12, 9, w - 24, 18);
     lbl.alignment = NSTextAlignmentCenter;
