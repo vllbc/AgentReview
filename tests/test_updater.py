@@ -97,6 +97,40 @@ def test_check_update_handles_404_gracefully(tmp_path, monkeypatch):
     assert "error" in res
 
 
+def test_check_update_rate_limit_falls_back_to_redirect(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.setattr(updater, "current_version", lambda: "0.4.1")
+
+    class FakeResp:
+        def __init__(self, status_code, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+
+    class FakeClient:
+        def __init__(self, follow_redirects=True, **kwargs):
+            self.follow_redirects = follow_redirects
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            if "api.github.com" in url:
+                return FakeResp(403)
+            return FakeResp(
+                302,
+                {"location": "https://github.com/vllbc/AgentReview/releases/tag/v0.5.0"},
+            )
+
+    monkeypatch.setattr(updater.httpx, "Client", FakeClient)
+    res = updater.check_update(force=True, repo="vllbc/AgentReview")
+    assert res["has_update"] is True
+    assert res["latest"] == "0.5.0"
+    assert res["release_url"].endswith("/releases/tag/v0.5.0")
+
+
 def test_apply_update_rejects_bad_tag_and_dirty_repo(monkeypatch):
     with pytest.raises(ValueError, match="非法版本标签"):
         updater.apply_update("v1.0.0; rm -rf /")

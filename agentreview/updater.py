@@ -154,14 +154,40 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
         }
 
     api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+    web_latest_url = f"https://github.com/{slug}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"AgentReview/{cur}",
     }
+    tag = ""
+    release_url = releases_fallback
+    notes = ""
+    published_at = ""
     try:
         with httpx.Client(timeout=6.0, follow_redirects=True) as client:
             res = client.get(api_url, headers=headers)
-        if res.status_code == 404:
+        if res.status_code in (403, 429):
+            # Fallback to github.com/releases/latest 302 Location (not subject to API 60/hr limit)
+            with httpx.Client(timeout=6.0, follow_redirects=False) as client:
+                redir = client.get(
+                    web_latest_url, headers={"User-Agent": f"AgentReview/{cur}"}
+                )
+            loc = redir.headers.get("location", "")
+            if redir.status_code in (301, 302, 303, 307, 308) and "/releases/tag/" in loc:
+                tag = loc.rsplit("/releases/tag/", 1)[-1].split("?", 1)[0].strip()
+                release_url = loc
+            elif redir.status_code == 404:
+                return {
+                    "current": cur,
+                    "latest": cur,
+                    "has_update": False,
+                    "release_url": releases_fallback,
+                    "error": "未找到公开 Release（仓库可能尚未公开发布）",
+                    **inst,
+                }
+            else:
+                res.raise_for_status()
+        elif res.status_code == 404:
             return {
                 "current": cur,
                 "latest": cur,
@@ -170,8 +196,13 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
                 "error": "未找到公开 Release（仓库可能尚未公开发布）",
                 **inst,
             }
-        res.raise_for_status()
-        rel = res.json()
+        else:
+            res.raise_for_status()
+            rel = res.json()
+            tag = str(rel.get("tag_name") or "").strip()
+            release_url = str(rel.get("html_url") or releases_fallback)
+            notes = str(rel.get("body") or "").strip()[:600]
+            published_at = str(rel.get("published_at") or "")
     except (httpx.HTTPError, ValueError) as exc:
         return {
             "current": cur,
@@ -182,11 +213,7 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
             **inst,
         }
 
-    tag = str(rel.get("tag_name") or "").strip()
     latest = tag.lstrip("vV") or cur
-    release_url = str(rel.get("html_url") or releases_fallback)
-    notes = str(rel.get("body") or "").strip()[:600]
-    published_at = str(rel.get("published_at") or "")
     now = int(time.time())
     _save_cache(
         {
