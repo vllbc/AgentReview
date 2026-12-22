@@ -98,6 +98,14 @@
         return @{
             @"sessions" : @[
                 @{
+                    @"id" : @"live-tty:/dev/ttys003",
+                    @"title" : @"agentreview · 终端对话",
+                    @"project" : @"/Projects/agentreview",
+                    @"host" : @"Ghostty",
+                    @"live_tty" : @"/dev/ttys003",
+                    @"updated_at" : @([[NSDate date] timeIntervalSince1970])
+                },
+                @{
                     @"id" : @"abc00112",
                     @"title" : @"优化工作台的数据面板",
                     @"project" : @"/Projects/atlas",
@@ -116,12 +124,6 @@
                     @"title" : @"Refine onboarding and keyboard shortcuts",
                     @"project" : @"/Projects/studio",
                     @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 7200)
-                },
-                @{
-                    @"id" : @"a3f96c08",
-                    @"title" : @"调整年度报告的字体与图表间距",
-                    @"project" : @"/Projects/atlas",
-                    @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 90000)
                 }
             ]
         };
@@ -157,12 +159,12 @@ int main(void) {
           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (desk.sessions.count != 4)
                 exit(42);
-            ARRow *r = desk.conversations.documentView.subviews[1];
+            ARRow *r = desk.conversations.documentView.subviews[2];
             [r performClick:nil];
             if (!desk.connect.enabled)
                 exit(43);
             snapshot(desk.client.contentView, @"sessions");
-            desk.search.stringValue = @"agentreview";
+            desk.search.stringValue = @"客户端设计";
             [desk controlTextDidChange:[NSNotification
                                            notificationWithName:NSControlTextDidChangeNotification
                                                          object:desk.search]];
@@ -192,6 +194,13 @@ int main(void) {
                                if (desk.historyItems.count != 2)
                                    exit(53);
                                snapshot(desk.client.contentView, @"history");
+                               if (getenv("AR_TEST_SHOTS")) {
+                                   desk.selectedHistoryIndex = 1;
+                                   [desk drawHistory];
+                                   snapshot(desk.client.contentView, @"history_detail");
+                                   desk.selectedHistoryIndex = -1;
+                                   [desk drawHistory];
+                               }
                                // Verify live history search filtering
                                desk.historySearch.stringValue = @"Keynote";
                                [desk controlTextDidChange:

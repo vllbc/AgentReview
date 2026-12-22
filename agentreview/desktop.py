@@ -18,7 +18,7 @@ from fastapi import UploadFile
 from PIL import Image, ImageDraw
 from starlette.datastructures import Headers
 
-from . import agents, live, locate, messages, vision_opt
+from . import agents, live, locate, messages, updater, vision_opt
 from .cli import ensure_server
 from .server import Submission, add_recording, db, get, maybe_auto_prune, save, submit
 
@@ -284,6 +284,16 @@ def send(data, tid):
         crop_file = crop_dir / f"crop-{idx}.png"
         crop_file.write_bytes(png_bytes)
 
+        raw_before_file = None
+        if isinstance(entry.get("raw_png"), str) and entry["raw_png"]:
+            with suppress(ValueError, OSError):
+                raw_before_bytes = base64.b64decode(entry["raw_png"], validate=True)
+                raw_opt, _ = vision_opt.optimize_image_for_ai(
+                    raw_before_bytes, orig_size=entry.get("orig_size")
+                )
+                raw_before_file = crop_dir / f"raw-{idx}.png"
+                raw_before_file.write_bytes(raw_opt)
+
         item: dict = {}
         for k, limit in (
             ("application", 100),
@@ -318,6 +328,9 @@ def send(data, tid):
             item["element"] = elem
         proj_dir = entry.get("project") or active_project
         src_cands = entry.get("source_candidates")
+        src_proj = entry.get("source_project")
+        if src_proj and proj_dir and str(src_proj) != str(proj_dir):
+            src_cands = None
         if not isinstance(src_cands, list) and proj_dir:
             src_cands = locate.locate_source(
                 proj_dir,
@@ -344,6 +357,8 @@ def send(data, tid):
                 if clean_cands[0]["confidence"] >= 0.68:
                     total_locator_saved += 1800
         item["crop_path"] = str(crop_file)
+        if raw_before_file:
+            item["raw_before_path"] = str(raw_before_file)
         item["vision_opt"] = {
             "mode": opt_info["mode"],
             "ai_size": opt_info["ai_size"],
@@ -708,7 +723,7 @@ def build(
             "CFBundleIdentifier": "local.agentreview.desktop",
             "CFBundleName": "AgentReview",
             "CFBundleDisplayName": "AgentReview",
-            "CFBundleShortVersionString": "0.6.1",
+            "CFBundleShortVersionString": updater.current_version(),
             "CFBundleVersion": "6",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",
@@ -758,12 +773,27 @@ def build(
         if identity.startswith("Developer ID Application:"):
             sign_cmd.extend(["--options", "runtime", "--timestamp"])
         sign_cmd.extend(["-s", identity, str(bundle)])
-        signed = subprocess.run(sign_cmd, check=False)
-        if signed.returncode != 0:
-            if os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-":
+        for cstemp in (app / "MacOS").glob("*.cstemp"):
+            cstemp.unlink(missing_ok=True)
+        sign_ok = False
+        try:
+            signed = subprocess.run(sign_cmd, check=False, timeout=25)
+            sign_ok = signed.returncode == 0
+            if not sign_ok and (
+                os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-"
+            ):
                 signed.check_returncode()
+        except subprocess.TimeoutExpired:
+            if os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-":
+                raise
+        if not sign_ok:
+            for cstemp in (app / "MacOS").glob("*.cstemp"):
+                cstemp.unlink(missing_ok=True)
+            shutil.rmtree(app / "_CodeSignature", ignore_errors=True)
             subprocess.run(
-                ["/usr/bin/codesign", "--force", "-s", "-", str(bundle)], check=True
+                ["/usr/bin/codesign", "--force", "-s", "-", str(bundle)],
+                check=True,
+                timeout=20,
             )
         lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         if Path(lsreg).is_file():

@@ -43,14 +43,20 @@
                       [s drawHistory];
                       return YES;
                   }
+                  [s.client performClose:nil];
+                  return YES;
               }
               return NO;
           }
           if (!s.filteredSessions.count) {
-              if (ev.keyCode == kVK_Escape && s.search.stringValue.length) {
-                  s.search.stringValue = @"";
-                  [s.searchBar syncAccessories];
-                  [s drawSessions];
+              if (ev.keyCode == kVK_Escape) {
+                  if (s.search.stringValue.length) {
+                      s.search.stringValue = @"";
+                      [s.searchBar syncAccessories];
+                      [s drawSessions];
+                      return YES;
+                  }
+                  [s.client performClose:nil];
                   return YES;
               }
               return NO;
@@ -68,7 +74,8 @@
                   else if (next >= (NSInteger)s.filteredSessions.count)
                       next = 0;
               }
-              s.chosen = s.filteredSessions[next];
+              NSDictionary *picked = s.filteredSessions[next];
+              s.chosen = picked;
               s.connect.enabled = YES;
               s.notice.textColor = NSColor.secondaryLabelColor;
               s.notice.stringValue = [s.chosen[@"settled"] boolValue]
@@ -76,11 +83,39 @@
                                              @"Sending will resume this settled T3 thread")
                                          : (s.chosen[@"title"] ?: @"");
               arHaptic(NSHapticFeedbackPatternAlignment);
-              [s drawSessions];
-              if (next < (NSInteger)s.conversations.documentView.subviews.count) {
-                  NSView *rowView = s.conversations.documentView.subviews[next];
-                  [rowView scrollRectToVisible:NSInsetRect(rowView.bounds, 0, -10)];
+              NSInteger origTag = [s.sessions indexOfObjectIdenticalTo:picked];
+              NSView *doc = s.conversations.documentView;
+              NSView *targetRow = nil;
+              for (NSView *sub in doc.subviews) {
+                  if (![sub isKindOfClass:ARRow.class])
+                      continue;
+                  ARRow *row = (ARRow *)sub;
+                  BOOL sel = (origTag != NSNotFound && row.tag == origTag);
+                  if (sel)
+                      targetRow = row;
+                  if (row.selectedRow != sel) {
+                      row.selectedRow = sel;
+                      NSView *chk = [row viewWithTag:901];
+                      NSView *tLbl = nil;
+                      for (NSView *sv in row.subviews) {
+                          if ([sv.identifier isEqual:@"rightMeta"]) {
+                              tLbl = sv;
+                              break;
+                          }
+                      }
+                      if (chk)
+                          chk.hidden = !sel;
+                      if (tLbl && chk) {
+                          NSRect tf = tLbl.frame;
+                          CGFloat rx = row.bounds.size.width - 38;
+                          tf.origin.x = sel ? (rx - 22 - tf.size.width) : (rx - tf.size.width);
+                          tLbl.frame = tf;
+                      }
+                      [row setNeedsDisplay:YES];
+                  }
               }
+              if (targetRow)
+                  [targetRow scrollRectToVisible:NSInsetRect(targetRow.bounds, 0, -10)];
               return YES;
           }
           if (ev.keyCode == kVK_Return || ev.keyCode == kVK_ANSI_KeypadEnter) {
@@ -133,7 +168,8 @@
         [self.client deminiaturize:nil];
     [self.client makeKeyAndOrderFront:nil];
     [self syncFloatingDock];
-    [self refreshCatalog:nil];
+    if (!self.agentRows.count || (!self.showingSettings && !self.showingHistory))
+        [self refreshCatalog:nil];
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
     if (note.object != self.client)
@@ -222,6 +258,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         self.sessionMemCache[cacheKey] = fresh;
         if (!sessionsListChanged(self.sessions, fresh))
             return;
+        NSPoint savedScroll = self.conversations.contentView.bounds.origin;
         NSString *chosenID = self.chosen[@"id"];
         self.sessions = fresh;
         if (chosenID.length) {
@@ -236,6 +273,13 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             self.connect.enabled = (still != nil);
         }
         [self drawSessions];
+        if (savedScroll.y > 0) {
+            CGFloat maxY = MAX(0, self.conversations.documentView.bounds.size.height -
+                                      self.conversations.contentView.bounds.size.height);
+            [self.conversations.contentView
+                scrollToPoint:NSMakePoint(0, MIN(savedScroll.y, maxY))];
+            [self.conversations reflectScrolledClipView:self.conversations.contentView];
+        }
       });
     });
 }
@@ -259,10 +303,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     if (self.binding)
         return;
     BOOL force = sender != nil;
-    if (force)
+    if (force) {
         [self.sessionMemCache removeAllObjects];
-    self.showingSettings = NO;
-    self.showingHistory = NO;
+        self.showingSettings = NO;
+        self.showingHistory = NO;
+    }
     if (!self.agentRows.count) {
         [self drawSidebar];
         self.detail.subviews = @[];
@@ -419,7 +464,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.folder = nil;
     self.chosen = nil;
     self.sessions = @[];
+    self.filteredSessions = @[];
     self.search = nil;
+    NSString *key = agent[@"id"] ?: @"";
+    if (!key.length || [key isEqual:@"manual"] || [key hasPrefix:@"online:"])
+        [self stopLiveSessionsTimer];
     [self drawSidebar];
     [self buildAgentDetailView:@"" reload:YES];
 }
@@ -674,6 +723,10 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     }
 }
 - (void)controlTextDidChange:(NSNotification *)note {
+    if (note.object == self.activeField && self.composeValLabel) {
+        self.composeValLabel.stringValue = @"";
+        return;
+    }
     if (!self.binding && note.object == self.search) {
         [self.searchBar syncAccessories];
         self.chosen = nil;
@@ -713,9 +766,10 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
         NSString *provider = item[@"provider"] ?: @"";
         NSString *branch = item[@"branch"] ?: @"";
-        NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@", item[@"title"] ?: @"",
+        NSString *host = item[@"host"] ?: @"";
+        NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@ %@", item[@"title"] ?: @"",
                                                     item[@"project"] ?: @"", item[@"id"] ?: @"",
-                                                    route, provider, branch];
+                                                    route, provider, branch, host];
         if (q.length && ![text localizedCaseInsensitiveContainsString:q])
             continue;
         NSString *pinKey = [NSString stringWithFormat:@"%@::%@", route ?: @"", item[@"id"] ?: @""];
@@ -729,9 +783,9 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSUInteger pageCap = self.sessionPageLimit > 0 ? self.sessionPageLimit : 40;
     NSUInteger renderCount = MIN(ordered.count, pageCap);
     NSMutableArray<NSDictionary *> *visibleItems =
-        [NSMutableArray arrayWithCapacity:ordered.count];
-    for (NSDictionary *wrap in ordered)
-        [visibleItems addObject:wrap[@"item"]];
+        [NSMutableArray arrayWithCapacity:renderCount];
+    for (NSUInteger oi = 0; oi < renderCount; oi++)
+        [visibleItems addObject:ordered[oi][@"item"]];
     NSInteger n = 0;
     for (NSUInteger oi = 0; oi < renderCount; oi++) {
         NSDictionary *wrap = ordered[oi];
@@ -743,6 +797,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
         NSString *provider = item[@"provider"] ?: @"";
         NSString *branch = item[@"branch"] ?: @"";
+        NSString *host = item[@"host"] ?: @"";
+        BOOL isLive = [item[@"live_tty"] length] > 0;
         BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
         BOOL chosenRow = [self.chosen isEqual:item];
         BOOL isPinned = arIsSessionPinned(pinKey);
@@ -751,10 +807,9 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         r.cardStyle = YES;
         r.doubleAction = @selector(bindClient:);
 
-        NSString *timeStr = relativeTimeText([item[@"updated_at"] doubleValue]);
-        CGFloat rightReserve = (active ? 88 : (timeStr.length ? 98 : 20)) + 26;
-        if (chosenRow && !active)
-            rightReserve += 24;
+        NSString *timeStr = isLive ? @"" : relativeTimeText([item[@"updated_at"] doubleValue]);
+        CGFloat rightReserve = (active ? 88 : (isLive ? 88 : (timeStr.length ? 98 : 20))) + 26 +
+                               (active ? 0 : 24);
         caption(r, item[@"title"] ?: L(@"未命名", @"Untitled"),
                 NSMakeRect(15, 11, rowW - rightReserve - 18, 20), 13.5, YES);
 
@@ -797,21 +852,32 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             chk.tag = 901;
             chk.hidden = !chosenRow;
             [r addSubview:chk];
-            if (timeStr.length) {
+            if (isLive) {
+                NSColor *liveGreen = [NSColor colorWithRed:0.063 green:0.682 blue:0.420 alpha:1.0];
+                CGFloat lx = chosenRow ? (rx - 86) : (rx - 64);
+                ARPillView *livePill =
+                    pillBadge(r, L(@"● 运行中", @"● LIVE"), NSMakeRect(lx, 11, 64, 20),
+                              liveGreen, [liveGreen colorWithAlphaComponent:0.13]);
+                livePill.borderColor = [liveGreen colorWithAlphaComponent:0.30];
+                livePill.identifier = @"rightMeta";
+            } else if (timeStr.length) {
                 CGFloat tx = chosenRow ? (rx - 104) : (rx - 80);
                 NSTextField *tLbl = caption(r, timeStr, NSMakeRect(tx, 13.5, 80, 16), 11.5, NO);
                 tLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
                 tLbl.textColor = NSColor.tertiaryLabelColor;
                 tLbl.alignment = NSTextAlignmentRight;
-                tLbl.tag = 902;
+                tLbl.identifier = @"rightMeta";
             }
         }
 
-        // Structured inline metadata chips (monospace ID + tinted branch + project path)
+        // Structured inline metadata chips (monospace ID + tinted branch/host + project path)
         CGFloat mx = 15;
         CGFloat chipY = 36;
         NSString *sid = item[@"id"] ?: @"";
-        NSString *shortID = [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
+        NSString *shortID =
+            [sid hasPrefix:@"live-tty:"]
+                ? [sid substringFromIndex:9].lastPathComponent
+                : [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
         if (shortID.length) {
             CGFloat idW = ceil([shortID sizeWithAttributes:@{NSFontAttributeName : monoChipFont}].width) + 12;
             ARPillView *idChip =
@@ -822,8 +888,18 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             idChip.borderColor = arCardBorder();
             mx += idW + 6;
         }
-        if (branch.length && mx < rowW - 140) {
-            CGFloat bw = MIN(154, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 27);
+        if (host.length && mx < rowW - 140) {
+            CGFloat hw = MIN(150, ceil([host sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 38);
+            NSColor *hTint = [NSColor colorWithRed:0.055 green:0.588 blue:0.463 alpha:1.0];
+            ARPillView *hChip = pillBadge(r, host, NSMakeRect(mx, chipY, hw, 19), hTint,
+                                          [hTint colorWithAlphaComponent:0.12]);
+            hChip.symbolName = @"terminal.fill";
+            hChip.font = tagChipFont;
+            hChip.radius = 5.5;
+            hChip.borderColor = [hTint colorWithAlphaComponent:0.26];
+            mx += hw + 6;
+        } else if (branch.length && mx < rowW - 140) {
+            CGFloat bw = MIN(160, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 32);
             NSColor *bTint = arBranchIndigo();
             ARPillView *bChip = pillBadge(r, branch, NSMakeRect(mx, chipY, bw, 19), bTint,
                                           [bTint colorWithAlphaComponent:0.12]);
@@ -919,13 +995,19 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         if (row.selectedRow != sel) {
             row.selectedRow = sel;
             NSView *chk = [row viewWithTag:901];
-            NSView *tLbl = [row viewWithTag:902];
+            NSView *tLbl = nil;
+            for (NSView *sv in row.subviews) {
+                if ([sv.identifier isEqual:@"rightMeta"]) {
+                    tLbl = sv;
+                    break;
+                }
+            }
             if (chk)
                 chk.hidden = !sel;
             if (tLbl && chk) {
                 NSRect tf = tLbl.frame;
                 CGFloat rx = row.bounds.size.width - 38;
-                tf.origin.x = sel ? (rx - 104) : (rx - 80);
+                tf.origin.x = sel ? (rx - 22 - tf.size.width) : (rx - tf.size.width);
                 tLbl.frame = tf;
             }
             [row setNeedsDisplay:YES];
@@ -950,6 +1032,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         return;
     self.folder = path;
     self.search.stringValue = @"";
+    [self.searchBar syncAccessories];
     [self loadSessions];
 }
 - (void)geminiSession:(id)sender {
@@ -1052,6 +1135,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     if (self.binding)
         return;
     self.loadID++;
+    [self stopLiveSessionsTimer];
     self.showingSettings = NO;
     self.showingHistory = YES;
     self.selectedHistoryIndex = -1;
@@ -1073,7 +1157,22 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                      if (self.historyItems.count && [self.historyItems isEqualToArray:fresh] &&
                          self.selectedHistoryIndex < 0)
                          return;
+                     NSString *openID =
+                         (self.selectedHistoryIndex >= 0 &&
+                          self.selectedHistoryIndex < (NSInteger)self.historyItems.count)
+                             ? (self.historyItems[self.selectedHistoryIndex][@"id"] ?: @"")
+                             : @"";
                      self.historyItems = fresh;
+                     if (openID.length) {
+                         NSInteger matchedIdx = -1;
+                         for (NSUInteger i = 0; i < fresh.count; i++) {
+                             if ([(fresh[i][@"id"] ?: @"") isEqualToString:openID]) {
+                                 matchedIdx = (NSInteger)i;
+                                 break;
+                             }
+                         }
+                         self.selectedHistoryIndex = matchedIdx;
+                     }
                      [self drawHistory];
                    }];
 }
@@ -1105,10 +1204,6 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
 
     actionBtn(v, L(@"返回", @"Back"), NSMakeRect(pad, 30, 74, 30), self,
               @selector(backToHistoryList:), ARBtnSecondary, @"chevron.left");
-    NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
-    NSTextField *dtTitle =
-        caption(v, title, NSMakeRect(pad + 86, 26, W - pad * 2 - 448, 26), 19, YES);
-    dtTitle.font = [NSFont systemFontOfSize:19 weight:NSFontWeightBold];
 
     CGFloat btnRight = W - pad;
     ARActionButton *cpBtn =
@@ -1148,6 +1243,13 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                   ARBtnDanger, @"trash");
     delBtn.tag = idx;
     delBtn.toolTip = L(@"删除这条历史记录", @"Delete this history item");
+    btnRight -= 40;
+
+    NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
+    CGFloat titleX = pad + 84;
+    NSTextField *dtTitle =
+        caption(v, title, NSMakeRect(titleX, 31, MAX(80, btnRight - titleX - 4), 26), 18, YES);
+    dtTitle.font = [NSFont systemFontOfSize:18 weight:NSFontWeightBold];
 
     NSMutableArray *meta = [NSMutableArray array];
     if ([item[@"agent"] length])
@@ -1174,11 +1276,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
     if (tStr.length)
         [meta addObject:tStr];
-    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad + 86, 53, W - pad * 2 - 210, 17),
+    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad, 65, W - pad * 2, 17),
             12, NO);
 
-    CGFloat listH = MAX(160, H - 96);
-    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 84, W - pad * 2, listH));
+    CGFloat listH = MAX(160, H - 104);
+    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 92, W - pad * 2, listH));
     NSView *doc = scroll.documentView;
     CGFloat cardW = W - pad * 2;
     CGFloat y = 4;
@@ -1275,8 +1377,16 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         innerY += headerH + 6;
 
         if (hasCropImg) {
+            ARDynamicBox *imgWrap =
+                [[ARDynamicBox alloc] initWithFrame:NSMakeRect(12, innerY, cardW - 24, mediaH)];
+            imgWrap.cornerRadius = 8;
+            imgWrap.bgColor = arStageBg();
+            imgWrap.borderColor = arCardBorder();
+            imgWrap.borderWidth = 0.8;
+            imgWrap.wantsLayer = YES;
+            imgWrap.layer.masksToBounds = YES;
             NSButton *imgBtn =
-                [[NSButton alloc] initWithFrame:NSMakeRect(12, innerY, cardW - 24, mediaH)];
+                [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, cardW - 24, mediaH)];
             imgBtn.bordered = NO;
             imgBtn.title = @"";
             imgBtn.imageScaling = NSImageScaleProportionallyDown;
@@ -1284,13 +1394,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             imgBtn.action = @selector(openHistoryFile:);
             imgBtn.identifier = cropPath;
             imgBtn.toolTip = L(@"点击用系统预览打开原图", @"Click to open full-size image");
-            imgBtn.wantsLayer = YES;
-            imgBtn.layer.cornerRadius = 8;
-            imgBtn.layer.backgroundColor = arStageBg().CGColor;
-            imgBtn.layer.borderWidth = 0.8;
-            imgBtn.layer.borderColor = arCardBorder().CGColor;
-            imgBtn.layer.masksToBounds = YES;
-            [card addSubview:imgBtn];
+            [imgWrap addSubview:imgBtn];
+            [card addSubview:imgWrap];
             __weak NSButton *weakImgBtn = imgBtn;
             arLoadThumbAsync(cropPath, 1080, ^(NSImage *img) {
               weakImgBtn.image = img;
@@ -1302,8 +1407,16 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             CGFloat kfW = floor((cardW - 24 - (maxKf - 1) * 8) / MAX(1, maxKf));
             for (NSUInteger i = 0; i < maxKf; i++) {
                 NSString *kp = kfs[i];
+                ARDynamicBox *kfWrap =
+                    [[ARDynamicBox alloc] initWithFrame:NSMakeRect(kx, innerY, kfW, mediaH)];
+                kfWrap.cornerRadius = 6;
+                kfWrap.bgColor = arStageBg();
+                kfWrap.borderColor = arCardBorder();
+                kfWrap.borderWidth = 0.8;
+                kfWrap.wantsLayer = YES;
+                kfWrap.layer.masksToBounds = YES;
                 NSButton *kbBtn =
-                    [[NSButton alloc] initWithFrame:NSMakeRect(kx, innerY, kfW, mediaH)];
+                    [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, kfW, mediaH)];
                 kbBtn.bordered = NO;
                 kbBtn.title = @"";
                 kbBtn.imageScaling = NSImageScaleProportionallyDown;
@@ -1311,13 +1424,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                 kbBtn.action = @selector(openHistoryFile:);
                 kbBtn.identifier = kp;
                 kbBtn.toolTip = L(@"点击查看关键帧", @"Click to open keyframe");
-                kbBtn.wantsLayer = YES;
-                kbBtn.layer.cornerRadius = 6;
-                kbBtn.layer.backgroundColor = arStageBg().CGColor;
-                kbBtn.layer.borderWidth = 0.8;
-                kbBtn.layer.borderColor = arCardBorder().CGColor;
-                kbBtn.layer.masksToBounds = YES;
-                [card addSubview:kbBtn];
+                [kfWrap addSubview:kbBtn];
+                [card addSubview:kfWrap];
                 __weak NSButton *weakKbBtn = kbBtn;
                 arLoadThumbAsync(kp, 360, ^(NSImage *kImg) {
                   weakKbBtn.image = kImg;
@@ -1539,6 +1647,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                 [updated removeObjectAtIndex:sender.tag];
             self.historyItems = updated;
             self.selectedHistoryIndex = -1;
+            if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+                self.pendingVerifyInfo = nil;
+                [self layoutFloatingDock];
+                [self syncFloatingDock];
+            }
             arHaptic(NSHapticFeedbackPatternGeneric);
             [self drawHistory];
         } else {
@@ -1611,8 +1724,10 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             }
         }
     }
-    NSString *prevTitle = targetBtn.title;
     NSString *copiedLbl = L(@"已复制 ✓", @"Copied ✓");
+    if ([targetBtn.title isEqual:copiedLbl])
+        return;
+    NSString *prevTitle = targetBtn.title;
     targetBtn.title = copiedLbl;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       if ([targetBtn.title isEqual:copiedLbl])
@@ -1624,6 +1739,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         return;
     if (self.agentRows.count)
         self.loadID++;
+    [self stopLiveSessionsTimer];
     self.showingSettings = YES;
     self.showingHistory = NO;
     [self drawSidebar];
@@ -2340,6 +2456,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             self.storageStats = reply;
             self.historyItems = @[];
             self.selectedHistoryIndex = -1;
+            if (self.pendingVerifyInfo) {
+                self.pendingVerifyInfo = nil;
+                [self layoutFloatingDock];
+                [self syncFloatingDock];
+            }
         }
         if (self.showingSettings)
             [self general:nil];

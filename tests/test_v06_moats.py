@@ -418,3 +418,115 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     argv = agents.build_cli_argv(cfg, "hello", {"session_id": "live-tty:/dev/ttys003", "turns": 0})
     assert "--resume" not in argv
     assert argv[-1] == "hello"
+
+
+def test_round1_regressions_locate_verify_terminal_and_resend(monkeypatch, tmp_path):
+    """Cover Round 1 dogfooding fixes: $HOME guard, clean verify baseline, strict TTY, resend."""
+    import time
+    from pathlib import Path
+
+    from agentreview import (
+        agents,
+        client,
+        desktop,
+        locate,
+        server,
+        terminal_bridge,
+        verify,
+    )
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+
+    # 1) locate_source rejects $HOME immediately (<50ms) and supports 2-char CJK + dedup
+    t0 = time.monotonic()
+    assert locate.locate_source(Path.home(), ocr_text="Checkout") == []
+    assert (time.monotonic() - t0) < 0.2
+
+    proj = tmp_path / "cjk_app"
+    (proj / ".git").mkdir(parents=True)
+    ui_file = proj / "src" / "Panel.tsx"
+    ui_file.parent.mkdir(parents=True)
+    ui_file.write_text(
+        "export function Panel() {\n  return <div>批注 批注 批注 批注 批注 批注</div>;\n}\n",
+        encoding="utf-8",
+    )
+    cands = locate.locate_source(proj, ocr_text="批注", document=str(ui_file))
+    assert len(cands) == 1
+    assert cands[0]["path"] == "src/Panel.tsx"
+    assert cands[0]["line"] == 2
+
+    # 2) Clean raw_png baseline prevents false diff on annotated crops; reject uses clean after.png
+    clean_before = _png_bytes((600, 400), color=(245, 247, 250))
+    annotated_before = _png_bytes((600, 400), color=(245, 247, 250), rect=(80, 80, 260, 200))
+    sent_res = desktop.send(
+        {
+            "application": "Brave",
+            "text": "调整按钮圆角",
+            "screen_rect": [10, 20, 300, 200],
+            "png": base64.b64encode(annotated_before).decode("ascii"),
+            "raw_png": base64.b64encode(clean_before).decode("ascii"),
+        },
+        None,
+    )
+    rep_unchanged = verify.verify_desktop_capture(sent_res["id"], clean_before)
+    assert rep_unchanged["verdict"] == "no_change"
+    assert rep_unchanged["changed_pct"] < 0.2
+
+    # Reject sends clean after.png (not green diff.png), so Round 2 comparison against same screen is no_change
+    rej = verify.reject_verification(sent_res["id"], "还没变", None)
+    assert rej["ok"] is True
+    rep_round2 = verify.verify_desktop_capture(rej["id"], clean_before)
+    assert rep_round2["verdict"] == "no_change"
+
+    # 3) terminal_bridge strict preferred_tty & Node cli.js matching & non-Terminal IDE host
+    assert terminal_bridge._match_agent_argv(
+        "claude",
+        ["node", "--max-old-space-size=4096", "/opt/pkg/@anthropic-ai/claude-code/cli.js"],
+    )
+    assert not terminal_bridge._match_agent_argv(
+        "codex",
+        ["node", "--max-old-space-size=4096", "/opt/pkg/@anthropic-ai/claude-code/cli.js"],
+    )
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_running_agent_ttys",
+        lambda agent, p, session_id=None: [
+            {
+                "pid": 999,
+                "agent": "claude",
+                "cwd": str(proj),
+                "tty": "/dev/ttys009",
+                "host": "Ghostty",
+            }
+        ],
+    )
+    # Requesting a closed preferred_tty (/dev/ttys001) must NEVER fall back to /dev/ttys009
+    assert (
+        terminal_bridge.deliver_live_terminal(
+            "claude", str(proj), "hi", preferred_tty="/dev/ttys001"
+        )
+        is None
+    )
+
+    # build_cli_argv must never leak live-tty: into agy/gemini/pi flags
+    for ag in ("agy", "gemini", "pi"):
+        cfg = {
+            "agent": ag,
+            "binary": "/bin/sh",
+            "project": str(proj),
+            "session_id": "live-tty:/dev/ttys005",
+        }
+        argv = agents.build_cli_argv(cfg, "fix", {"session_id": "live-tty:/dev/ttys005", "turns": 0})
+        assert not any("live-tty:" in a for a in argv)
+
+    # 4) resend_history resets accepted comments back to submitted
+    verify.accept_verification(sent_res["id"])
+    monkeypatch.setattr(agents, "deliver_with_reason", lambda tid, s, b: ("sent", None))
+    rs = client.request(
+        {"client": "resend_history", "id": sent_res["id"], "target": "t3-thread-123"}
+    )
+    assert rs["ok"] is True
+    with server.db() as con:
+        st = server.get(con, sent_res["id"])
+        assert st["status"] == "submitted"
+        assert all(c["status"] == "submitted" for c in st["comments"])

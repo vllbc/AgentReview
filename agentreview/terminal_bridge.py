@@ -96,29 +96,32 @@ def _macos_proc_cwd(lib, pid: int) -> str:
     return buf.raw[152 : 152 + 1024].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
 
 
-def _macos_proc_args(lib, pid: int) -> str:
+_INJECTABLE_HOSTS = {"tmux", "Ghostty", "WezTerm", "Kitty", "iTerm2", "Terminal"}
+
+
+def _macos_proc_args(lib, pid: int) -> list[str]:
     mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
     size = ctypes.c_size_t(0)
     if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 8:
-        return ""
+        return []
     buf = ctypes.create_string_buffer(size.value)
     if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-        return ""
+        return []
     raw = buf.raw[: size.value]
     argc = struct.unpack_from("<i", raw, 0)[0]
     pos = raw.find(b"\x00", 4)
     if pos == -1:
-        return ""
+        return []
     while pos < len(raw) and raw[pos] == 0:
         pos += 1
     args: list[str] = []
-    for _ in range(min(max(0, argc), 10)):
+    for _ in range(min(max(0, argc), 12)):
         end = raw.find(b"\x00", pos)
         if end == -1:
             break
         args.append(raw[pos:end].decode("utf-8", errors="ignore"))
         pos = end + 1
-    return " ".join(args)
+    return args
 
 
 def _macos_kinfo_parent(lib, pid: int) -> tuple[int, str] | None:
@@ -161,8 +164,20 @@ def _host_from_ppid_chain(pid: int, tree: dict[int, tuple[int, str]], lib=None) 
             return "iTerm2"
         if cname == "terminal":
             return "Terminal"
+        if "cursor" in cname:
+            return "Cursor"
+        if "windsurf" in cname:
+            return "Windsurf"
+        if "code" == cname or "code helper" in cname or "electron" in cname:
+            return "VS Code"
+        if "zed" in cname:
+            return "Zed"
+        if "warp" in cname:
+            return "Warp"
+        if "alacritty" in cname:
+            return "Alacritty"
         cur = ppid
-    return "Terminal"
+    return "Unknown"
 
 
 def _scan_macos_live_procs(agent: str) -> list[dict] | None:
@@ -204,8 +219,8 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
 
     found: list[dict] = []
     for pid, tdev, name in tty_candidates:
-        cmdline = _macos_proc_args(lib, pid)
-        if not _match_agent_cmdline(agent, cmdline or name):
+        argv = _macos_proc_args(lib, pid)
+        if not _match_agent_argv(agent, argv if argv else [name]):
             continue
         dn = lib.devname(tdev, stat.S_IFCHR)
         if not dn:
@@ -222,7 +237,7 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
                 "pid": pid,
                 "tty": tty,
                 "cwd": cwd,
-                "cmd": cmdline or name,
+                "cmd": " ".join(argv) if argv else name,
                 "host": host,
             }
         )
@@ -257,6 +272,15 @@ def _same_project(proc_cwd: str, target_project: str) -> bool:
     return _project_match_rank(proc_cwd, target_project) > 0
 
 
+_PKG_MARKERS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude-code", "@anthropic-ai/claude"),
+    "codex": ("codex", "@openai/codex"),
+    "opencode": ("opencode",),
+    "gemini": ("gemini-cli", "@google/gemini"),
+    "pi": ("pi-coding-agent", "@mariozechner/pi"),
+}
+
+
 def _token_matches_agent(agent: str, token: str) -> bool:
     tokens = _AGENT_TOKENS.get(agent)
     if not tokens or not token:
@@ -264,28 +288,50 @@ def _token_matches_agent(agent: str, token: str) -> bool:
     base = Path(token).name.lower()
     if base.endswith((".js", ".mjs", ".cjs")):
         base = base.rsplit(".", 1)[0]
-    return any(base == tok or base.startswith(tok + "-") for tok in tokens)
+    if any(base == tok or base.startswith(tok + "-") for tok in tokens):
+        return True
+    if base in ("cli", "index", "main", "bin"):
+        low_path = token.lower()
+        return any(m in low_path for m in _PKG_MARKERS.get(agent, ()))
+    return False
+
+
+def _match_agent_argv(agent: str, argv: list[str]) -> bool:
+    """Strictly verify the process argv itself is the target agent (never `grep claude` etc.)."""
+    if agent not in _AGENT_TOKENS or not argv:
+        return False
+    first_base = Path(argv[0]).name.lower().lstrip("-")
+    if _token_matches_agent(agent, first_base):
+        return True
+    if first_base in _RUNTIMES:
+        skip_next = False
+        for arg in argv[1:9]:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("-r", "-e", "-c", "-m", "--require", "--import", "--loader", "--max-old-space-size"):
+                skip_next = True
+                continue
+            if arg.startswith("-"):
+                continue
+            if first_base == "env" and "=" in arg and not arg.startswith("/"):
+                continue
+            if _token_matches_agent(agent, arg):
+                return True
+            if Path(arg).name.lower() in _RUNTIMES:
+                continue
+            return False
+    return False
 
 
 def _match_agent_cmdline(agent: str, cmdline: str) -> bool:
-    """Strictly verify the process itself is the target agent (never `grep claude` etc.)."""
     if agent not in _AGENT_TOKENS or not cmdline:
         return False
     try:
         argv = shlex.split(cmdline)
     except ValueError:
         argv = cmdline.split()
-    if not argv:
-        return False
-    first_base = Path(argv[0]).name.lower().lstrip("-")
-    if _token_matches_agent(agent, first_base):
-        return True
-    if first_base in _RUNTIMES:
-        for arg in argv[1:6]:
-            if arg.startswith("-"):
-                continue
-            return _token_matches_agent(agent, arg)
-    return False
+    return _match_agent_argv(agent, argv)
 
 
 def _exec_cmd(
@@ -655,21 +701,22 @@ def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
     for p in procs:
         tty = p.get("tty") or ""
         cwd = p.get("cwd") or ""
+        host = p.get("host") or "Unknown"
+        if host not in _INJECTABLE_HOSTS:
+            continue
         if not tty or tty in seen_ttys or not cwd or not Path(cwd).is_dir():
             continue
         if folder and not _same_project(cwd, folder):
             continue
         seen_ttys.add(tty)
-        host = p.get("host") or "Terminal"
-        tty_short = Path(tty).name
         cwd_path = Path(cwd).resolve()
         proj_name = "~" if cwd_path == home_dir else cwd_path.name
         rows.append(
             {
                 "id": f"live-tty:{tty}",
-                "title": f"● 运行中 · {proj_name} ({host} · {tty_short})",
+                "title": f"{proj_name} · 终端对话",
                 "project": str(cwd_path),
-                "branch": host,
+                "host": host,
                 "updated_at": 0,
                 "live_tty": tty,
             }
@@ -699,7 +746,13 @@ def deliver_live_terminal(
         return None
     pref = _norm_tty(preferred_tty or "")
     if pref:
-        procs.sort(key=lambda x: (x.get("tty") == pref, x["rank"]), reverse=True)
+        # Strictly target the user-bound TTY; NEVER hijack an unrelated live tab if closed!
+        procs = [p for p in procs if p.get("tty") == pref]
+        if not procs:
+            return None
+    procs = [p for p in procs if (p.get("host") or "") in _INJECTABLE_HOSTS or not p.get("host")]
+    if not procs:
+        return None
     ttys = [p["tty"] for p in procs if p.get("tty")]
     pids = [int(p["pid"]) for p in procs if p.get("pid")]
 
@@ -717,6 +770,9 @@ def deliver_live_terminal(
         return "iterm2"
     if hint_host == "terminal" and _try_terminal_app(ttys, prompt, skip_check=True):
         return "terminal"
+    # Only fall back across remaining terminals when host wasn't positively identified
+    if hint_host in ("ghostty", "tmux", "wezterm", "kitty", "iterm2", "terminal"):
+        return None
 
     # Full fallback scan across all 6 mainstream terminals
     if hint_host != "tmux" and _try_tmux(ttys, prompt):

@@ -139,9 +139,11 @@ def _before_crop_for_review(con, rid: str, s: dict) -> tuple[str, bytes, dict]:
     c = comments[0]
     elems = server.page_elements(con, rid, c.get("version", 1), c.get("page", 1))
     el = elems[0] if elems else {}
-    crop_path = el.get("crop_path") or ""
-    if crop_path and Path(crop_path).is_file():
-        return crop_path, Path(crop_path).read_bytes(), el
+    # Prefer clean pre-markup baseline so user arrows/boxes never trigger false diffs.
+    for key in ("raw_before_path", "crop_path"):
+        p = el.get(key) or ""
+        if p and Path(p).is_file():
+            return p, Path(p).read_bytes(), el
     raw = server.image(con, rid, c.get("version", 1), c.get("page", 1))
     out_dir = agents.home() / "artifacts" / rid / "crops"
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -150,18 +152,33 @@ def _before_crop_for_review(con, rid: str, s: dict) -> tuple[str, bytes, dict]:
     return str(fallback), raw, el
 
 
+def _normalize_after_png(after_png_bytes: bytes, max_edge: int = 1600) -> bytes:
+    """Proportionally cap After capture dimensions for crisp display and fast disk I/O."""
+    with suppress(OSError, ValueError), Image.open(io.BytesIO(after_png_bytes)) as im:
+        w, h = im.size
+        if max(w, h) > max_edge:
+            scale = max_edge / float(max(w, h))
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            resized = im.convert("RGB").resize((nw, nh), Image.Resampling.BICUBIC)
+            buf = io.BytesIO()
+            resized.save(buf, "PNG", optimize=False, compress_level=3)
+            return buf.getvalue()
+    return after_png_bytes
+
+
 def verify_desktop_capture(rid: str, after_png_bytes: bytes) -> dict:
     """Compare a newly captured After screenshot against the review's Before crop."""
+    clean_after = _normalize_after_png(after_png_bytes)
     with server.db(True) as con:
         s = server.get(con, rid)
         before_path, before_bytes, el = _before_crop_for_review(con, rid, s)
-        diff_png, metrics = compare_crops(before_bytes, after_png_bytes)
+        diff_png, metrics = compare_crops(before_bytes, clean_after)
 
         vdir = agents.home() / "artifacts" / rid / "verify"
         vdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         after_path = vdir / "after.png"
         diff_path = vdir / "diff.png"
-        after_path.write_bytes(after_png_bytes)
+        after_path.write_bytes(clean_after)
         diff_path.write_bytes(diff_png)
 
         verification = {
@@ -250,15 +267,20 @@ def reject_verification(rid: str, reason: str, target: str | None) -> dict:
         v = s.get("verification") or {}
         comments = s.get("comments") or []
         orig_note = comments[0].get("text", "") if comments else ""
-        el = (
+        elems = (
             server.page_elements(
                 con, rid, comments[0].get("version", 1), comments[0].get("page", 1)
-            )[0]
+            )
             if comments
-            else {}
+            else []
         )
-    diff_path = v.get("diff_path") or v.get("after_path") or ""
-    if not diff_path or not Path(diff_path).is_file():
+        el = elems[0] if elems else {}
+    # Use clean after.png (not dimmed green diff.png) as Round 2's baseline image
+    # so Round 2 visual verification compares clean pixels instead of green overlay.
+    after_path = v.get("after_path") or ""
+    diff_path = v.get("diff_path") or ""
+    img_path = after_path if (after_path and Path(after_path).is_file()) else diff_path
+    if not img_path or not Path(img_path).is_file():
         raise ValueError("缺少对比差异图，请重新截取验收")
 
     import base64
@@ -270,24 +292,44 @@ def reject_verification(rid: str, reason: str, target: str | None) -> dict:
         combined += f"\n自动像素检测：{summary}"
     if note:
         combined += f"\n补充说明：{note}"
-    if v.get("before_path") and v.get("after_path"):
-        combined += f"\nBefore: {v['before_path']} | After: {v['after_path']}"
+    path_parts = []
+    if v.get("before_path"):
+        path_parts.append(f"Before: {v['before_path']}")
+    if after_path:
+        path_parts.append(f"After: {after_path}")
+    if diff_path:
+        path_parts.append(f"Diff: {diff_path}")
+    if path_parts:
+        combined += "\n" + " | ".join(path_parts)
 
     payload = {
         "text": combined[:4000],
         "application": el.get("application"),
+        "bundle_id": el.get("bundle_id"),
         "url": el.get("url"),
         "window": el.get("window"),
         "document": el.get("document"),
+        "ocr_text": el.get("ocr_text"),
         "screen_rect": el.get("screen_rect"),
+        "window_rect": el.get("window_rect"),
+        "relative_box": el.get("relative_box"),
         "size_pt": el.get("size_pt"),
         "scale": el.get("scale"),
         "appearance": el.get("appearance"),
         "element": el.get("element"),
-        "png": base64.b64encode(Path(diff_path).read_bytes()).decode("ascii"),
+        "png": base64.b64encode(Path(img_path).read_bytes()).decode("ascii"),
     }
     res = desktop.send(payload, target)
-    return {"ok": True, **res}
+    with server.db(True) as con:
+        s_old = server.get(con, rid)
+        if isinstance(s_old.get("verification"), dict):
+            s_old["verification"]["rejected"] = True
+            s_old["verification"]["accepted"] = False
+            s_old["verification"]["rejected_at"] = time.time()
+        s_old["pending_verify"] = False
+        server.save(con, s_old)
+    delivered = True if not target else (res.get("delivery") in ("sent", "launched"))
+    return {"ok": delivered, **res}
 
 
 def review_verify_anchor(rid: str) -> dict | None:

@@ -348,13 +348,13 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
         return [binary, prompt]
 
     if agent == "pi":
-        return [binary, "--session-id", sid, prompt]
+        return [binary, "--session-id", sid or str(uuid.uuid4()), prompt]
     if agent == "agy":
-        if cfg.get("session_id"):
+        if cfg_sid:
             return [
                 binary,
                 "--conversation",
-                cfg["session_id"],
+                cfg_sid,
                 "--prompt-interactive",
                 prompt,
             ]
@@ -362,11 +362,11 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
             raise ValueError("请先选择具体的 Antigravity 对话")
         return [binary, "--prompt-interactive", prompt]
     if agent == "gemini":
-        if cfg.get("session_id"):
+        if cfg_sid:
             return [
                 binary,
                 "--resume",
-                cfg["session_id"],
+                cfg_sid,
                 "--prompt-interactive",
                 prompt,
             ]
@@ -446,6 +446,9 @@ def launch_terminal(cfg, prompt):
     ):
         record_turn(cfg, session.get("session_id"))
         return "sent"
+
+    if preferred_tty:
+        raise ValueError("绑定的终端标签页已关闭或不可直投，请在 AgentReview 中重新选择会话")
 
     argv = build_cli_argv(cfg, prompt, session)
     env = {

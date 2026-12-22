@@ -5,12 +5,17 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
+import tempfile
+import threading
 from contextlib import suppress
 from pathlib import Path
 
 from PIL import Image, ImageChops
 
 from . import agents
+
+_PREFS_LOCK = threading.Lock()
 
 VISION_MODES: dict[str, int | None] = {
     "eco": 756,       # 27 * 28 — ~75% Claude token savings, still crisp for UI text
@@ -37,9 +42,18 @@ def _load_prefs() -> dict:
 def _save_prefs(data: dict) -> None:
     p = _prefs_path()
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", dir=p.parent, prefix=".prefs-", suffix=".tmp", delete=False, encoding="utf-8"
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_path, p)
+    except OSError:
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def vision_mode() -> str:
@@ -50,9 +64,10 @@ def vision_mode() -> str:
 def set_vision_mode(mode: str) -> dict:
     if mode not in VISION_MODES:
         raise ValueError(f"不支持的省 Token 模式: {mode}")
-    prefs = _load_prefs()
-    prefs["vision_mode"] = mode
-    _save_prefs(prefs)
+    with _PREFS_LOCK:
+        prefs = _load_prefs()
+        prefs["vision_mode"] = mode
+        _save_prefs(prefs)
     return {"ok": True, "vision_mode": mode, **token_savings_stats()}
 
 
@@ -188,7 +203,7 @@ def record_token_savings(
     add = max(0, int(vision_saved)) + max(0, int(locator_saved)) + max(0, int(keyframe_saved))
     if add <= 0:
         return
-    with suppress(OSError, ValueError):
+    with _PREFS_LOCK, suppress(OSError, ValueError):
         prefs = _load_prefs()
         stats = prefs.get("token_savings")
         if not isinstance(stats, dict):

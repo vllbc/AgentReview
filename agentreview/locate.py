@@ -79,6 +79,21 @@ _GENERIC_STRINGS = {
     "next",
     "back",
     "done",
+    "container",
+    "wrapper",
+    "header",
+    "footer",
+    "content",
+    "title",
+    "label",
+    "card",
+    "modal",
+    "panel",
+    "button",
+    "active",
+    "selected",
+    "primary",
+    "secondary",
     "确定",
     "取消",
     "关闭",
@@ -87,6 +102,52 @@ _GENERIC_STRINGS = {
     "返回",
     "下一步",
 }
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_PROJECT_MARKERS = (
+    ".git",
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "Makefile",
+    "Package.swift",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "src",
+    "app",
+)
+
+
+def _is_searchable_project(root: Path) -> bool:
+    """Reject $HOME, /, /tmp, and massive non-project directories so rg never hangs."""
+    home = Path.home().resolve()
+    blocked = {
+        Path("/"),
+        home,
+        Path("/Users"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/Applications"),
+        Path("/Library"),
+        Path("/System"),
+    }
+    if root in blocked:
+        return False
+    if any((root / m).exists() for m in _PROJECT_MARKERS):
+        return True
+    try:
+        entries = 0
+        with os.scandir(root) as it:
+            for _ in it:
+                entries += 1
+                if entries > 120:
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def _extract_signals(
@@ -104,7 +165,8 @@ def _extract_signals(
         if not needle or not isinstance(needle, str):
             return
         clean = " ".join(needle.split()).strip()
-        if len(clean) < 3 or len(clean) > 64:
+        min_len = 2 if _CJK_RE.search(clean) else 3
+        if len(clean) < min_len or len(clean) > 64:
             return
         low = clean.lower()
         if low in _GENERIC_STRINGS or low in seen_needles:
@@ -133,7 +195,11 @@ def _extract_signals(
                         add(m, 2.2, f"ancestor {m}")
 
     if isinstance(ocr_text, str) and ocr_text.strip():
-        lines = [ln.strip() for ln in ocr_text.splitlines() if 3 <= len(ln.strip()) <= 56]
+        lines = [
+            ln.strip()
+            for ln in ocr_text.splitlines()
+            if (2 if _CJK_RE.search(ln) else 3) <= len(ln.strip()) <= 56
+        ]
         # Prefer distinctive medium-length UI phrases (avoid timestamps/numbers)
         lines.sort(key=lambda s: (len(s) < 6, abs(len(s) - 18)))
         for ln in lines[:4]:
@@ -168,13 +234,15 @@ def _rg_search_multi(
         "--json",
         "-F",
         "-n",
+        "--max-depth",
+        "12",
         "--max-filesize",
         "512K",
         "--max-count",
         "5",
         "--no-messages",
     ]
-    for ign in ("node_modules", ".git", "dist", "build", ".venv", ".next", "target"):
+    for ign in sorted(_IGNORE_DIRS):
         cmd.extend(["-g", f"!{ign}/**"])
     cmd.extend(["-g", "!*.lock", "-g", "!package-lock.json", "-g", "!*.min.*"])
     for n in needles:
@@ -258,8 +326,10 @@ def locate_source(
     if not root.is_dir():
         return []
     root = root.resolve()
+    if not _is_searchable_project(root):
+        return []
 
-    candidates: dict[tuple[str, int], dict] = {}
+    candidates: dict[str, dict] = {}
     has_rg = shutil.which("rg") is not None
 
     # Direct local document inside project
@@ -268,7 +338,7 @@ def locate_source(
             dp = Path(document).expanduser().resolve()
             if dp.is_file() and dp.is_relative_to(root):
                 rel = str(dp.relative_to(root))
-                candidates[(str(dp), 1)] = {
+                candidates[str(dp)] = {
                     "abs_path": str(dp),
                     "path": rel,
                     "line": 1,
@@ -292,22 +362,30 @@ def locate_source(
             if has_rg
             else _py_search_literal(root, needle)
         )
-        # Penalize needles that appear in too many files (low specificity)
-        specificity = 1.0 if len(hits) <= 2 else (0.75 if len(hits) <= 6 else 0.45)
+        # Deduplicate hits per file so repeated matches in one file don't skew specificity or score
+        per_file: dict[str, int] = {}
         for abs_p, line_no in hits:
+            with suppress(ValueError, OSError):
+                resolved_p = str(Path(abs_p).resolve())
+                if resolved_p not in per_file:
+                    per_file[resolved_p] = line_no
+        # Penalize needles that appear in too many distinct files (low specificity)
+        n_files = len(per_file)
+        specificity = 1.0 if n_files <= 2 else (0.75 if n_files <= 6 else 0.45)
+        for resolved_p, line_no in per_file.items():
             with suppress(ValueError):
-                rel = str(Path(abs_p).resolve().relative_to(root))
-                entry = file_scores.get(abs_p)
+                rel = str(Path(resolved_p).relative_to(root))
+                entry = file_scores.get(resolved_p)
                 if not entry:
                     entry = {
-                        "abs_path": str(Path(abs_p).resolve()),
+                        "abs_path": resolved_p,
                         "path": rel,
                         "line": line_no,
                         "best_signal": weight * specificity,
                         "score": 0.0,
                         "reasons": [],
                     }
-                    file_scores[abs_p] = entry
+                    file_scores[resolved_p] = entry
                 add_score = weight * specificity
                 entry["score"] += add_score
                 if add_score > entry["best_signal"]:
@@ -330,7 +408,16 @@ def locate_source(
                 r_lbl = f"route /{tok}"
                 if r_lbl not in entry["reasons"]:
                     entry["reasons"].append(r_lbl)
-        candidates[(entry["abs_path"], entry["line"])] = entry
+        existing = candidates.get(entry["abs_path"])
+        if existing:
+            # Merge direct-document bonus with exact matched line number
+            existing["line"] = entry["line"]
+            existing["score"] += entry["score"]
+            for r in entry["reasons"]:
+                if r not in existing["reasons"]:
+                    existing["reasons"].append(r)
+        else:
+            candidates[entry["abs_path"]] = entry
 
     ranked = sorted(candidates.values(), key=lambda x: x["score"], reverse=True)
     results: list[dict] = []

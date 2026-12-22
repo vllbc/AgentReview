@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from . import agents, t3
+from . import agents, t3, updater
 from . import install as installer
 
 PORT = int(os.getenv("AGENTREVIEW_PORT", "7823"))
@@ -101,7 +101,7 @@ def ensure_server():
                 raise ValueError(
                     f"{BASE} 端口被占用或服务版本过旧，请重启 AgentReview 或更换端口"
                 )
-            if body.get("rpc") != 1 and not upgraded:
+            if (body.get("rpc") != 1 or body.get("version") != updater.current_version()) and not upgraded:
                 upgraded = True
                 _stop_outdated_server(PORT)
                 time.sleep(0.3)

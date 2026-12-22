@@ -289,25 +289,32 @@ static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat
             return sized;
         }
     }
-    // Check common app bundle locations even for CLI-discovered agents
+    // Check common app bundle locations (/Applications and ~/Applications)
     NSDictionary<NSString *, NSArray<NSString *> *> *knownApps = @{
-        @"t3" : @[ @"/Applications/T3 Code.app", @"/Applications/T3 Code (Beta).app" ],
-        @"claude" : @[ @"/Applications/Claude.app" ],
-        @"codex" : @[ @"/Applications/Codex.app" ],
-        @"agy" : @[ @"/Applications/Antigravity.app" ],
-        @"cursor" : @[ @"/Applications/Cursor.app" ],
-        @"windsurf" : @[ @"/Applications/Windsurf.app" ],
-        @"zed" : @[ @"/Applications/Zed.app" ],
-        @"vscode" : @[ @"/Applications/Visual Studio Code.app" ],
+        @"t3" : @[ @"T3 Code.app", @"T3 Code (Beta).app" ],
+        @"claude" : @[ @"Claude.app" ],
+        @"codex" : @[ @"Codex.app" ],
+        @"agy" : @[ @"Antigravity.app" ],
+        @"cursor" : @[ @"Cursor.app" ],
+        @"windsurf" : @[ @"Windsurf.app" ],
+        @"zed" : @[ @"Zed.app" ],
+        @"vscode" : @[ @"Visual Studio Code.app" ],
     };
-    for (NSString *cand in knownApps[key] ?: @[]) {
-        if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
-            NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:cand];
-            if (realIcon) {
-                NSImage *sized = [realIcon copy];
-                sized.size = NSMakeSize(size, size);
-                [arAgentIconCache() setObject:sized forKey:cacheKey];
-                return sized;
+    NSArray<NSString *> *appRoots = @[
+        @"/Applications",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"],
+    ];
+    for (NSString *appName in knownApps[key] ?: @[]) {
+        for (NSString *root in appRoots) {
+            NSString *cand = [root stringByAppendingPathComponent:appName];
+            if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
+                NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:cand];
+                if (realIcon) {
+                    NSImage *sized = [realIcon copy];
+                    sized.size = NSMakeSize(size, size);
+                    [arAgentIconCache() setObject:sized forKey:cacheKey];
+                    return sized;
+                }
             }
         }
     }
@@ -429,8 +436,9 @@ static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat
                                    NSSize tsz = [@">_" sizeWithAttributes:at];
                                    [@">_" drawAtPoint:NSMakePoint(cx - tsz.width * 0.5, cy - tsz.height * 0.5) withAttributes:at];
                                }
-                               [[NSColor colorWithWhite:1.0 alpha:0.20] setStroke];
-                               sq.lineWidth = 0.75;
+                               BOOL isDarkMark = [key isEqual:@"codex"] || [key isEqual:@"opencode"];
+                               [[NSColor colorWithWhite:1.0 alpha:isDarkMark ? 0.28 : 0.20] setStroke];
+                               sq.lineWidth = isDarkMark ? 0.9 : 0.75;
                                [sq stroke];
                                return YES;
                              }];
@@ -690,7 +698,13 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 
     NSString *label = self.title ?: @"";
     NSFont *font = self.font ?: [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
-    NSDictionary *attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : fg};
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName : fg,
+        NSParagraphStyleAttributeName : ps,
+    };
     NSSize txtSz = label.length ? [label sizeWithAttributes:attrs] : NSZeroSize;
 
     NSImage *iconImg = nil;
@@ -710,14 +724,19 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
             [iconImg unlockFocus];
         }
     }
+    CGFloat iconW = iconImg ? iconImg.size.width : 0.0;
     CGFloat gap = (iconImg && label.length) ? 5.0 : 0.0;
-    CGFloat totalW = (iconImg ? iconImg.size.width : 0) + gap + txtSz.width;
-    CGFloat x = floor((self.bounds.size.width - totalW) * 0.5);
+    CGFloat hPad = 8.0;
+    CGFloat maxTxtW = MAX(0.0, self.bounds.size.width - hPad * 2.0 - iconW - gap);
+    CGFloat drawTxtW = MIN(ceil(txtSz.width), maxTxtW);
+    CGFloat totalW = iconW + gap + drawTxtW;
+    CGFloat x = MAX(hPad, floor((self.bounds.size.width - totalW) * 0.5));
     if (self.symbolTrailing) {
-        if (label.length) {
+        if (label.length && drawTxtW > 0) {
             CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
-            [label drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
-            x += txtSz.width + gap;
+            [label drawInRect:NSMakeRect(x, ty, drawTxtW, ceil(txtSz.height) + 1)
+               withAttributes:attrs];
+            x += drawTxtW + gap;
         }
         if (iconImg) {
             CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
@@ -737,11 +756,12 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
                        fraction:1.0
                  respectFlipped:YES
                           hints:nil];
-            x += iconImg.size.width + gap;
+            x += iconW + gap;
         }
-        if (label.length) {
+        if (label.length && drawTxtW > 0) {
             CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
-            [label drawAtPoint:NSMakePoint(x, ty) withAttributes:attrs];
+            [label drawInRect:NSMakeRect(x, ty, drawTxtW, ceil(txtSz.height) + 1)
+               withAttributes:attrs];
         }
     }
     [NSGraphicsContext restoreGraphicsState];
@@ -1218,6 +1238,9 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     if (note.object == self.inlineTextEditor)
         [self commitInlineText];
 }
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
 - (void)mouseDown:(NSEvent *)event {
     [self commitInlineText];
     if (self.tool == ARMarkupToolNone || !self.image)
@@ -1225,6 +1248,8 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (!NSPointInRect(p, NSInsetRect([self imageDrawRect], -10, -10)))
         return;
+    if (self.tool != ARMarkupToolText)
+        [self.window makeFirstResponder:self];
     NSPoint norm = [self normFromViewPoint:p];
     if (self.tool == ARMarkupToolText) {
         self.pendingTextNorm = norm;
@@ -1707,11 +1732,16 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
     rim.lineWidth = 1.0;
     [rim stroke];
 
-    if (self.showDiff) {
-        [self drawLabel:@"Diff Heatmap" atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
+    if (self.showDiff && self.diffImage) {
+        [self drawLabel:(arUseEnglish() ? @"Diff Heatmap" : @"Diff 热图")
+                atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
     } else {
-        [self drawLabel:@"Before" atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
-        [self drawLabel:@"After" atPoint:NSMakePoint(NSMaxX(ir) - 52, NSMaxY(ir) - 28)];
+        NSString *beforeLbl = arUseEnglish() ? @"Before" : @"修改前";
+        NSString *afterLbl = arUseEnglish() ? @"After" : @"修改后";
+        NSFont *lf = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+        CGFloat afterW = ceil([afterLbl sizeWithAttributes:@{NSFontAttributeName : lf}].width) + 14;
+        [self drawLabel:beforeLbl atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
+        [self drawLabel:afterLbl atPoint:NSMakePoint(NSMaxX(ir) - afterW - 8, NSMaxY(ir) - 28)];
     }
 }
 @end

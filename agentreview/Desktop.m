@@ -93,7 +93,9 @@ static BOOL isDockAllowedApp(NSRunningApplication *app) {
              @"local.agentreview.desktop", @"com.apple.loginwindow", @"com.apple.Spotlight",
              @"com.apple.notificationcenterui", @"com.apple.controlcenter",
              @"com.apple.SystemUIServer", @"com.apple.ScreenSaver.Engine", @"com.apple.dock",
-             @"com.apple.systempreferences", @"com.apple.finder"
+             @"com.apple.systempreferences", @"com.apple.finder",
+             @"us.zoom.xos", @"org.videolan.vlc", @"com.colliderli.iina",
+             @"com.apple.QuickTimePlayerX", @"com.apple.TV"
          ]) {
         if ([bid isEqualToString:excluded])
             return NO;
@@ -370,19 +372,24 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
 @property(copy) void (^onSelectTool)(NSInteger toolIndex);
 @property(copy) void (^onCopyImage)(void);
 @property(copy) BOOL (^onUndoMarkup)(void);
+@property(copy) BOOL (^onCancelOverride)(void);
 @end
 @implementation ComposePanel
 - (BOOL)canBecomeKeyWindow {
     return YES;
 }
 - (void)cancelOperation:(id)sender {
+    if (self.onCancelOverride && self.onCancelOverride())
+        return;
     [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    BOOL imeActive = [self.firstResponder isKindOfClass:NSTextView.class] &&
+                     [(NSTextView *)self.firstResponder hasMarkedText];
     if (mods == NSEventModifierFlagCommand) {
-        if (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) {
+        if ((event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) && !imeActive) {
             [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
             return YES;
         }
@@ -416,10 +423,38 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
     } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqual:@"z"]) {
         if ([NSApp sendAction:@selector(redo:) to:self.firstResponder from:self])
             return YES;
-    } else if (mods == NSEventModifierFlagOption &&
+    } else if (mods == NSEventModifierFlagOption && !imeActive &&
                (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter)) {
         [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
         return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@interface VerifyPanel : NSPanel
+@end
+@implementation VerifyPanel
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+- (void)cancelOperation:(id)sender {
+    [self orderOut:nil];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if (mods == NSEventModifierFlagCommand && [key isEqual:@"w"]) {
+        [self orderOut:nil];
+        return YES;
+    }
+    if (event.keyCode == kVK_Escape && mods == 0) {
+        BOOL imeActive = [self.firstResponder isKindOfClass:NSTextView.class] &&
+                         [(NSTextView *)self.firstResponder hasMarkedText];
+        if (!imeActive) {
+            [self orderOut:nil];
+            return YES;
+        }
     }
     return [super performKeyEquivalent:event];
 }
@@ -866,9 +901,12 @@ static NSImage *statusIcon(void) {
         [border stroke];
 
         if (self.hoverLabel.length) {
+            NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+            ps.lineBreakMode = NSLineBreakByTruncatingTail;
             NSDictionary *attrs = @{
                 NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
                 NSForegroundColorAttributeName : NSColor.whiteColor,
+                NSParagraphStyleAttributeName : ps,
             };
             NSSize sz = [self.hoverLabel sizeWithAttributes:attrs];
             CGFloat bw = MIN(sz.width + 16, 300), bh = 22;
@@ -923,7 +961,10 @@ static NSImage *statusIcon(void) {
 @property(strong) NSMenuItem *dockMenuHideAppItem;
 @property(strong) NSMenuItem *updateMenuItem;
 @property(strong) NSMenuItem *recentMenuItem;
+@property(strong) NSMenuItem *verifyMenuItem;
 @property(strong) NSMenuItem *lastMdMenuItem;
+@property(weak) NSTextField *composeValLabel;
+@property NSUInteger toastSeq;
 @property(copy) NSString *lastSentMarkdown;
 @property(strong) NSArray *filteredSessions;
 @property(strong) NSTextField *historySearch;
@@ -1395,6 +1436,14 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.updateMenuItem.hidden = YES;
     [menu addItem:NSMenuItem.separatorItem];
 
+    self.verifyMenuItem =
+        [menu addItemWithTitle:L(@"✓ 验收对比（Before / After）…",
+                                 @"✓ Visual Verify (Before / After)…")
+                        action:@selector(triggerPendingVerify:)
+                 keyEquivalent:@""];
+    self.verifyMenuItem.target = self;
+    self.verifyMenuItem.hidden = YES;
+
     self.capMenuItem =
         [menu addItemWithTitle:L(@"点选 / 框选批注", @"Annotate Screen")
                         action:@selector(capture:)
@@ -1725,20 +1774,31 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     } else {
         self.dockVerifyBtn.hidden = YES;
     }
+    if (self.verifyMenuItem)
+        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil);
 
     self.dockCloseBtn.hidden = recording;
     if (!recording) {
         self.dockCloseBtn.frame = NSMakeRect(x, 6, 24, 26);
         x += 30;
+    } else {
+        x += 6;
     }
 
     NSRect frame = self.dockPanel.frame;
     if (fabs(frame.size.width - x) > 0.5 || fabs(frame.size.height - 38) > 0.5) {
+        BOOL hasPos = frame.size.width > 1.0 && self.dockPanel.isVisible;
         CGFloat rightEdge = NSMaxX(frame);
         frame.size.width = x;
         frame.size.height = 38;
-        if (rightEdge > 0)
+        if (hasPos) {
             frame.origin.x = rightEdge - x;
+            NSScreen *sc = self.dockPanel.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+            if (sc) {
+                NSRect vis = sc.visibleFrame;
+                frame.origin.x = MAX(vis.origin.x + 12, MIN(frame.origin.x, NSMaxX(vis) - x - 12));
+            }
+        }
         [self.dockPanel setFrame:frame display:YES];
         self.dockPanel.contentView.frame = NSMakeRect(0, 0, x, 38);
     }
@@ -1780,12 +1840,13 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     BOOL recording = self.recSession != nil;
     BOOL hasQueue = self.queue.count > 0;
+    BOOL hasVerify = self.pendingVerifyInfo != nil;
     BOOL autoShow = self.dockEnabled && !self.dockDismissed && isDockAllowedApp(target);
-    if (!recording && !hasQueue && !self.dockToast.length && !autoShow) {
+    if (!recording && !hasQueue && !hasVerify && !self.dockToast.length && !autoShow) {
         [self.dockPanel orderOut:nil];
         return;
     }
-    if (self.dockDismissed && !recording && !hasQueue) {
+    if (self.dockDismissed && !recording && !hasQueue && !hasVerify) {
         [self.dockPanel orderOut:nil];
         return;
     }
@@ -1820,11 +1881,17 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
               AXUIElementRef appEl = AXUIElementCreateApplication(targetPid);
               id win = axAttr(appEl, kAXFocusedWindowAttribute);
               CFRelease(appEl);
+              BOOL isFullscreen =
+                  win && [axAttr((__bridge AXUIElementRef)win, CFSTR("AXFullScreen")) boolValue];
               NSRect winQ = NSZeroRect;
-              BOOL hasRect = win && axRect((__bridge AXUIElementRef)win, &winQ) &&
+              BOOL hasRect = !isFullscreen && win && axRect((__bridge AXUIElementRef)win, &winQ) &&
                              winQ.size.width > 300 && winQ.size.height > 200;
               dispatch_async(dispatch_get_main_queue(), ^{
                 self.axFetchInFlight = NO;
+                if (isFullscreen && !self.recSession && !self.queue.count && !self.pendingVerifyInfo) {
+                    [self.dockPanel orderOut:nil];
+                    return;
+                }
                 if (!hasRect || self.busy || self.grip.dragging || !self.dockPanel ||
                     !self.dockPanel.isVisible)
                     return;
@@ -1978,8 +2045,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         entry[@"target"] = tgt;
     [self saveQueueToDisk];
     [self updateLabel];
-    if (self.client.isVisible)
+    if (self.client.isVisible) {
         [self drawSidebar];
+        if (!self.showingSettings && !self.showingHistory)
+            [self drawSessions];
+    }
     arHaptic(NSHapticFeedbackPatternAlignment);
     // Sync active agent config to backend asynchronously
     if (agent.length) {
@@ -2020,6 +2090,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     if (self.lastMdMenuItem) {
         self.lastMdMenuItem.title = L(@"复制上一条批注 MD", @"Copy Last Batch MD");
         self.lastMdMenuItem.hidden = self.lastSentMarkdown.length == 0;
+    }
+    if (self.verifyMenuItem) {
+        self.verifyMenuItem.title = L(@"✓ 验收对比（Before / After）…",
+                                      @"✓ Visual Verify (Before / After)…");
+        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil);
     }
     if (self.capMenuItem)
         self.capMenuItem.title = L(@"点选 / 框选批注", @"Annotate Screen");
@@ -2193,6 +2268,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 // Keep settings hidden until the user explicitly opens them again.
 - (void)beginCaptureUI {
     self.busy = YES;
+    [self stopLiveSessionsTimer];
     [self.client orderOut:nil];
     [self.dockPanel orderOut:nil];
 }
@@ -2382,17 +2458,23 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         targetApp = nil;
     NSMutableDictionary *info = contextForApp(targetApp);
 
-    // Snapshot display under pointer BEFORE activating our app so dropdowns/tooltips stay frozen.
+    // Snapshot ALL connected displays BEFORE activating our app so secondary monitors also have
+    // frozen dropdowns/tooltips, loupe, C hex picker, and Vision slide detection.
     NSScreen *mouseScreen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSMutableDictionary<NSNumber *, NSImage *> *frozenMap = [NSMutableDictionary dictionary];
     for (NSScreen *s in NSScreen.screens) {
-        if (NSPointInRect(NSEvent.mouseLocation, s.frame)) {
+        if (NSPointInRect(NSEvent.mouseLocation, s.frame))
             mouseScreen = s;
-            break;
-        }
+        NSNumber *dnum = s.deviceDescription[@"NSScreenNumber"];
+        NSImage *fimg = [self captureFrozenDisplay:s];
+        if (dnum && fimg)
+            frozenMap[dnum] = fimg;
     }
-    NSImage *frozen = [self captureFrozenDisplay:mouseScreen];
-    if (frozen && mouseScreen) {
-        info[@"_frozen_img"] = frozen;
+    if (frozenMap.count)
+        info[@"_frozen_map"] = frozenMap;
+    NSNumber *mNum = mouseScreen.deviceDescription[@"NSScreenNumber"];
+    if (mNum && frozenMap[mNum]) {
+        info[@"_frozen_img"] = frozenMap[mNum];
         info[@"_frozen_screen"] = mouseScreen;
     }
 
@@ -2400,14 +2482,17 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     if ([self ensureScreenPermission]) {
         NSRect r = [self selectRegionForApp:targetApp info:info allowHover:YES];
         NSImage *cropped = info[@"_cropped_img"];
+        NSNumber *dragScale = info[@"_drag_scale"];
+        [info removeObjectForKey:@"_frozen_map"];
         [info removeObjectForKey:@"_frozen_img"];
         [info removeObjectForKey:@"_frozen_screen"];
         [info removeObjectForKey:@"_cropped_img"];
+        [info removeObjectForKey:@"_drag_scale"];
         if (r.size.width >= 4 && r.size.height >= 4) {
             info[@"screen_rect"] =
                 @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
             info[@"size_pt"] = @[ @(round(r.size.width)), @(round(r.size.height)) ];
-            info[@"scale"] = @(mouseScreen ? mouseScreen.backingScaleFactor : 2.0);
+            info[@"scale"] = dragScale ?: @(mouseScreen ? mouseScreen.backingScaleFactor : 2.0);
             info[@"appearance"] = arIsDarkAppearance(nil) ? @"dark" : @"light";
             NSImage *img = cropped;
             if (!img) {
@@ -2432,6 +2517,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
             }
         }
     } else {
+        [info removeObjectForKey:@"_frozen_map"];
         [info removeObjectForKey:@"_frozen_img"];
         [info removeObjectForKey:@"_frozen_screen"];
     }
@@ -2651,8 +2737,9 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     [pill addSubview:lbl];
     self.toastPanel.contentView = pill;
     [self.toastPanel orderFrontRegardless];
+    NSUInteger hudSeq = ++self.toastSeq;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      if (!self.dockToast.length)
+      if (self.toastSeq == hudSeq && !self.dockToast.length)
           [self.toastPanel orderOut:nil];
     });
 }
@@ -2664,7 +2751,8 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     if (rightClick) {
         self.item.menu = self.statusMenu;
         [self.item.button performClick:nil];
-        self.item.menu = nil;
+    } else if (self.client.isVisible && self.client.isKeyWindow && NSApp.isActive) {
+        [self.client orderOut:nil];
     } else {
         [self showClient:nil];
     }
@@ -2677,6 +2765,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
 
 - (void)flashDockToast:(NSString *)text {
     arHaptic(NSHapticFeedbackPatternGeneric);
+    NSUInteger seq = ++self.toastSeq;
     self.dockToast = text;
     self.item.button.title = @" ✓";
     if (self.dockPanel.isVisible)
@@ -2684,6 +2773,8 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     else
         [self showFloatingHudToast:text];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2.2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      if (self.toastSeq != seq)
+          return;
       self.dockToast = nil;
       [self.toastPanel orderOut:nil];
       [self updateBadgeTitle];
@@ -2933,7 +3024,8 @@ static BOOL isCanvasSlideApp(NSString *bundleId) {
 }
 
 static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect screenFrame,
-                                                      CGFloat primaryTop, NSRect winQuartz) {
+                                                      CGFloat primaryTop, NSRect winQuartz,
+                                                      BOOL includeRects) {
     if (!cg)
         return @[];
     CGRect screenQ = CGRectMake(screenFrame.origin.x, primaryTop - NSMaxY(screenFrame),
@@ -2972,7 +3064,11 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     rectReq.minimumAspectRatio = 0.12f;
 
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:roiCG options:@{}];
-    [handler performRequests:@[ textReq, rectReq ] error:nil];
+    if (includeRects) {
+        [handler performRequests:@[ textReq, rectReq ] error:nil];
+    } else {
+        [handler performRequests:@[ textReq ] error:nil];
+    }
     CGImageRelease(roiCG);
 
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
@@ -3058,8 +3154,8 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         }];
     }
 
-    // Add detected cards, charts, tables, images & slide shapes
-    for (VNRectangleObservation *rob in rectReq.results) {
+    // Add detected cards, charts, tables, images & slide shapes (slide/canvas apps only)
+    for (VNRectangleObservation *rob in (includeRects ? rectReq.results : @[])) {
         CGRect bb = rob.boundingBox;
         CGFloat qx = roiQ.origin.x + bb.origin.x * roiQ.size.width;
         CGFloat qy = roiQ.origin.y + (1.0 - CGRectGetMaxY(bb)) * roiQ.size.height;
@@ -3168,16 +3264,17 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             axRect((__bridge AXUIElementRef)win, &winQuartz);
     }
 
+    NSDictionary<NSNumber *, NSImage *> *frozenMap = info[@"_frozen_map"];
     NSImage *frozenImg = info[@"_frozen_img"];
     NSScreen *frozenScreen = info[@"_frozen_screen"];
     BOOL preferVisualSlide = isCanvasSlideApp(targetApp.bundleIdentifier);
-    BOOL hasVisualFallback = allowHover && frozenImg != nil && frozenScreen != nil;
+    BOOL hasVisualFallback = allowHover && (frozenMap.count > 0 || (frozenImg != nil && frozenScreen != nil));
     NSString *hintStr =
         (canInspect || hasVisualFallback)
             ? @"悬停点选元素 · Tab/滚轮 扩父级 · Space 选整窗 · C 复制色值 · Esc 取消"
             : (allowHover
                    ? @"拖拽框选区域 · C 复制色值 · Esc 取消"
-                   : @"拖拽框选要录屏的区域（至少 20×20） · Esc 取消");
+                   : @"拖拽框选要录屏的区域（至少 20×20） · Space 选整窗 · Esc 取消");
 
     NSMutableArray<SelectionPanel *> *panels = [NSMutableArray array];
     NSMutableArray<Shade *> *shades = [NSMutableArray array];
@@ -3194,8 +3291,10 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         p.acceptsMouseMovedEvents = YES;
         NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, s.frame.size.width, s.frame.size.height)];
         Shade *sh = [[Shade alloc] initWithFrame:container.bounds];
-        if (frozenImg && frozenScreen == s) {
-            CGImageRef fcg = [frozenImg CGImageForProposedRect:NULL context:nil hints:nil];
+        NSNumber *dnum = s.deviceDescription[@"NSScreenNumber"];
+        NSImage *sFrozen = (dnum ? frozenMap[dnum] : nil) ?: (frozenScreen == s ? frozenImg : nil);
+        if (sFrozen) {
+            CGImageRef fcg = [sFrozen CGImageForProposedRect:NULL context:nil hints:nil];
             if (fcg) {
                 NSView *bgLayerView = [[NSView alloc] initWithFrame:container.bounds];
                 bgLayerView.wantsLayer = YES;
@@ -3204,7 +3303,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                 [container addSubview:bgLayerView];
                 sh.backdropCG = fcg;
             }
-            sh.backdrop = frozenImg;
+            sh.backdrop = sFrozen;
         }
         sh.hintText = hintStr;
         [container addSubview:sh];
@@ -3255,10 +3354,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     // Kick off on-device Apple Vision slide/canvas element detection (~35 ms) in parallel!
     if (hasVisualFallback && shades[activeIdx].backdropCG) {
         CGImageRef scanCG = CGImageRetain(shades[activeIdx].backdropCG);
-        NSRect scanScreenFrame = frozenScreen.frame;
+        NSRect scanScreenFrame = screens[activeIdx].frame;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           NSArray<NSDictionary *> *built =
-              arBuildVisualElements(scanCG, scanScreenFrame, primaryTop, winQuartz);
+              arBuildVisualElements(scanCG, scanScreenFrame, primaryTop, winQuartz,
+                                    preferVisualSlide);
           CGImageRelease(scanCG);
           dispatch_async(dispatch_get_main_queue(), ^{
             if (axProbeClosed || !built.count)
@@ -3376,6 +3476,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                            atStart:YES];
                 }];
 
+    CGFloat scrollAccum = 0.0;
     while (YES) {
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
                                         untilDate:NSDate.distantFuture
@@ -3388,6 +3489,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                 axHasResult = NO;
                 hoverChain = axLatestResult;
                 hoverDepth = 0;
+                scrollAccum = 0.0;
                 applyHoverVisual();
             }
             continue;
@@ -3403,12 +3505,19 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 
         if (e.type == NSEventTypeScrollWheel && !dragging && (canInspect || visualElements.count) &&
             hoverChain.count > 1) {
-            if (e.scrollingDeltaY > 1.5 && hoverDepth + 1 < hoverChain.count) {
-                hoverDepth++;
-                applyHoverVisual();
-            } else if (e.scrollingDeltaY < -1.5 && hoverDepth > 0) {
-                hoverDepth--;
-                applyHoverVisual();
+            scrollAccum += e.scrollingDeltaY;
+            if (scrollAccum >= 6.0) {
+                scrollAccum = 0.0;
+                if (hoverDepth + 1 < hoverChain.count) {
+                    hoverDepth++;
+                    applyHoverVisual();
+                }
+            } else if (scrollAccum <= -6.0) {
+                scrollAccum = 0.0;
+                if (hoverDepth > 0) {
+                    hoverDepth--;
+                    applyHoverVisual();
+                }
             }
             continue;
         }
@@ -3433,19 +3542,54 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             }
             if ((canInspect || visualElements.count) && hoverChain.count > 1 &&
                 (e.keyCode == kVK_Tab || e.keyCode == kVK_UpArrow || e.keyCode == kVK_DownArrow)) {
-                BOOL up = (e.keyCode == kVK_UpArrow) ||
-                          (e.keyCode == kVK_Tab && !(e.modifierFlags & NSEventModifierFlagShift));
-                if (up && hoverDepth + 1 < hoverChain.count)
+                BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+                if (e.keyCode == kVK_Tab) {
+                    if (!shift)
+                        hoverDepth = (hoverDepth + 1) % hoverChain.count;
+                    else
+                        hoverDepth = (hoverDepth == 0) ? (hoverChain.count - 1) : (hoverDepth - 1);
+                } else if (e.keyCode == kVK_UpArrow && hoverDepth + 1 < hoverChain.count) {
                     hoverDepth++;
-                else if (!up && hoverDepth > 0)
+                } else if (e.keyCode == kVK_DownArrow && hoverDepth > 0) {
                     hoverDepth--;
+                }
                 applyHoverVisual();
                 continue;
             }
             if (e.keyCode == kVK_Space && !NSIsEmptyRect(winQuartz)) {
                 result = NSIntegralRect(winQuartz);
-                if (info)
+                if (info) {
                     info[@"kind"] = @"desktop_window";
+                    NSRect winAppKit =
+                        NSMakeRect(result.origin.x, primaryTop - NSMaxY(result),
+                                   result.size.width, result.size.height);
+                    NSUInteger bestIdx = activeIdx;
+                    CGFloat bestArea = -1;
+                    for (NSUInteger i = 0; i < screens.count; i++) {
+                        NSRect inter = NSIntersectionRect(screens[i].frame, winAppKit);
+                        CGFloat area = inter.size.width * inter.size.height;
+                        if (area > bestArea) {
+                            bestArea = area;
+                            bestIdx = i;
+                        }
+                    }
+                    NSScreen *ws = screens[bestIdx];
+                    Shade *wsh = shades[bestIdx];
+                    info[@"_drag_scale"] = @(ws.backingScaleFactor);
+                    NSRect localR =
+                        NSIntersectionRect([panels[bestIdx] convertRectFromScreen:winAppKit],
+                                           wsh.bounds);
+                    if (!allowHover) {
+                        if (ws.deviceDescription[@"NSScreenNumber"])
+                            info[@"_display_id"] = ws.deviceDescription[@"NSScreenNumber"];
+                        if (!NSIsEmptyRect(localR))
+                            info[@"_crop_rect"] = [NSValue valueWithRect:localR];
+                    } else if (wsh.backdrop && !NSIsEmptyRect(localR)) {
+                        NSImage *cropped = cropShadeLocalRect(wsh, localR);
+                        if (cropped)
+                            info[@"_cropped_img"] = cropped;
+                    }
+                }
                 break;
             }
         }
@@ -3519,6 +3663,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             }
 
             if (e.type == NSEventTypeLeftMouseUp) {
+                if (info)
+                    info[@"_drag_scale"] = @(ds.backingScaleFactor);
                 if (movedEnough) {
                     NSPoint clampedEnd = [dp convertPointToScreen:eLocal];
                     result = region(startScreen, clampedEnd, primaryTop);
@@ -3546,6 +3692,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                             info[@"element_label"] = picked[@"label"];
                         if (picked[@"url"])
                             info[@"url"] = picked[@"url"];
+                        if ([picked[@"is_visual"] boolValue] && [picked[@"text"] length])
+                            info[@"ocr_text"] = picked[@"text"];
                         if (dsh.backdrop) {
                             NSRect ar = NSMakeRect(qr.origin.x, primaryTop - NSMaxY(qr),
                                                    qr.size.width, qr.size.height);
@@ -3661,6 +3809,18 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                       items[0][@"png"] = entry[@"png"];
                   if (entry[@"orig_size"])
                       items[0][@"orig_size"] = entry[@"orig_size"];
+              }
+          }
+          NSImage *pendingRaw = entry[@"_pending_raw_image"];
+          if (pendingRaw) {
+              [entry removeObjectForKey:@"_pending_raw_image"];
+              NSData *rawPng = pngForAIImage(pendingRaw, vMode, NULL);
+              if (rawPng.length)
+                  entry[@"raw_png"] = [rawPng base64EncodedStringWithOptions:0];
+              if (items.count == 1 && entry == payload) {
+                  [items[0] removeObjectForKey:@"_pending_raw_image"];
+                  if (entry[@"raw_png"])
+                      items[0][@"raw_png"] = entry[@"raw_png"];
               }
           }
           if (entry[@"ocr_text"] || entry[@"video_path"] || !entry[@"png"])
@@ -3865,6 +4025,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         return;
     }
     if (self.composeActiveInfo && self.activeCanvas) {
+        [self.activeCanvas commitInlineText];
         NSImage *finalImg = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
         NSData *pngData = finalImg ? pngFor(finalImg) : nil;
         if (pngData.length) {
@@ -3910,11 +4071,20 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             return NO;
         NSEventModifierFlags mods =
             NSApp.currentEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-        if (mods & NSEventModifierFlagShift) {
+        if ((mods & NSEventModifierFlagShift) && !self.activeField.usesSingleLineMode) {
             [textView insertNewlineIgnoringFieldEditor:nil];
             return YES;
         }
         [self submitComposer:nil];
+        return YES;
+    }
+    if (control == self.verifyRejectField && commandSelector == @selector(insertNewline:)) {
+        if (textView.hasMarkedText)
+            return NO;
+        NSString *txt = [self.verifyRejectField.stringValue
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (txt.length)
+            [self rejectVerifyNow:nil];
         return YES;
     }
     return NO;
@@ -3971,10 +4141,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     NSArray *rect =
         [pend[@"screen_rect"] isKindOfClass:NSArray.class] ? pend[@"screen_rect"] : nil;
     NSString *bid = [pend[@"bundle_id"] isKindOfClass:NSString.class] ? pend[@"bundle_id"] : @"";
-    self.pendingVerifyInfo = nil;
-    [self layoutFloatingDock];
-    if (!rid.length || rect.count != 4)
+    if (!rid.length || rect.count != 4) {
+        self.pendingVerifyInfo = nil;
+        [self layoutFloatingDock];
         return;
+    }
     // Gently restore target app if user switched away while AI was editing
     BOOL switched = NO;
     if (bid.length) {
@@ -3999,7 +4170,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (void)captureAndVerifyReviewId:(NSString *)rid screenRect:(NSArray *)rect {
-    if (!rid.length || rect.count != 4 || !CGPreflightScreenCaptureAccess())
+    if (!rid.length || rect.count != 4 || ![self ensureScreenPermission])
         return;
     BOOL wasClientOpen = self.client.isVisible;
     [self.client orderOut:nil];
@@ -4039,6 +4210,10 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                          [self bridge:@{@"client" : @"verify_capture", @"id" : rid, @"png" : b64}];
                      dispatch_async(dispatch_get_main_queue(), ^{
                        if ([rep[@"ok"] boolValue]) {
+                           if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+                               self.pendingVerifyInfo = nil;
+                               [self layoutFloatingDock];
+                           }
                            [self showVerifyModalForReport:rep];
                        } else {
                            if (wasClientOpen)
@@ -4075,6 +4250,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [self.verifyPanel orderOut:nil];
     if (!rid.length)
         return;
+    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+        self.pendingVerifyInfo = nil;
+        [self layoutFloatingDock];
+        [self syncFloatingDock];
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       [self bridge:@{@"client" : @"accept_verify", @"id" : rid}];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -4092,6 +4272,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [self.verifyPanel orderOut:nil];
     if (!rid.length)
         return;
+    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+        self.pendingVerifyInfo = nil;
+        [self layoutFloatingDock];
+        [self syncFloatingDock];
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *rep = [self bridge:@{
           @"client" : @"reject_verify",
@@ -4100,13 +4285,37 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
           @"target" : tgt
       }];
       dispatch_async(dispatch_get_main_queue(), ^{
-        if ([rep[@"ok"] boolValue]) {
+        NSString *delivery = rep[@"delivery"] ?: @"";
+        BOOL sentToAgent = [delivery isEqual:@"sent"] || [delivery isEqual:@"launched"];
+        if (rep[@"markdown"] || rep[@"message"]) {
+            self.lastSentMarkdown = rep[@"markdown"] ?: rep[@"message"];
+            [self updateLabel];
+        }
+        if ([rep[@"ok"] boolValue] && sentToAgent) {
+            self.lastNotifiedVerifyId = nil;
             self.hasUnverifiedDesktopBatch = YES;
             [self ensureVerifyPollTimer];
             [self flashDockToast:L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
+        } else if ([rep[@"ok"] boolValue]) {
+            NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
+            if (clip.length) {
+                [NSPasteboard.generalPasteboard clearContents];
+                [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
+            }
+            [self flashDockToast:L(@"✓ 已复制重修说明 MD", @"✓ Copied Reject MD")];
         } else {
-            alert(L(@"打回重修失败", @"Reject Failed"), rep[@"error"] ?: @"");
+            NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
+            if (clip.length) {
+                [NSPasteboard.generalPasteboard clearContents];
+                [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
+            }
+            alert(L(@"打回重修未送达（已复制 MD）", @"Reject Delivery Failed (MD Copied)"),
+                  rep[@"delivery_error"] ?: rep[@"error"]
+                      ?: L(@"请检查接收端，或直接粘贴已复制的重修说明。",
+                           @"Check target agent or paste the copied reject Markdown."));
         }
+        if (self.showingHistory)
+            [self showHistory:nil];
       });
     });
 }
@@ -4115,7 +4324,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     self.verifyReport = rep;
     CGFloat W = 640, H = 540;
     if (!self.verifyPanel) {
-        NSPanel *p = [[NSPanel alloc]
+        VerifyPanel *p = [[VerifyPanel alloc]
             initWithContentRect:NSMakeRect(0, 0, W, H)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                 NSWindowStyleMaskFullSizeContentView
@@ -4158,13 +4367,14 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     diffBtn.cornerRadius = 8;
     self.verifyDiffBtn = diffBtn;
 
-    NSView *stageFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 134, W - 40, 320)];
+    ARDynamicBox *stageFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 134, W - 40, 320)];
+    stageFrame.cornerRadius = 12;
+    stageFrame.borderWidth = 1.0;
+    stageFrame.borderColor = arCardBorder();
+    stageFrame.bgColor = arStageBg();
     stageFrame.wantsLayer = YES;
-    stageFrame.layer.cornerRadius = 12;
-    stageFrame.layer.borderWidth = 1.0;
-    stageFrame.layer.borderColor = arCardBorder().CGColor;
     stageFrame.layer.masksToBounds = YES;
-    ARCompareView *cmp = [[ARCompareView alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 318)];
+    ARCompareView *cmp = [[ARCompareView alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 320)];
     if ([rep[@"before_path"] length])
         cmp.beforeImage = [[NSImage alloc] initWithContentsOfFile:rep[@"before_path"]];
     if ([rep[@"after_path"] length])
@@ -4186,9 +4396,10 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     rField.drawsBackground = NO;
     rField.focusRingType = NSFocusRingTypeNone;
     rField.font = [NSFont systemFontOfSize:13];
+    rField.delegate = self;
     rField.placeholderString =
-        L(@"拖动滑块对比细节；若不满意可在此补充说明后点「打回重修」…",
-          @"Drag slider to inspect changes; add optional note before clicking Reject…");
+        L(@"拖动滑块对比细节；若不满意可在此补充说明后回车或点「打回重修」…",
+          @"Drag slider to inspect changes; add note & press Return or click Reject…");
     [rBox addSubview:rField];
     self.verifyRejectField = rField;
 
@@ -4205,7 +4416,6 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         actionBtn(vFoot, L(@"验收通过", @"Accept Fix"), NSMakeRect(W - 134, 15, 114, 32), self,
                   @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
     okBtn.cornerRadius = 8.5;
-    okBtn.keyEquivalent = @"\r";
 
     ARActionButton *rejBtn =
         actionBtn(vFoot, L(@"打回重修", @"Reject & Fix"), NSMakeRect(W - 260, 15, 118, 32), self,
@@ -4224,6 +4434,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         [NSWorkspace.sharedWorkspace
             activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:self.composeSourcePath] ]];
     }
+}
+
+- (void)dismissSecretBanner:(id)sender {
+    self.pendingSecretRects = nil;
+    self.secretBanner.hidden = YES;
 }
 
 - (void)autoRedactSecrets:(id)sender {
@@ -4423,12 +4638,13 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     clearBtn.enabled = NO;
     clearBtn.toolTip = L(@"清除全部标注", @"Clear all markup");
 
-    // Studio canvas frame (zero harsh black border; soft drop-shadowed crop on micro-dot backdrop)
-    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
+    // Studio canvas frame (dynamic Light/Dark border; zero harsh black frame)
+    ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
+    previewFrame.cornerRadius = 12;
+    previewFrame.borderWidth = 1.0;
+    previewFrame.borderColor = arCardBorder();
+    previewFrame.bgColor = arStageBg();
     previewFrame.wantsLayer = YES;
-    previewFrame.layer.cornerRadius = 12;
-    previewFrame.layer.borderWidth = 1.0;
-    previewFrame.layer.borderColor = arCardBorder().CGColor;
     previewFrame.layer.masksToBounds = YES;
     ARMarkupCanvas *canvas =
         [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 222)];
@@ -4442,8 +4658,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     };
     [previewFrame addSubview:canvas];
 
-    // Auto-redact banner for detected API keys / tokens (hidden unless Vision OCR finds secrets)
-    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(10, 10, 276, 30)];
+    // Auto-redact banner for detected API keys / tokens (dismissible via ×)
+    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(10, 10, 298, 30)];
     sBanner.wantsLayer = YES;
     sBanner.layer.cornerRadius = 8;
     sBanner.layer.backgroundColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.94].CGColor;
@@ -4461,63 +4677,109 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     redactNow.cornerRadius = 6;
     redactNow.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     [sBanner addSubview:redactNow];
+    ARActionButton *dismissSec =
+        actionBtn(sBanner, @"", NSMakeRect(273, 4, 20, 22), self, @selector(dismissSecretBanner:),
+                  ARBtnGhost, @"xmark");
+    dismissSec.cornerRadius = 5;
+    [sBanner addSubview:dismissSec];
     [previewFrame addSubview:sBanner];
     self.secretBanner = sBanner;
     self.secretLabel = sLbl;
     self.pendingSecretRects = nil;
 
-    // Live Pixel-to-Source pill (shown asynchronously in <25ms when a local source file matches)
+    [bg addSubview:previewFrame];
+    self.activeCanvas = canvas;
+    __weak ARMarkupCanvas *weakCanvas = canvas;
+    panel.onCancelOverride = ^BOOL {
+      if (weakCanvas && weakCanvas.inlineTextEditor) {
+          [weakCanvas cancelInlineText];
+          return YES;
+      }
+      return NO;
+    };
+
+    // Sleek custom pill preset chips (left) + Pixel-to-Source pill (right, zero canvas occlusion!)
+    CGFloat cx = 20;
+    NSArray<NSString *> *chips =
+        arUseEnglish() ? @[ @"Spacing", @"Copy edit", @"Contrast", @"UI bug", @"Alignment" ]
+                       : @[ @"间距对齐", @"文案修改", @"颜色对比", @"交互 Bug", @"布局错位" ];
+    NSFont *chipFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    for (NSString *chip in chips) {
+        CGFloat cw = ceil([chip sizeWithAttributes:@{NSFontAttributeName : chipFont}].width) + 20;
+        if (cx + cw > W - 20)
+            break;
+        ARActionButton *cb = actionBtn(bg, chip, NSMakeRect(cx, 174, cw, 24), self,
+                                       @selector(insertPresetChip:), ARBtnSubtle, nil);
+        cb.font = chipFont;
+        cb.cornerRadius = 12;
+        cx += cw + 7;
+    }
+
+    // Live Pixel-to-Source pill docked cleanly on the right of the chips row (never obscures canvas)
+    CGFloat srcMaxW = MAX(140, (W - 20) - (cx + 4));
     ARActionButton *srcPill =
-        actionBtn(previewFrame, @"", NSMakeRect(10, 184, 320, 26), self,
+        actionBtn(bg, @"", NSMakeRect(W - 20 - MIN(220, srcMaxW), 174, MIN(220, srcMaxW), 24), self,
                   @selector(openLocatedSourceFile:), ARBtnTint, @"bolt.fill");
-    srcPill.cornerRadius = 8;
-    srcPill.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightSemibold];
+    srcPill.cornerRadius = 12;
+    srcPill.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
     srcPill.hidden = YES;
     srcPill.toolTip = L(@"已自动反查到本地源码位置，发送时将直接附带给 AI · 点击在访达定位",
                         @"Matched local source file (sent straight to AI) · Click to reveal");
-    [previewFrame addSubview:srcPill];
+    [bg addSubview:srcPill];
     self.composeSourceBtn = srcPill;
     self.composeSourcePath = nil;
 
-    [bg addSubview:previewFrame];
-    self.activeCanvas = canvas;
-
-    // Async <25ms Pixel-to-Source lookup over warm loopback RPC
-    __weak ARMarkupCanvas *weakCanvas = canvas;
-    NSDictionary *locPayload = @{
-        @"client" : @"locate",
-        @"url" : info[@"url"] ?: @"",
-        @"element" : info[@"element"] ?: @{},
-        @"ocr_text" : info[@"ocr_text"] ?: @"",
-        @"document" : info[@"document"] ?: @"",
-    };
+    // Async <25ms Pixel-to-Source lookup over warm loopback RPC (with OCR fallback for dragged regions)
+    NSDictionary *elemSnap = [info[@"element"] isKindOfClass:NSDictionary.class] ? info[@"element"] : @{};
+    NSString *urlSnap = info[@"url"] ?: @"";
+    NSString *docSnap = info[@"document"] ?: @"";
+    NSString *ocrSnap = info[@"ocr_text"] ?: @"";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *effOcr = ocrSnap;
+      if (!effOcr.length && ![elemSnap[@"text"] length] && ![elemSnap[@"title"] length]) {
+          NSString *detected = ocrTextForImage(img);
+          if (detected.length)
+              effOcr = detected;
+      }
+      NSDictionary *locPayload = @{
+          @"client" : @"locate",
+          @"url" : urlSnap,
+          @"element" : elemSnap,
+          @"ocr_text" : effOcr ?: @"",
+          @"document" : docSnap,
+      };
       NSDictionary *locRep = [self bridge:locPayload];
       NSArray *cands =
           [locRep[@"candidates"] isKindOfClass:NSArray.class] ? locRep[@"candidates"] : nil;
-      if (!cands.count)
-          return;
-      NSDictionary *top = cands.firstObject;
-      NSString *rel = top[@"path"] ?: @"";
-      NSInteger ln = [top[@"line"] integerValue];
-      NSInteger pct = (NSInteger)llround([top[@"confidence"] doubleValue] * 100.0);
-      if (!rel.length)
-          return;
+      NSString *locProj = [locRep[@"project"] isKindOfClass:NSString.class] ? locRep[@"project"] : @"";
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (weakSelf.activeCanvas != weakCanvas || !weakSelf.composeSourceBtn)
+        if (weakSelf.activeCanvas != weakCanvas)
+            return;
+        if (effOcr.length && ![info[@"ocr_text"] length])
+            info[@"ocr_text"] = effOcr;
+        if (!cands.count || !weakSelf.composeSourceBtn)
+            return;
+        NSDictionary *top = cands.firstObject;
+        NSString *rel = top[@"path"] ?: @"";
+        NSInteger ln = [top[@"line"] integerValue];
+        NSInteger pct = (NSInteger)llround([top[@"confidence"] doubleValue] * 100.0);
+        if (!rel.length)
             return;
         info[@"source_candidates"] = cands;
+        if (locProj.length)
+            info[@"source_project"] = locProj;
         weakSelf.composeSourcePath = top[@"abs_path"];
-        NSString *shortPath = rel.length > 36 ? [@"…" stringByAppendingString:[rel substringFromIndex:rel.length - 35]] : rel;
+        NSString *shortPath = rel.length > 20 ? [@"…" stringByAppendingString:[rel substringFromIndex:rel.length - 19]] : rel;
         NSString *txt = [NSString stringWithFormat:@"%@:%ld · %ld%%", shortPath, (long)ln, (long)pct];
         weakSelf.composeSourceBtn.title = txt;
-        CGFloat pw = MIN(W - 60, MAX(140, ceil([txt sizeWithAttributes:@{
-                                                  NSFontAttributeName : weakSelf.composeSourceBtn.font
-                                              }]
-                                                       .width) +
-                                                  34));
+        CGFloat availW = MAX(136, (W - 20) - (cx + 4));
+        CGFloat pw = MIN(availW, MAX(120, ceil([txt sizeWithAttributes:@{
+                                                   NSFontAttributeName : weakSelf.composeSourceBtn.font
+                                               }]
+                                                        .width) +
+                                                   32));
         NSRect pf = weakSelf.composeSourceBtn.frame;
-        weakSelf.composeSourceBtn.frame = NSMakeRect(10, pf.origin.y, pw, pf.size.height);
+        weakSelf.composeSourceBtn.frame = NSMakeRect(W - 20 - pw, pf.origin.y, pw, pf.size.height);
         weakSelf.composeSourceBtn.hidden = NO;
         [weakSelf.composeSourceBtn setNeedsDisplay:YES];
       });
@@ -4538,23 +4800,6 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         weakSelf.secretBanner.hidden = NO;
       });
     });
-
-    // Sleek custom pill preset chips
-    CGFloat cx = 20;
-    NSArray<NSString *> *chips =
-        arUseEnglish() ? @[ @"Spacing", @"Copy edit", @"Contrast", @"UI bug", @"Alignment" ]
-                       : @[ @"间距对齐", @"文案修改", @"颜色对比", @"交互 Bug", @"布局错位" ];
-    NSFont *chipFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    for (NSString *chip in chips) {
-        CGFloat cw = ceil([chip sizeWithAttributes:@{NSFontAttributeName : chipFont}].width) + 20;
-        if (cx + cw > W - 20)
-            break;
-        ARActionButton *cb = actionBtn(bg, chip, NSMakeRect(cx, 174, cw, 24), self,
-                                       @selector(insertPresetChip:), ARBtnSubtle, nil);
-        cb.font = chipFont;
-        cb.cornerRadius = 12;
-        cx += cw + 7;
-    }
 
     // Elevated input card
     ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 76, W - 40, 88)];
@@ -4586,6 +4831,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     valLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     valLabel.textColor = NSColor.systemRedColor;
     [bg addSubview:valLabel];
+    self.composeValLabel = valLabel;
 
     // Elevated footer bar matching the main client window architecture
     ARDynamicBox *cmpFooter = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
@@ -4618,7 +4864,6 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         actionBtn(cmpFooter, L(@"取消", @"Cancel"), NSMakeRect(20, 15, 72, 32), self,
                   @selector(cancelComposer:), ARBtnSubtle, nil);
     cancelBtn.cornerRadius = 8.5;
-    cancelBtn.keyEquivalent = @"\e";
 
     panel.initialFirstResponder = field;
     [self centerPanelOnActiveScreen:panel];
@@ -4631,6 +4876,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             [panel orderOut:nil];
             self.activeCanvas = nil;
             self.activeField = nil;
+            self.composeValLabel = nil;
             return;
         }
         NSString *text = [field.stringValue
@@ -4643,6 +4889,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             continue;
         }
         [canvas commitInlineText];
+        BOOL hadMarkup = canvas.shapes.count > 0;
         NSImage *finalImg = [canvas renderedImage] ?: img;
         if (!finalImg) {
             valLabel.stringValue = @"截图编码失败，请重新框选。";
@@ -4653,15 +4900,22 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         [panel orderOut:nil];
         self.activeCanvas = nil;
         self.activeField = nil;
+        self.composeValLabel = nil;
 
         info[@"text"] = text;
         if (code == NSAlertThirdButtonReturn) {
             NSSize origPx = NSZeroSize;
-            NSData *pngData = pngForAIImage(finalImg, self.tokenSavings[@"vision_mode"] ?: @"balanced", &origPx);
+            NSString *vMode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
+            NSData *pngData = pngForAIImage(finalImg, vMode, &origPx);
             if (pngData.length) {
                 info[@"png"] = [pngData base64EncodedStringWithOptions:0];
                 if (origPx.width > 0 && origPx.height > 0)
                     info[@"orig_size"] = @[ @((NSInteger)origPx.width), @((NSInteger)origPx.height) ];
+            }
+            if (hadMarkup) {
+                NSData *rawPng = pngForAIImage(img, vMode, NULL);
+                if (rawPng.length)
+                    info[@"raw_png"] = [rawPng base64EncodedStringWithOptions:0];
             }
             [self.queue addObject:info];
             [self saveQueueToDisk];
@@ -4671,6 +4925,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             return;
         }
         info[@"_pending_image"] = finalImg;
+        if (hadMarkup)
+            info[@"_pending_raw_image"] = img;
         if (code == ARComposeCopyMarkdown) {
             [self dispatchItems:@[ info ] forceCopy:YES];
             return;

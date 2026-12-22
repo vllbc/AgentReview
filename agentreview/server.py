@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager, suppress
@@ -18,7 +19,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agents, structure
+from . import agents, structure, updater
 from .render import compare, coords, png, render_document
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -39,7 +40,7 @@ FAVICON_SVG = (
 
 @app.get("/api/health")
 def health():
-    return {"agentreview": 4, "rpc": 1}
+    return {"agentreview": 4, "rpc": 1, "version": updater.current_version()}
 
 
 @app.get("/favicon.ico")
@@ -705,13 +706,21 @@ def feedback(rid: str, include_accepted: bool = False):
                 dict.fromkeys(m["text"] for m in matched if m.get("text"))
             )
             if s.get("desktop"):
-                # Token-compact desktop feedback: strip redundant page/current_crop/empty replies
+                # Token-compact desktop feedback: strip redundant fields & hoisted source_candidates
+                compact_matched = [
+                    {
+                        k: v
+                        for k, v in m.items()
+                        if k not in ("source_candidates", "box", "overlap", "type")
+                    }
+                    for m in matched
+                ]
                 item = {
                     "id": c["id"],
                     "status": c["status"],
                     "text": c["text"],
                     "crop": f"/api/reviews/{rid}/crop/{c['id']}",
-                    "matched_elements": matched,
+                    "matched_elements": compact_matched,
                 }
                 if c.get("replies"):
                     item["replies"] = c["replies"]
@@ -930,7 +939,11 @@ def _review_timestamp(s: dict, rid: str) -> float:
 
 
 def prune_expired(
-    days: int | None = None, *, clear_all: bool = False, vacuum: bool = True
+    days: int | None = None,
+    *,
+    clear_all: bool = False,
+    vacuum: bool = True,
+    min_orphan_age: float = 0.0,
 ) -> dict:
     """Delete expired (or all) reviews along with their SQLite blobs and on-disk artifacts."""
     cfg = retention_config()
@@ -979,8 +992,13 @@ def prune_expired(
         if target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
     if art_root.is_dir():
+        now = time.time()
         for child in list(art_root.iterdir()):
             if child.is_dir() and child.name not in live_ids:
+                if not clear_all and min_orphan_age > 0:
+                    with suppress(OSError):
+                        if now - child.stat().st_mtime < min_orphan_age:
+                            continue
                 shutil.rmtree(child, ignore_errors=True)
                 orphans += 1
 
@@ -1021,15 +1039,33 @@ def set_retention_days(days: int) -> dict:
     return {"ok": True, "deleted": 0, "freed_bytes": 0, "freed_formatted": "0 B", **storage_stats()}
 
 
+_AUTO_PRUNE_LOCK = threading.Lock()
+_AUTO_PRUNE_RUNNING = False
+
+
 def maybe_auto_prune() -> None:
-    """Throttled automatic cleanup invoked on app launch / send (at most once per 6h)."""
+    """Throttled non-blocking cleanup invoked on app launch / send (at most once per 6h)."""
+    global _AUTO_PRUNE_RUNNING
     cfg = retention_config()
     if cfg["days"] <= 0:
         return
     if (time.time() - cfg["last_prune"]) < _AUTO_PRUNE_INTERVAL:
         return
-    with suppress(OSError, ValueError, sqlite3.Error):
-        prune_expired(days=cfg["days"], vacuum=True)
+    with _AUTO_PRUNE_LOCK:
+        if _AUTO_PRUNE_RUNNING:
+            return
+        _AUTO_PRUNE_RUNNING = True
+
+    def _run():
+        global _AUTO_PRUNE_RUNNING
+        try:
+            with suppress(OSError, ValueError, sqlite3.Error):
+                prune_expired(days=cfg["days"], vacuum=True, min_orphan_age=300.0)
+        finally:
+            with _AUTO_PRUNE_LOCK:
+                _AUTO_PRUNE_RUNNING = False
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def delete_review(rid: str) -> dict:

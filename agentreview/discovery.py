@@ -367,9 +367,15 @@ def t3_sessions(project=None, *, history=False):
             if tid in seen_ids:
                 continue
             seen_ids.add(tid)
+            t_proj = (
+                t.get("projectPath")
+                or t.get("workspacePath")
+                or t.get("cwd")
+                or folder
+            )
             row = {
                 "id": tid,
-                "project": folder,
+                "project": str(t_proj),
                 "title": " ".join(str(t.get("title") or "未命名").split()),
             }
             if history:

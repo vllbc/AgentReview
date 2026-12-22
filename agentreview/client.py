@@ -5,6 +5,7 @@ import os
 import shutil
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
@@ -209,6 +210,7 @@ def catalog(target, *, force: bool = False):
     elif target:
         active = "t3"
         sid = target
+        project = resolve_active_project() or ""
     return {
         "agents": rows,
         "active": active,
@@ -557,15 +559,28 @@ def request(data):
         tid = data.get("target") or None
         if not tid:
             raise ValueError("当前未绑定接收者，请先选择目标 Agent 会话")
+        if agents.is_cli(tid):
+            cfg = json.loads(tid)
+            if cfg.get("agent") != "inbox":
+                agents.validate(cfg)
         with server.db(True) as con:
             s = server.get(con, rid)
-            batch = s.get("batch") or s.get("completed")
-            if not batch:
-                raise ValueError("该历史记录没有可重发的批次")
+            comments = s.get("comments") or []
+            recs = s.get("recordings") or []
+            if not comments and not recs:
+                raise ValueError("该历史记录没有可重发的批注内容")
+            batch = s.get("batch") or s.get("completed") or uuid.uuid4().hex
+            for c in comments:
+                c["status"] = "submitted"
+            for r in recs:
+                r["status"] = "submitted"
+            s["status"] = "submitted"
+            s["pending_verify"] = False
             s["linked"] = True
             s["agent"] = agents.label(tid)
             s["batch"] = batch
             s["delivery"] = "sending"
+            s["sending_at"] = time.time()
             s.pop("delivery_error", None)
             server.save(con, s)
             con.execute(
@@ -576,12 +591,14 @@ def request(data):
         delivery, err = agents.deliver_with_reason(tid, snapshot_s, batch)
         with server.db(True) as con:
             s = server.get(con, rid)
-            s["delivery"] = delivery
-            if err:
-                s["delivery_error"] = err
-            else:
-                s.pop("delivery_error", None)
-            server.save(con, s)
+            if s.get("batch") == batch:
+                s.pop("sending_at", None)
+                s["delivery"] = delivery
+                if err:
+                    s["delivery_error"] = err
+                else:
+                    s.pop("delivery_error", None)
+                server.save(con, s)
         out = {
             "ok": delivery in ("sent", "launched"),
             "delivery": delivery,
@@ -624,22 +641,30 @@ def request(data):
 
         rid = str(data.get("id") or "")
         raw_png = base64.b64decode(str(data.get("png") or ""), validate=True)
-        return verify.verify_desktop_capture(rid, raw_png)
+        res = verify.verify_desktop_capture(rid, raw_png)
+        invalidate_caches(storage=True)
+        return res
     if op == "accept_verify":
         return verify.accept_verification(str(data.get("id") or ""))
     if op == "reject_verify":
-        return verify.reject_verification(
+        res = verify.reject_verification(
             str(data.get("id") or ""),
             str(data.get("reason") or ""),
             data.get("target") or None,
         )
-    name = data["agent"]
+        invalidate_caches(storage=True)
+        return res
+    name = data.get("agent")
     folder = data.get("folder") or None
     if op == "sessions":
+        if not isinstance(name, str) or not name:
+            raise ValueError("缺少 Agent 名称")
         rows = _sessions_swr(name, folder, force=bool(data.get("force")))
         return {"sessions": rows}
     if op != "bind":
         raise ValueError("未知操作")
+    if not isinstance(name, str) or not name:
+        raise ValueError("缺少 Agent 名称")
     sid = data.get("session") or None
     if name.startswith("online:"):
         cfg = next(
