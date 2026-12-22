@@ -16,24 +16,50 @@
 
 <a id="install"></a>
 
-## 一句话安装
+## 快速安装
 
-复制下面这条消息发给你的本地编程助手，它会自动下载并验证安装。
+### 方式 1：终端一行命令安装（macOS / Linux 推荐）
 
-```text
-帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并打开示例 PDF 验证。
+自动安装 `uv`（必要时自动拉取 Python 3.11+）、注册全局 `agentreview` 命令、安装共享 Skill、在 macOS 上自动编译并启动 `/Applications/AgentReview.app`，最后运行 `agentreview doctor` 一键体检：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-助手会按[安装指南](INSTALL.md)配置工具。首次打开文件时，审阅服务会自动启动。安装后如果找不到工具，请重新加载助手的工具列表。
+如需同时写入指定助手的 MCP 配置（`claude` / `codex` / `cursor` / `gemini` / `auto`）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
+```
+
+### 方式 2：`uv tool install`
+
+```sh
+uv tool install git+https://github.com/vllbc/AgentReview.git
+agentreview install --target skill
+agentreview desktop   # 启动 macOS 菜单栏客户端（首次编译需 Xcode CLT）
+agentreview doctor    # 一键检查环境与权限
+```
+
+### 方式 3：一句话让编程助手自动装
+
+复制下面这条消息发给 Claude Code / Codex / Cursor / T3 Code，它会按 [INSTALL.md](INSTALL.md) 自动下载、配置并体检：
+
+```text
+帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并运行 agentreview doctor 验证。
+```
+
+> **macOS 首次使用**：在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限，随后在任意窗口按 **`⌥⇧A`** 即可批注。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
 
 <details>
 <summary>从本地仓库手动安装</summary>
 
-在项目根目录使用 [uv](https://docs.astral.sh/uv/) 执行以下命令，再打开返回的链接。
+在项目根目录使用 [uv](https://docs.astral.sh/uv/) 执行以下命令：
 
 ```sh
-uv run --frozen --no-dev agentreview install
-uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
+uv sync --frozen --no-dev
+uv run --frozen --no-dev agentreview install --target skill
+uv run --frozen --no-dev agentreview desktop
 ```
 
 </details>

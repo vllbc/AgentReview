@@ -413,7 +413,27 @@ def default_app_bundle() -> Path:
     return user_apps / "AgentReview.app"
 
 
-def build(app_dir: Path | None = None, *, force: bool = False):
+def _ensure_clang():
+    """Verify Xcode Command Line Tools are installed before invoking clang."""
+    res = subprocess.run(
+        ["/usr/bin/xcode-select", "-p"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or not Path("/usr/bin/clang").is_file():
+        raise RuntimeError(
+            "首次编译 Mac 客户端需要 Xcode Command Line Tools，请先在终端运行："
+            "xcode-select --install（安装完成后重试 agentreview desktop）"
+        )
+
+
+def build(
+    app_dir: Path | None = None,
+    *,
+    force: bool = False,
+    portable: bool = False,
+    universal: bool = False,
+):
     if sys.platform != "darwin":
         raise ValueError("桌面原型仅支持 macOS")
     bundle = app_dir or default_app_bundle()
@@ -432,29 +452,30 @@ def build(app_dir: Path | None = None, *, force: bool = False):
         )
     )
     if need_build:
+        _ensure_clang()
         _build_icns(icns)
-        (app / "Info.plist").write_bytes(
-            plistlib.dumps(
-                {
-                    "CFBundleExecutable": "AgentReview",
-                    "CFBundleIdentifier": "local.agentreview.desktop",
-                    "CFBundleName": "AgentReview",
-                    "CFBundleDisplayName": "AgentReview",
-                    "CFBundleShortVersionString": "0.4.1",
-                    "CFBundleVersion": "5",
-                    "CFBundlePackageType": "APPL",
-                    "CFBundleIconFile": "AppIcon",
-                    "LSUIElement": True,
-                    "NSHighResolutionCapable": True,
-                    "ARPythonPath": sys.executable,
-                }
-            )
-        )
+        plist_data = {
+            "CFBundleExecutable": "AgentReview",
+            "CFBundleIdentifier": "local.agentreview.desktop",
+            "CFBundleName": "AgentReview",
+            "CFBundleDisplayName": "AgentReview",
+            "CFBundleShortVersionString": "0.4.1",
+            "CFBundleVersion": "5",
+            "CFBundlePackageType": "APPL",
+            "CFBundleIconFile": "AppIcon",
+            "LSUIElement": True,
+            "NSHighResolutionCapable": True,
+        }
+        if not portable:
+            plist_data["ARPythonPath"] = sys.executable
+        (app / "Info.plist").write_bytes(plistlib.dumps(plist_data))
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "AgentReview"
-            subprocess.run(
+            cmd = ["/usr/bin/clang"]
+            if universal:
+                cmd.extend(["-arch", "arm64", "-arch", "x86_64"])
+            cmd.extend(
                 [
-                    "/usr/bin/clang",
                     "-fobjc-arc",
                     "-Wno-deprecated-declarations",
                     "-framework",
@@ -474,9 +495,9 @@ def build(app_dir: Path | None = None, *, force: bool = False):
                     str(src),
                     "-o",
                     str(out),
-                ],
-                check=True,
+                ]
             )
+            subprocess.run(cmd, check=True)
             shutil.copy2(out, binary)
             binary.chmod(0o755)
         subprocess.run(
@@ -488,8 +509,8 @@ def build(app_dir: Path | None = None, *, force: bool = False):
     return binary
 
 
-def build_dmg(output: Path | None = None) -> dict:
-    """Package AgentReview.app into a standard macOS drag-to-Applications DMG."""
+def build_dmg(output: Path | None = None, *, universal: bool = True) -> dict:
+    """Package a portable AgentReview.app into a standard macOS drag-to-Applications DMG."""
     if sys.platform != "darwin":
         raise ValueError("DMG 打包仅支持 macOS")
     out_path = (
@@ -505,7 +526,7 @@ def build_dmg(output: Path | None = None) -> dict:
         stage = Path(tmp) / "stage"
         stage.mkdir()
         app_bundle = stage / "AgentReview.app"
-        build(app_dir=app_bundle, force=True)
+        build(app_dir=app_bundle, force=True, portable=True, universal=universal)
         (stage / "Applications").symlink_to("/Applications")
 
         rw_dmg = Path(tmp) / "AgentReview-rw.dmg"
@@ -591,6 +612,8 @@ def build_dmg(output: Path | None = None) -> dict:
         "dmg": str(out_path),
         "size_bytes": out_path.stat().st_size,
         "app_bundle": "AgentReview.app",
+        "portable": True,
+        "universal": universal,
     }
 
 

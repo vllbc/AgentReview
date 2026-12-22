@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv lock --check
+      - run: uv build
+      - name: Verify wheel contents
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert any(n.endswith("share/agentreview/skills/agentreview/SKILL.md") for n in names)
+          assert "agentreview/Desktop.m" in names
+          assert "agentreview/static/index.html" in names
+          print("Wheel verified:", wheels[0])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+  build-macos-dmg:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --python 3.13
+      - name: Build portable Universal2 macOS DMG
+        run: |
+          uv run --frozen agentreview build-dmg
+          hdiutil verify dist/AgentReview-macOS.dmg
+          # Verify DMG bundle is portable (no host ARPythonPath) and Universal2 (arm64 + x86_64)
+          MNT=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" dist/AgentReview-macOS.dmg
+          trap 'hdiutil detach "$MNT" -quiet || true' EXIT
+          lipo -info "$MNT/AgentReview.app/Contents/MacOS/AgentReview" | grep -q "arm64"
+          lipo -info "$MNT/AgentReview.app/Contents/MacOS/AgentReview" | grep -q "x86_64"
+          python3 - "$MNT/AgentReview.app/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          data = plistlib.loads(open(sys.argv[1], "rb").read())
+          assert "ARPythonPath" not in data, f"Host path leaked: {data.get('ARPythonPath')}"
+          print("Portable Info.plist verified:", data["CFBundleShortVersionString"])
+          PY
+          shasum -a 256 dist/AgentReview-macOS.dmg > dist/AgentReview-macOS.dmg.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: |
+            dist/AgentReview-macOS.dmg
+            dist/AgentReview-macOS.dmg.sha256
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    needs: [build-dist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-dist, build-macos-dmg]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Quick Install (macOS & Linux)
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
+          \`\`\`
+
+          Or with \`uv\`:
+
+          \`\`\`sh
+          uv tool install git+https://github.com/vllbc/AgentReview.git@${TAG}
+          agentreview install --target skill
+          agentreview desktop
+          \`\`\`
+
+          > **Note on \`AgentReview-macOS.dmg\`**: This Universal2 (Apple Silicon + Intel) app bundle is a portable launcher that automatically locates your local \`agentreview\` backend (\`~/.local/bin/agentreview\`, \`uv tool\`, or \`~/.local/share/agentreview\`). If opened before installing the backend, it offers a 1-click button to copy the install command.
+
+          See [CHANGELOG.md](https://github.com/vllbc/AgentReview/blob/${TAG}/CHANGELOG.md) for full release notes.
+          EOF
+          gh release create "$TAG" \
+            artifacts/python-dist/* \
+            artifacts/macos-dmg/* \
+            --title "AgentReview $TAG" \
+            --notes-file release-notes.md \
+            --verify-tag

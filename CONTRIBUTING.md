@@ -43,3 +43,12 @@ uv build
 - Never send test messages to real user conversations; keep all tests isolated with temporary `AGENTREVIEW_HOME` directories and mocked transports.
 - Keep user-controlled document contents, screenshots, and annotations strictly separated from automated delivery commands (no prompt/shell injection).
 - Update `uv.lock` (`uv lock`) whenever `pyproject.toml` changes, and run `ruff check` + `pytest` before opening a pull request.
+
+## Releasing & PyPI Publishing
+
+Tagging a version (for example `git tag v0.4.1 && git push origin v0.4.1`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+1. Builds and verifies Python sdist + wheel (`uv build`).
+2. Builds a portable Universal2 (`arm64` + `x86_64`) `AgentReview-macOS.dmg` with SHA256 checksum on `macos-latest`.
+3. Publishes a GitHub Release attaching the `.dmg`, `.sha256`, wheel, and sdist.
+4. Optionally publishes to PyPI via **OIDC Trusted Publishing** once you register `vllbc/AgentReview` (`release.yml`, environment `pypi`) on PyPI and set repository variable `ENABLE_PYPI_PUBLISH=true`.

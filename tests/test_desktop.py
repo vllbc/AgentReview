@@ -225,3 +225,26 @@ def test_doctor_and_codex_install_update_and_web_markdown(tmp_path, monkeypatch)
     )
     assert "SubmitButton" in md and "#submit-btn" in md and "500 /api/save" in md
     assert "  并增大字号" in md
+
+
+def test_ensure_clang_missing_hint(monkeypatch):
+    class _Fail:
+        returncode = 2
+
+    monkeypatch.setattr(desktop.subprocess, "run", lambda *a, **k: _Fail())
+    with pytest.raises(RuntimeError, match="xcode-select --install"):
+        desktop._ensure_clang()
+
+
+def test_portable_build_omits_host_python_path(tmp_path):
+    import plistlib
+    import sys
+
+    if sys.platform != "darwin":
+        pytest.skip("macOS only")
+    bundle = tmp_path / "Portable.app"
+    binary = desktop.build(app_dir=bundle, force=True, portable=True, universal=True)
+    assert binary.is_file()
+    plist = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    assert "ARPythonPath" not in plist
+    assert plist["CFBundleIdentifier"] == "local.agentreview.desktop"

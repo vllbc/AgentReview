@@ -16,17 +16,40 @@
 
 <a id="install"></a>
 
-## Install with one message
+## Quick Install
 
-Paste this message into your local coding agent. It will download AgentReview and verify the installation.
+### Option 1: One-line terminal install (macOS & Linux, recommended)
 
-```text
-Install AgentReview from https://github.com/vllbc/AgentReview for this coding agent. Follow INSTALL.md at the repository root and open the sample PDF to verify it.
+Automatically installs `uv` (and Python 3.11+ if needed), sets up `agentreview` globally in `~/.local/bin`, registers the shared Skill, builds & launches `/Applications/AgentReview.app` on macOS, and runs `agentreview doctor`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-**For coding agents** — On an install request, follow [INSTALL.md](INSTALL.md) from the linked repository. If you only see this README, clone the repository into a persistent user directory and read the file there. Keep the checkout after installation.
+To also configure a specific MCP client (`claude`, `codex`, `cursor`, `gemini`, or `auto`):
 
-Once installed, try **“Open my slides in AgentReview”**. The viewer starts on demand. You may need to reload your agent’s tools once.
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
+```
+
+### Option 2: `uv tool install`
+
+```sh
+uv tool install git+https://github.com/vllbc/AgentReview.git
+agentreview install --target skill
+agentreview desktop   # macOS menu bar client (requires Xcode CLT)
+agentreview doctor    # verify environment & permissions
+```
+
+### Option 3: Install with one message in your coding agent
+
+Paste this message into Claude Code, Codex, Cursor, or T3 Code. It will follow [INSTALL.md](INSTALL.md) and verify the installation.
+
+```text
+Install AgentReview from https://github.com/vllbc/AgentReview for this coding agent. Follow INSTALL.md at the repository root and run agentreview doctor to verify it.
+```
+
+> **macOS first run**: Grant **Screen Recording** and **Accessibility** permissions for `AgentReview` in *System Settings → Privacy & Security*, then press **Option+Shift+A** anywhere. Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
 
 <details>
 <summary>Manual install from a local checkout</summary>
@@ -34,11 +57,12 @@ Once installed, try **“Open my slides in AgentReview”**. The viewer starts o
 With [uv](https://docs.astral.sh/uv/), run these commands from the project root.
 
 ```sh
-uv run --frozen --no-dev agentreview install
-uv run --frozen --no-dev agentreview open examples/sample-paper.pdf
+uv sync --frozen --no-dev
+uv run --frozen --no-dev agentreview install --target skill
+uv run --frozen --no-dev agentreview desktop
 ```
 
-Open the returned link. See the [installation guide](INSTALL.md) for single-client setup and additional formats.
+See the [installation guide](INSTALL.md) for single-client setup and additional formats.
 
 </details>
 

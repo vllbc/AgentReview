@@ -846,23 +846,60 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property BOOL sending;
 @end
 
+static NSString *pythonFromCliScript(NSString *cliPath) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm isExecutableFileAtPath:cliPath])
+        return nil;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:cliPath];
+    if (!fh)
+        return nil;
+    NSData *head = [fh readDataOfLength:256];
+    [fh closeFile];
+    NSString *text = [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding];
+    if (![text hasPrefix:@"#!"])
+        return nil;
+    NSRange nl = [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet];
+    NSString *line = nl.location == NSNotFound ? text : [text substringToIndex:nl.location];
+    NSString *shebang = [[line substringFromIndex:2]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!shebang.length)
+        return nil;
+    // Handle `#!/path/to/python` (and ignore `#!/usr/bin/env ...` indirection)
+    NSString *exe = [shebang componentsSeparatedByString:@" "].firstObject;
+    if (exe.length && ![exe hasSuffix:@"/env"] && [fm isExecutableFileAtPath:exe])
+        return exe;
+    return nil;
+}
+
 static NSString *resolvePythonPath(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSString *envPy = NSProcessInfo.processInfo.environment[@"AR_PYTHON"];
-    if (envPy.length && [NSFileManager.defaultManager isExecutableFileAtPath:envPy])
+    if (envPy.length && [fm isExecutableFileAtPath:envPy])
         return envPy;
     NSString *plistPy = [NSBundle.mainBundle objectForInfoDictionaryKey:@"ARPythonPath"];
     if ([plistPy isKindOfClass:NSString.class] && plistPy.length &&
-        [NSFileManager.defaultManager isExecutableFileAtPath:plistPy])
+        [fm isExecutableFileAtPath:plistPy])
         return plistPy;
     NSString *home = NSHomeDirectory();
+    for (NSString *cli in @[
+             [home stringByAppendingPathComponent:@".local/bin/agentreview"],
+             @"/opt/homebrew/bin/agentreview",
+             @"/usr/local/bin/agentreview",
+         ]) {
+        NSString *py = pythonFromCliScript(cli);
+        if (py.length)
+            return py;
+    }
     for (NSString *cand in @[
-             [home stringByAppendingPathComponent:@".local/share/agentreview/.venv/bin/python"],
+             [home stringByAppendingPathComponent:@".local/share/uv/tools/agentreview-local/bin/python3"],
              [home stringByAppendingPathComponent:@".local/share/uv/tools/agentreview-local/bin/python"],
+             [home stringByAppendingPathComponent:@".local/share/agentreview/.venv/bin/python"],
+             [home stringByAppendingPathComponent:@".local/pipx/venvs/agentreview-local/bin/python"],
              [home stringByAppendingPathComponent:@"agentreview/.venv/bin/python"],
              @"/opt/homebrew/bin/python3",
              @"/usr/local/bin/python3",
          ]) {
-        if ([NSFileManager.defaultManager isExecutableFileAtPath:cand])
+        if ([fm isExecutableFileAtPath:cand])
             return cand;
     }
     return @"/usr/bin/python3";
@@ -1131,13 +1168,13 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                     NSAlert *a = [NSAlert new];
                     a.messageText = @"未检测到本地 AgentReview 运行环境";
                     a.informativeText =
-                        @"如果你是通过 DMG 首次安装，请先在终端运行安装命令（或让你的编程助手按 GitHub README 一句话安装）。";
-                    [a addButtonWithTitle:@"复制安装命令"];
+                        @"如果你是通过 DMG 首次安装，请先在终端运行一键安装命令（自动配置本地后端与命令行），然后重新打开 AgentReview。";
+                    [a addButtonWithTitle:@"复制一键安装命令"];
                     [a addButtonWithTitle:@"打开设置窗"];
                     if ([a runModal] == NSAlertFirstButtonReturn) {
                         [NSPasteboard.generalPasteboard clearContents];
                         [NSPasteboard.generalPasteboard
-                            setString:@"uv tool install git+https://github.com/vllbc/AgentReview.git && agentreview desktop"
+                            setString:@"curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh"
                               forType:NSPasteboardTypeString];
                     } else {
                         [self showClient:nil];

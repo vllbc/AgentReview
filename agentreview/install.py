@@ -419,6 +419,17 @@ def doctor(port: int = 7823) -> dict:
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 add("mac_app", False, f"自检失败：{exc}", "运行 agentreview desktop 重建")
         else:
+            clt = subprocess.run(
+                ["/usr/bin/xcode-select", "-p"], capture_output=True, check=False
+            )
+            add(
+                "xcode_clt",
+                clt.returncode == 0,
+                "已安装 Xcode Command Line Tools"
+                if clt.returncode == 0
+                else "未安装 Xcode Command Line Tools（首次编译 Mac 客户端需要 clang）",
+                "xcode-select --install",
+            )
             add(
                 "mac_app",
                 False,
