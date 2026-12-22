@@ -180,3 +180,111 @@ def test_retention_and_auto_prune(monkeypatch, tmp_path):
     # Clear all wipes remaining review
     r_all = client.request({"client": "prune_history", "clear_all": True})
     assert r_all["deleted"] == 1 and r_all["review_count"] == 0
+
+
+def test_client_rpc_endpoint(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from agentreview import server
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.setattr(discovery, "scan", list)
+    monkeypatch.setattr(client.inbox, "available", list)
+    client.invalidate_caches(storage=True, sessions=True)
+
+    tc = TestClient(server.app)
+    # Missing X-Review header must be rejected
+    assert tc.post("/api/client/rpc", json={"client": "history"}).status_code == 403
+
+    r_hist = tc.post(
+        "/api/client/rpc", json={"client": "history"}, headers={"X-Review": "1"}
+    )
+    assert r_hist.status_code == 200 and r_hist.json()["items"] == []
+
+    r_cat = tc.post(
+        "/api/client/rpc",
+        json={"client": "catalog", "force": True},
+        headers={"X-Review": "1"},
+    )
+    assert r_cat.status_code == 200 and "agents" in r_cat.json()
+
+    r_boot = tc.post(
+        "/api/client/rpc", json={"bootstrap": True}, headers={"X-Review": "1"}
+    )
+    assert r_boot.status_code == 200 and "label" in r_boot.json()
+
+
+def test_claude_sessions_incremental_cache(monkeypatch, tmp_path):
+    import os
+    from pathlib import Path
+
+    root = tmp_path / ".claude" / "projects"
+    proj = root / "demo"
+    proj.mkdir(parents=True)
+    sid = "11111111-1111-1111-1111-111111111111"
+    f = proj / f"{sid}.jsonl"
+    f.write_text(
+        json.dumps({"cwd": "/tmp/demo", "customTitle": "first title"}) + "\n",
+        encoding="utf-8",
+    )
+    discovery._CLAUDE_CACHE.clear()
+
+    opens = []
+    orig_open = Path.open
+
+    def tracked_open(self, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if str(self) == str(f) and "r" in mode:
+            opens.append(self)
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+
+    first = list(discovery.claude_sessions(root))
+    assert len(first) == 1 and first[0][0] == sid and first[0][2] == "first title"
+    assert len(opens) == 1
+
+    # Unchanged file must hit incremental (mtime_ns, size) cache with zero file opens
+    second = list(discovery.claude_sessions(root))
+    assert len(second) == 1 and second[0][2] == "first title"
+    assert len(opens) == 1
+
+    # Updating content + bumping mtime must immediately invalidate cache
+    f.write_text(
+        json.dumps({"cwd": "/tmp/demo", "customTitle": "updated title"}) + "\n",
+        encoding="utf-8",
+    )
+    st = f.stat()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    third = list(discovery.claude_sessions(root))
+    assert len(third) == 1 and third[0][2] == "updated title"
+    assert len(opens) == 2
+
+
+def test_sessions_swr_cache_and_force_refresh(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+    client.invalidate_caches(sessions=True)
+    calls = []
+
+    def fake_cmd(*args, **kwargs):
+        calls.append(args)
+        return json.dumps([{"threadId": f"t{len(calls)}", "title": f"run {len(calls)}"}])
+
+    monkeypatch.setattr(discovery.t3, "command", fake_cmd)
+    r1 = client.request({"client": "sessions", "agent": "t3", "folder": str(tmp_path)})[
+        "sessions"
+    ]
+    assert r1[0]["id"] == "t1" and len(calls) == 1
+
+    # Immediate repeat hits warm SWR cache without re-invoking CLI
+    r2 = client.request({"client": "sessions", "agent": "t3", "folder": str(tmp_path)})[
+        "sessions"
+    ]
+    assert r2[0]["id"] == "t1" and len(calls) == 1
+
+    # Explicit force=True bypasses SWR cache
+    r3 = client.request(
+        {"client": "sessions", "agent": "t3", "folder": str(tmp_path), "force": True}
+    )["sessions"]
+    assert r3[0]["id"] == "t2" and len(calls) == 2

@@ -813,6 +813,10 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
 @property(strong) NSDictionary *storageStats;
+@property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
+@property(strong) NSURLSession *rpcSession;
+@property(strong) dispatch_queue_t axQueue;
+@property BOOL axFetchInFlight;
 @property(copy) NSString *appVersion;
 @property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent,
     pruningStorage;
@@ -1013,6 +1017,15 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self = [super init];
     if (self) {
         _queue = [NSMutableArray array];
+        _sessionMemCache = [NSMutableDictionary dictionary];
+        _axQueue = dispatch_queue_create("local.agentreview.ax", DISPATCH_QUEUE_SERIAL);
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        cfg.URLCache = nil;
+        cfg.HTTPMaximumConnectionsPerHost = 4;
+        cfg.timeoutIntervalForRequest = 15.0;
+        cfg.timeoutIntervalForResource = 180.0;
+        _rpcSession = [NSURLSession sessionWithConfiguration:cfg];
         _lockFd = -1;
         id savedDock = [NSUserDefaults.standardUserDefaults objectForKey:@"ARDockEnabled"];
         _dockEnabled = savedDock ? [savedDock boolValue] : YES;
@@ -1266,8 +1279,12 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
             }
           });
         });
-    } else if (getenv("AR_FIRST_RUN") || getenv("AR_SHOW_CLIENT")) {
-        [self performSelector:@selector(showClient:) withObject:nil afterDelay:0.2];
+    } else {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          [self bridge:@{@"prewarm" : @YES}];
+        });
+        if (getenv("AR_FIRST_RUN") || getenv("AR_SHOW_CLIENT"))
+            [self performSelector:@selector(showClient:) withObject:nil afterDelay:0.2];
     }
     [self syncFloatingDock];
     [self performSelector:@selector(checkUpdateSilent) withObject:nil afterDelay:3.0];
@@ -1504,37 +1521,67 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         origin = dockPosition(vis, self.dockPanel.frame.size, [pos[@"x"] doubleValue],
                               [pos[@"y"] doubleValue]);
     }
-    // Anchor cleanly to the focused window's bottom-right corner when AX is trusted
+    // Anchor cleanly to the focused window's bottom-right corner asynchronously so AX IPC never
+    // blocks the AppKit main runloop.
     if (!pos && AXIsProcessTrusted() && target && !target.terminated) {
-        AXUIElementRef appEl = AXUIElementCreateApplication(target.processIdentifier);
-        id win = axAttr(appEl, kAXFocusedWindowAttribute);
-        CFRelease(appEl);
-        NSRect winQ = NSZeroRect;
-        if (win && axRect((__bridge AXUIElementRef)win, &winQ) && winQ.size.width > 300 &&
-            winQ.size.height > 200) {
-            CGFloat primaryTop = NSMaxY(NSScreen.screens.firstObject.frame);
-            NSRect winAppKit =
-                NSMakeRect(winQ.origin.x, primaryTop - NSMaxY(winQ), winQ.size.width, winQ.size.height);
-            NSPoint corner = NSMakePoint(NSMaxX(winAppKit) - 24, winAppKit.origin.y + 24);
-            origin = NSMakePoint(NSMaxX(winAppKit) - w - 16, winAppKit.origin.y + 16);
-            // Pick the screen containing the bottom-right corner, or largest overlap
-            NSScreen *best = nil;
-            CGFloat bestArea = -1;
-            for (NSScreen *s in NSScreen.screens) {
-                if (NSPointInRect(corner, s.frame)) {
-                    best = s;
-                    break;
-                }
-                NSRect inter = NSIntersectionRect(s.frame, winAppKit);
-                CGFloat area = inter.size.width * inter.size.height;
-                if (area > bestArea) {
-                    bestArea = area;
-                    best = s;
-                }
-            }
-            if (best)
-                vis = best.visibleFrame;
+        if (!self.dockPanel.isVisible) {
+            origin.x = MAX(vis.origin.x + 12, MIN(origin.x, NSMaxX(vis) - w - 12));
+            origin.y = MAX(vis.origin.y + 12, MIN(origin.y, NSMaxY(vis) - h - 12));
+            [self.dockPanel setFrameOrigin:origin];
+            [self.dockPanel orderFrontRegardless];
         }
+        if (!self.axFetchInFlight && self.axQueue) {
+            self.axFetchInFlight = YES;
+            pid_t targetPid = target.processIdentifier;
+            dispatch_async(self.axQueue, ^{
+              AXUIElementRef appEl = AXUIElementCreateApplication(targetPid);
+              id win = axAttr(appEl, kAXFocusedWindowAttribute);
+              CFRelease(appEl);
+              NSRect winQ = NSZeroRect;
+              BOOL hasRect = win && axRect((__bridge AXUIElementRef)win, &winQ) &&
+                             winQ.size.width > 300 && winQ.size.height > 200;
+              dispatch_async(dispatch_get_main_queue(), ^{
+                self.axFetchInFlight = NO;
+                if (!hasRect || self.busy || self.grip.dragging || !self.dockPanel ||
+                    !self.dockPanel.isVisible)
+                    return;
+                if ([NSUserDefaults.standardUserDefaults dictionaryForKey:DockPlacement])
+                    return;
+                NSRunningApplication *curTarget =
+                    self.lastTargetApp ?: NSWorkspace.sharedWorkspace.frontmostApplication;
+                if (!curTarget || curTarget.processIdentifier != targetPid)
+                    return;
+                CGFloat primaryTop = NSMaxY(NSScreen.screens.firstObject.frame);
+                NSRect winAppKit = NSMakeRect(winQ.origin.x, primaryTop - NSMaxY(winQ),
+                                              winQ.size.width, winQ.size.height);
+                CGFloat dw = self.dockPanel.frame.size.width;
+                CGFloat dh = self.dockPanel.frame.size.height;
+                NSPoint corner = NSMakePoint(NSMaxX(winAppKit) - 24, winAppKit.origin.y + 24);
+                NSPoint nextOrigin = NSMakePoint(NSMaxX(winAppKit) - dw - 16, winAppKit.origin.y + 16);
+                NSScreen *best = nil;
+                CGFloat bestArea = -1;
+                for (NSScreen *s in NSScreen.screens) {
+                    if (NSPointInRect(corner, s.frame)) {
+                        best = s;
+                        break;
+                    }
+                    NSRect inter = NSIntersectionRect(s.frame, winAppKit);
+                    CGFloat area = inter.size.width * inter.size.height;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = s;
+                    }
+                }
+                NSRect bestVis = best ? best.visibleFrame : (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
+                nextOrigin.x = MAX(bestVis.origin.x + 12, MIN(nextOrigin.x, NSMaxX(bestVis) - dw - 12));
+                nextOrigin.y = MAX(bestVis.origin.y + 12, MIN(nextOrigin.y, NSMaxY(bestVis) - dh - 12));
+                NSPoint cur = self.dockPanel.frame.origin;
+                if (fabs(cur.x - nextOrigin.x) > 0.5 || fabs(cur.y - nextOrigin.y) > 0.5)
+                    [self.dockPanel setFrameOrigin:nextOrigin];
+              });
+            });
+        }
+        return;
     }
 
     origin.x = MAX(vis.origin.x + 12, MIN(origin.x, NSMaxX(vis) - w - 12));
@@ -3339,6 +3386,58 @@ static void flushWindowServer(void) {
 }
 
 - (NSDictionary *)bridge:(NSDictionary *)info {
+    NSData *reqData = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
+    int64_t timeoutSec =
+        ([info[@"client"] isEqual:@"apply_update"] || [info[@"client"] isEqual:@"setup_signing"])
+            ? 180
+            : (info[@"client"] || info[@"prewarm"] ? 15 : 48);
+
+    // Fast path: reuse warm local uvicorn server over HTTP Keep-Alive (~1.5 ms vs ~240 ms cold Python)
+    if (reqData && self.rpcSession) {
+        NSString *portEnv = NSProcessInfo.processInfo.environment[@"AGENTREVIEW_PORT"];
+        NSInteger port = portEnv.integerValue;
+        if (port <= 0 || port > 65535)
+            port = 7823;
+        NSURL *rpcURL = [NSURL
+            URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld/api/client/rpc",
+                                                     (long)port]];
+        NSMutableURLRequest *req =
+            [NSMutableURLRequest requestWithURL:rpcURL
+                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                timeoutInterval:(NSTimeInterval)timeoutSec];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:@"1" forHTTPHeaderField:@"X-Review"];
+        req.HTTPBody = reqData;
+
+        __block NSData *httpData = nil;
+        __block NSInteger statusCode = 0;
+        dispatch_semaphore_t httpSem = dispatch_semaphore_create(0);
+        NSURLSessionDataTask *httpTask = [self.rpcSession
+            dataTaskWithRequest:req
+              completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                if (!err && [resp isKindOfClass:NSHTTPURLResponse.class]) {
+                    statusCode = ((NSHTTPURLResponse *)resp).statusCode;
+                    if (statusCode == 200)
+                        httpData = data;
+                }
+                dispatch_semaphore_signal(httpSem);
+              }];
+        [httpTask resume];
+        if (dispatch_semaphore_wait(
+                httpSem, dispatch_time(DISPATCH_TIME_NOW, (timeoutSec + 2) * NSEC_PER_SEC)) == 0 &&
+            statusCode == 200 && httpData.length) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:httpData options:0 error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class])
+                return parsed;
+        } else {
+            [httpTask cancel];
+        }
+    }
+    if (info[@"prewarm"])
+        return nil;
+
+    // Fallback: cold Python subprocess when local server is not yet running (e.g. cold boot or tests)
     NSTask *task = [NSTask new];
     task.launchPath = self.pythonPath ?: resolvePythonPath();
     task.arguments = @[ @"-I", @"-m", @"agentreview.desktop" ];
@@ -3347,7 +3446,6 @@ static void flushWindowServer(void) {
     task.standardOutput = outPipe;
     if (![task launchAndReturnError:nil])
         return @{@"error" : @"无法启动本地桥接进程"};
-    NSData *reqData = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
 
     __block NSData *outData = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -3361,10 +3459,6 @@ static void flushWindowServer(void) {
       [task waitUntilExit];
       dispatch_semaphore_signal(sem);
     });
-    int64_t timeoutSec =
-        ([info[@"client"] isEqual:@"apply_update"] || [info[@"client"] isEqual:@"setup_signing"])
-            ? 180
-            : (info[@"client"] ? 15 : 48);
     if (dispatch_semaphore_wait(
             sem, dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC)) != 0) {
         if (task.isRunning)

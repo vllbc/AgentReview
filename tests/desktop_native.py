@@ -51,6 +51,8 @@ fi
         "ServiceManagement",
         "-framework",
         "QuartzCore",
+        "-framework",
+        "ImageIO",
     ]
     for source in ("client_native", "desktop_native"):
         subprocess.run([*flags, f"tests/{source}.m", "-o", native], check=True)

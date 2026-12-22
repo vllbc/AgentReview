@@ -3,15 +3,140 @@
 import json
 import os
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 
 from . import agents, desktop, discovery, inbox, messages, server, updater
 from . import install as installer
 
+_CACHE_LOCK = threading.Lock()
+_SESSIONS_CACHE: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
+_REFRESHING: set[tuple[str, str, str]] = set()
+_SIGNING_CACHE: tuple[float, bool] | None = None
+_STORAGE_CACHE: dict[str, tuple[float, dict]] = {}
+_SCAN_CACHE: tuple[float, list[dict]] | None = None
+_FRESH_TTL = 15.0
+_STALE_TTL = 300.0
 
-def catalog(target):
+
+def invalidate_caches(*, signing: bool = False, storage: bool = False, sessions: bool = False) -> None:
+    global _SIGNING_CACHE, _SCAN_CACHE
+    with _CACHE_LOCK:
+        if signing:
+            _SIGNING_CACHE = None
+        if storage:
+            _STORAGE_CACHE.clear()
+        if sessions:
+            _SESSIONS_CACHE.clear()
+            _SCAN_CACHE = None
+
+
+def _cached_signing_stable() -> bool:
+    global _SIGNING_CACHE
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _SIGNING_CACHE and (now - _SIGNING_CACHE[0]) < 60.0:
+            return _SIGNING_CACHE[1]
+    val = desktop.has_stable_signing()
+    with _CACHE_LOCK:
+        _SIGNING_CACHE = (now, val)
+    return val
+
+
+def _cached_storage_stats() -> dict:
+    home_key = str(agents.home())
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _STORAGE_CACHE.get(home_key)
+        if hit and (now - hit[0]) < 10.0:
+            return hit[1]
+    val = server.storage_stats()
+    with _CACHE_LOCK:
+        _STORAGE_CACHE[home_key] = (now, val)
+    return val
+
+
+def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
+    if name == "t3":
+        rows = discovery.t3_sessions(folder, history=True)
+    elif name == "agy":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_t3 = pool.submit(discovery.t3_sessions, folder, history=True)
+            f_agy = pool.submit(discovery.recent, name, folder, include_meta=True)
+            hosted = [
+                r
+                for r in f_t3.result()
+                if r["provider"].lower().startswith("antigravity")
+            ]
+            rows = hosted + f_agy.result()
+    else:
+        rows = discovery.recent(name, folder, include_meta=True)
+    tid = os.getenv("T3CODE_THREAD_ID")
+    if name == "t3" and tid and not folder:
+        current = next((r for r in rows if r["id"] == tid), None)
+        first = current or {
+            "id": tid,
+            "title": "启动 AgentReview 的 T3 对话",
+            "project": "",
+        }
+        rows = [first, *(r for r in rows if r["id"] != tid)]
+    return rows
+
+
+def _sessions_swr(name: str, folder: str | None, *, force: bool = False) -> list[dict]:
+    key = (str(agents.home()), name, folder or "")
+    now = time.monotonic()
+    if not force:
+        with _CACHE_LOCK:
+            hit = _SESSIONS_CACHE.get(key)
+        if hit:
+            age = now - hit[0]
+            if age < _FRESH_TTL:
+                return hit[1]
+            if age < _STALE_TTL:
+                _refresh_sessions_bg(key, name, folder)
+                return hit[1]
+    rows = _fetch_sessions_raw(name, folder)
+    with _CACHE_LOCK:
+        _SESSIONS_CACHE[key] = (time.monotonic(), rows)
+    return rows
+
+
+def _refresh_sessions_bg(key: tuple[str, str, str], name: str, folder: str | None) -> None:
+    with _CACHE_LOCK:
+        if key in _REFRESHING:
+            return
+        _REFRESHING.add(key)
+
+    def _worker():
+        try:
+            with suppress(Exception):
+                rows = _fetch_sessions_raw(name, folder)
+                with _CACHE_LOCK:
+                    _SESSIONS_CACHE[key] = (time.monotonic(), rows)
+        finally:
+            with _CACHE_LOCK:
+                _REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def prewarm_async() -> None:
+    """Warm slow session sources in background right after app startup so clicks are instant."""
+    home_key = str(agents.home())
+    for name in ("t3", "codex", "claude", "agy"):
+        key = (home_key, name, "")
+        with _CACHE_LOCK:
+            hit = _SESSIONS_CACHE.get(key)
+            if hit and (time.monotonic() - hit[0]) < _FRESH_TTL:
+                continue
+        _refresh_sessions_bg(key, name, None)
+
+
+def catalog(target, *, force: bool = False):
     rows = []
     now = time.time()
     for item in inbox.available():
@@ -25,7 +150,18 @@ def catalog(target):
             }
         )
     copies = []
-    for item in discovery.scan():
+    global _SCAN_CACHE
+    now = time.monotonic()
+    scanned = None
+    if not force:
+        with _CACHE_LOCK:
+            if _SCAN_CACHE and (now - _SCAN_CACHE[0]) < 30.0:
+                scanned = _SCAN_CACHE[1]
+    if scanned is None:
+        scanned = discovery.scan()
+        with _CACHE_LOCK:
+            _SCAN_CACHE = (now, scanned)
+    for item in scanned:
         if item["mode"] == "复制":
             copies.append(item["name"])
         else:
@@ -55,8 +191,8 @@ def catalog(target):
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "version": updater.current_version(),
         "integrations": installer.integration_status(),
-        "signing_stable": desktop.has_stable_signing(),
-        "storage": server.storage_stats(),
+        "signing_stable": _cached_signing_stable(),
+        "storage": _cached_storage_stats(),
     }
 
 
@@ -271,7 +407,7 @@ def history(limit: int = 30):
 def request(data):
     op = data["client"]
     if op == "catalog":
-        return catalog(data.get("target"))
+        return catalog(data.get("target"), force=bool(data.get("force")))
     if op == "history":
         return history(int(data.get("limit") or 30))
     if op == "check_update":
@@ -291,34 +427,21 @@ def request(data):
             raise ValueError(f"不支持的解绑目标: {t}")
         return installer.disconnect(target=t)
     if op == "setup_signing":
-        return desktop.setup_local_signing()
+        res = desktop.setup_local_signing()
+        invalidate_caches(signing=True)
+        return res
     if op == "set_retention":
-        return server.set_retention_days(int(data.get("days", 30)))
+        res = server.set_retention_days(int(data.get("days", 30)))
+        invalidate_caches(storage=True)
+        return res
     if op == "prune_history":
-        return server.prune_expired(clear_all=bool(data.get("clear_all")), vacuum=True)
+        res = server.prune_expired(clear_all=bool(data.get("clear_all")), vacuum=True)
+        invalidate_caches(storage=True)
+        return res
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":
-        if name == "t3":
-            rows = discovery.t3_sessions(folder, history=True)
-        elif name == "agy":
-            hosted = [
-                r
-                for r in discovery.t3_sessions(folder, history=True)
-                if r["provider"].lower().startswith("antigravity")
-            ]
-            rows = hosted + discovery.recent(name, folder, include_meta=True)
-        else:
-            rows = discovery.recent(name, folder, include_meta=True)
-        tid = os.getenv("T3CODE_THREAD_ID")
-        if name == "t3" and tid and not folder:
-            current = next((r for r in rows if r["id"] == tid), None)
-            first = current or {
-                "id": tid,
-                "title": "启动 AgentReview 的 T3 对话",
-                "project": "",
-            }
-            rows = [first, *(r for r in rows if r["id"] != tid)]
+        rows = _sessions_swr(name, folder, force=bool(data.get("force")))
         return {"sessions": rows}
     if op != "bind":
         raise ValueError("未知操作")

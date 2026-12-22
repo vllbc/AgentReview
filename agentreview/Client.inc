@@ -82,14 +82,22 @@
 - (void)refreshCatalog:(id)sender {
     if (self.binding)
         return;
+    BOOL force = sender != nil;
+    if (force)
+        [self.sessionMemCache removeAllObjects];
     self.showingSettings = NO;
     self.showingHistory = NO;
-    self.agentRows = @[];
-    self.selectedAgent = nil;
-    [self drawSidebar];
-    self.detail.subviews = @[];
-    self.notice = caption(self.detail, @"正在检测本机 Agent…", NSMakeRect(28, 36, 540, 22), 14, NO);
-    [self clientRequest:@{@"client" : @"catalog", @"target" : self.target ?: @""}
+    if (!self.agentRows.count) {
+        [self drawSidebar];
+        self.detail.subviews = @[];
+        self.notice = caption(self.detail, L(@"正在检测本机 Agent…", @"Scanning local agents…"),
+                              NSMakeRect(28, 36, 540, 22), 14, NO);
+    }
+    [self clientRequest:@{
+        @"client" : @"catalog",
+        @"target" : self.target ?: @"",
+        @"force" : @(force)
+    }
                    done:^(NSDictionary *data) {
                      self.agentRows = data[@"agents"] ?: @[];
                      self.activeAgent = data[@"active"];
@@ -364,21 +372,37 @@
 }
 - (void)loadSessions {
     self.chosen = nil;
-    self.sessions = @[];
     self.connect.enabled = NO;
-    self.conversations.documentView.subviews = @[];
-    self.notice.stringValue = @"正在读取最近对话…";
+    NSString *agentKey = self.selectedAgent[@"id"] ?: @"";
+    NSString *cacheKey =
+        [NSString stringWithFormat:@"%@::%@", agentKey, self.folder ?: @""];
+    NSArray *cached = self.sessionMemCache[cacheKey];
     self.folderButton.title =
-        self.folder ? [@"清除 · " stringByAppendingString:self.folder.lastPathComponent] : @"选择项目…";
-    self.folderButton.toolTip = self.folder ?: @"按项目筛选";
+        self.folder ? [L(@"清除 · ", @"Clear · ") stringByAppendingString:self.folder.lastPathComponent]
+                    : L(@"筛选项目", @"Project");
+    self.folderButton.toolTip = self.folder ?: L(@"按项目筛选", @"Filter by project folder");
     self.notice.textColor = NSColor.secondaryLabelColor;
+    if (cached.count) {
+        // 0 ms instant display from memory cache while silently revalidating over 1.5 ms RPC
+        self.sessions = cached;
+        [self updateSessionNoticeWithMatchCount:cached.count];
+        [self drawSessions];
+    } else {
+        self.sessions = @[];
+        self.conversations.documentView.subviews = @[];
+        self.notice.stringValue = L(@"正在读取最近对话…", @"Loading recent chats…");
+    }
     [self clientRequest:@{
         @"client" : @"sessions",
-        @"agent" : self.selectedAgent[@"id"],
+        @"agent" : agentKey,
         @"folder" : self.folder ?: @""
     }
                    done:^(NSDictionary *reply) {
-                     self.sessions = reply[@"sessions"] ?: @[];
+                     NSArray *fresh = reply[@"sessions"] ?: @[];
+                     self.sessionMemCache[cacheKey] = fresh;
+                     if ([self.sessions isEqualToArray:fresh] && cached.count)
+                         return;
+                     self.sessions = fresh;
                      [self updateSessionNoticeWithMatchCount:self.sessions.count];
                      [self drawSessions];
                    }];
@@ -599,15 +623,24 @@
     self.showingHistory = YES;
     self.selectedHistoryIndex = -1;
     [self drawSidebar];
-    NSView *v = self.detail;
-    CGFloat W = v.bounds.size.width;
-    v.subviews = @[];
-    caption(v, L(@"最近发送", @"History"), NSMakeRect(28, 20, 300, 30), 22, YES);
-    self.notice = caption(v, L(@"正在加载最近批注记录…", @"Loading recent batches…"),
-                          NSMakeRect(28, 60, W - 56, 20), 13, NO);
+    if (self.historyItems.count) {
+        // 0 ms instant render of cached history while refreshing silently over warm RPC
+        [self drawHistory];
+    } else {
+        NSView *v = self.detail;
+        CGFloat W = v.bounds.size.width;
+        v.subviews = @[];
+        caption(v, L(@"最近发送", @"History"), NSMakeRect(28, 26, 300, 30), 20, YES);
+        self.notice = caption(v, L(@"正在加载最近批注记录…", @"Loading recent batches…"),
+                              NSMakeRect(28, 60, W - 56, 20), 13, NO);
+    }
     [self clientRequest:@{@"client" : @"history", @"limit" : @30}
                    done:^(NSDictionary *reply) {
-                     self.historyItems = reply[@"items"] ?: @[];
+                     NSArray *fresh = reply[@"items"] ?: @[];
+                     if (self.historyItems.count && [self.historyItems isEqualToArray:fresh] &&
+                         self.selectedHistoryIndex < 0)
+                         return;
+                     self.historyItems = fresh;
                      [self drawHistory];
                    }];
 }
@@ -764,12 +797,10 @@
         innerY += headerH + 6;
 
         if (hasCropImg) {
-            NSImage *img = [[NSImage alloc] initWithContentsOfFile:cropPath];
             NSButton *imgBtn =
                 [[NSButton alloc] initWithFrame:NSMakeRect(12, innerY, cardW - 24, mediaH)];
             imgBtn.bordered = NO;
             imgBtn.title = @"";
-            imgBtn.image = img;
             imgBtn.imageScaling = NSImageScaleProportionallyDown;
             imgBtn.target = self;
             imgBtn.action = @selector(openHistoryFile:);
@@ -777,12 +808,15 @@
             imgBtn.toolTip = L(@"点击用系统预览打开原图", @"Click to open full-size image");
             imgBtn.wantsLayer = YES;
             imgBtn.layer.cornerRadius = 8;
-            imgBtn.layer.backgroundColor =
-                [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.85].CGColor;
+            imgBtn.layer.backgroundColor = arStageBg().CGColor;
             imgBtn.layer.borderWidth = 0.8;
-            imgBtn.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.4].CGColor;
+            imgBtn.layer.borderColor = arCardBorder().CGColor;
             imgBtn.layer.masksToBounds = YES;
             [card addSubview:imgBtn];
+            __weak NSButton *weakImgBtn = imgBtn;
+            arLoadThumbAsync(cropPath, 1080, ^(NSImage *img) {
+              weakImgBtn.image = img;
+            });
             innerY += mediaH + 10;
         } else if (hasKfs) {
             CGFloat kx = 12;
@@ -790,12 +824,10 @@
             CGFloat kfW = floor((cardW - 24 - (maxKf - 1) * 8) / MAX(1, maxKf));
             for (NSUInteger i = 0; i < maxKf; i++) {
                 NSString *kp = kfs[i];
-                NSImage *kImg = [[NSImage alloc] initWithContentsOfFile:kp];
                 NSButton *kbBtn =
                     [[NSButton alloc] initWithFrame:NSMakeRect(kx, innerY, kfW, mediaH)];
                 kbBtn.bordered = NO;
                 kbBtn.title = @"";
-                kbBtn.image = kImg;
                 kbBtn.imageScaling = NSImageScaleProportionallyDown;
                 kbBtn.target = self;
                 kbBtn.action = @selector(openHistoryFile:);
@@ -803,13 +835,15 @@
                 kbBtn.toolTip = L(@"点击查看关键帧", @"Click to open keyframe");
                 kbBtn.wantsLayer = YES;
                 kbBtn.layer.cornerRadius = 6;
-                kbBtn.layer.backgroundColor =
-                    [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.85].CGColor;
+                kbBtn.layer.backgroundColor = arStageBg().CGColor;
                 kbBtn.layer.borderWidth = 0.8;
-                kbBtn.layer.borderColor =
-                    [NSColor.separatorColor colorWithAlphaComponent:0.4].CGColor;
+                kbBtn.layer.borderColor = arCardBorder().CGColor;
                 kbBtn.layer.masksToBounds = YES;
                 [card addSubview:kbBtn];
+                __weak NSButton *weakKbBtn = kbBtn;
+                arLoadThumbAsync(kp, 360, ^(NSImage *kImg) {
+                  weakKbBtn.image = kImg;
+                });
                 kx += kfW + 8;
             }
             innerY += mediaH + 10;
@@ -880,14 +914,18 @@
         CGFloat textX = 14;
         if (hasThumb) {
             NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 11, 78, 52)];
-            iv.image = [[NSImage alloc] initWithContentsOfFile:thumbPath];
             iv.imageScaling = NSImageScaleProportionallyUpOrDown;
             iv.wantsLayer = YES;
             iv.layer.cornerRadius = 7;
+            iv.layer.backgroundColor = arStageBg().CGColor;
             iv.layer.masksToBounds = YES;
             iv.layer.borderWidth = 0.8;
             iv.layer.borderColor = arCardBorder().CGColor;
             [r addSubview:iv];
+            __weak NSImageView *weakIv = iv;
+            arLoadThumbAsync(thumbPath, 180, ^(NSImage *img) {
+              weakIv.image = img;
+            });
             textX = 102;
         }
 

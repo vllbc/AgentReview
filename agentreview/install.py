@@ -249,9 +249,10 @@ def status(port: int = 7823) -> dict:
         r = httpx.get(
             f"http://127.0.0.1:{port}/api/reviews", timeout=2.0, trust_env=False
         )
-        if r.status_code == 200 and httpx.get(
+        h = httpx.get(
             f"http://127.0.0.1:{port}/api/health", trust_env=False, timeout=2
-        ).json() == {"agentreview": 4}:
+        ).json()
+        if r.status_code == 200 and isinstance(h, dict) and h.get("agentreview") == 4:
             server_ok = True
             review_count = len(r.json())
 

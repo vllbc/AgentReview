@@ -1,5 +1,50 @@
 // AppKit-only views and helpers for the desktop client. Coordinates start at the top left.
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
+
+static NSCache<NSString *, NSImage *> *arThumbCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      cache = [NSCache new];
+      cache.countLimit = 48;
+    });
+    return cache;
+}
+
+static void arLoadThumbAsync(NSString *path, CGFloat maxPx, void (^apply)(NSImage *img)) {
+    if (!path.length || !apply)
+        return;
+    NSString *key = [NSString stringWithFormat:@"%@@%.0f", path, maxPx];
+    NSImage *cached = [arThumbCache() objectForKey:key];
+    if (cached) {
+        apply(cached);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSURL *url = [NSURL fileURLWithPath:path];
+      CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+      if (!src)
+          return;
+      NSDictionary *opts = @{
+          (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+          (id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+          (id)kCGImageSourceThumbnailMaxPixelSize : @((NSInteger)MAX(64, maxPx)),
+      };
+      CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+      CFRelease(src);
+      if (!cg)
+          return;
+      NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSZeroSize];
+      CGImageRelease(cg);
+      if (!img)
+          return;
+      [arThumbCache() setObject:img forKey:key];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        apply(img);
+      });
+    });
+}
 
 static NSString *relativeTimeText(double ts) {
     if (ts <= 1000)

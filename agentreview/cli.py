@@ -2,9 +2,11 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +26,45 @@ def valid(value):
     return value
 
 
+def _stop_outdated_server(port: int) -> None:
+    """Terminate an outdated local AgentReview server listening on `port`."""
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", f"-tiTCP:{port}", "-sTCP:LISTEN"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    for raw in out.splitlines():
+        if not raw.strip().isdigit():
+            continue
+        pid = int(raw.strip())
+        if pid == os.getpid():
+            continue
+        with suppress(OSError, subprocess.SubprocessError):
+            cmd = subprocess.check_output(
+                ["ps", "-ww", "-p", str(pid), "-o", "command="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            if "agentreview" in cmd.lower():
+                os.kill(pid, signal.SIGTERM)
+
+
 def ensure_server():
     """Start on first use, without inheriting the MCP stdio pipes."""
+    started = False
+    upgraded = False
     with httpx.Client(trust_env=False, timeout=3) as client:
-        for attempt in range(80):
+        for _ in range(80):
             try:
                 response = client.get(BASE + "/api/health")
             except httpx.ConnectError:
-                if not attempt:
+                if not started:
+                    started = True
                     subprocess.Popen(
                         [
                             sys.executable,
@@ -60,10 +93,19 @@ def ensure_server():
                 body = response.json()
             except ValueError:
                 body = None
-            if response.status_code != 200 or body != {"agentreview": 4}:
+            if (
+                response.status_code != 200
+                or not isinstance(body, dict)
+                or body.get("agentreview") != 4
+            ):
                 raise ValueError(
                     f"{BASE} 端口被占用或服务版本过旧，请重启 AgentReview 或更换端口"
                 )
+            if body.get("rpc") != 1 and not upgraded:
+                upgraded = True
+                _stop_outdated_server(PORT)
+                time.sleep(0.3)
+                continue
             return
     raise ValueError("AgentReview 启动失败，请运行 agentreview serve 查看详情")
 

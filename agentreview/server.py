@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -39,7 +39,7 @@ FAVICON_SVG = (
 
 @app.get("/api/health")
 def health():
-    return {"agentreview": 4}
+    return {"agentreview": 4, "rpc": 1}
 
 
 @app.get("/favicon.ico")
@@ -769,6 +769,50 @@ def crop(rid: str, cid: str, version: int | None = None):
         return Response(
             png(im.crop(coords(c["box"], *im.size))), media_type="image/png"
         )
+
+
+@app.post("/api/client/rpc")
+def client_rpc(
+    data: dict,
+    x_review: Annotated[str | None, Header(alias="X-Review")] = None,
+):
+    """Fast loopback RPC for native macOS client (avoids 240ms cold Python spawn per click)."""
+    if x_review != "1":
+        raise HTTPException(403, "missing X-Review header")
+    try:
+        if data.get("prewarm"):
+            from . import client as client_mod
+
+            client_mod.prewarm_async()
+            return {"ok": True}
+        if data.get("client"):
+            from . import client as client_mod
+
+            return client_mod.request(data)
+        if data.get("bootstrap"):
+            from . import client as client_mod
+
+            maybe_auto_prune()
+            client_mod.prewarm_async()
+            tid = None
+            with suppress(ValueError):
+                tid = agents.resolve()
+            return {
+                "target": tid or "",
+                "label": agents.desktop_label(tid),
+                "first_run": not (agents.home() / "agent.json").exists(),
+            }
+        from . import client as client_mod
+        from . import desktop as desktop_mod
+
+        maybe_auto_prune()
+        res = desktop_mod.send(
+            data, data.get("target", os.getenv("T3CODE_THREAD_ID")) or None
+        )
+        client_mod.invalidate_caches(storage=True)
+        return res
+    except Exception as exc:  # noqa: BLE001 - return clean error JSON to native client
+        return {"error": str(exc)[:300]}
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True))

@@ -678,6 +678,8 @@ def build(
                     "ServiceManagement",
                     "-framework",
                     "QuartzCore",
+                    "-framework",
+                    "ImageIO",
                     str(src),
                     "-o",
                     str(out),
