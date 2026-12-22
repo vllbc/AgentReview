@@ -7,13 +7,19 @@
     if (self.busy || self.recSession)
         return;
     if (!self.client) {
-        self.client = [[ARClientWindow alloc]
+        ARClientWindow *win = [[ARClientWindow alloc]
             initWithContentRect:NSMakeRect(0, 0, 888, 592)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                 NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
                                 NSWindowStyleMaskFullSizeContentView
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        __weak Desk *weakSelf = self;
+        win.onFocusSearch = ^{
+          if (weakSelf.search && !weakSelf.showingSettings && !weakSelf.showingHistory)
+              [weakSelf.client makeFirstResponder:weakSelf.search];
+        };
+        self.client = win;
         self.client.title = @"AgentReview";
         self.client.titleVisibility = NSWindowTitleHidden;
         self.client.titlebarAppearsTransparent = YES;
@@ -131,16 +137,21 @@
     side.subviews = @[];
 
     // Branded header nestled cleanly beneath macOS traffic lights
-    iconBadge(side, @"viewfinder.circle.fill", arAccentBlue(), NSMakeRect(16, 40, 24, 24));
-    NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(47, 42, 112, 20), 14, YES);
+    ARBadgeIcon *brandBadge =
+        iconBadge(side, @"viewfinder", arAccentBlue(), NSMakeRect(16, 40, 26, 26));
+    brandBadge.brandStyle = YES;
+    brandBadge.cornerRadius = 7.5;
+    NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 110, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
     NSString *verTag =
         [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.5"];
-    pillBadge(side, verTag, NSMakeRect(sw - 58, 43, 44, 18), NSColor.secondaryLabelColor,
-              arSubtleSurface());
+    ARPillView *verPill = pillBadge(side, verTag, NSMakeRect(sw - 62, 44, 48, 18),
+                                    NSColor.secondaryLabelColor, arSubtleSurface());
+    verPill.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    verPill.borderColor = arCardBorder();
 
     NSTextField *small =
-        caption(side, L(@"接收批注", @"RECEIVERS"), NSMakeRect(18, 79, 130, 15), 11, YES);
+        caption(side, L(@"接收批注", @"RECEIVERS"), NSMakeRect(18, 80, 130, 15), 11, YES);
     small.textColor = NSColor.tertiaryLabelColor;
     ARActionButton *refresh =
         actionBtn(side, @"", NSMakeRect(sw - 38, 74, 24, 24), self, @selector(refreshCatalog:),
@@ -344,23 +355,28 @@
     }
 
     CGFloat folderW = 138;
-    self.search =
-        [[NSSearchField alloc] initWithFrame:NSMakeRect(pad, 86, W - pad * 2 - folderW - 10, 28)];
-    self.search.placeholderString =
+    ARSearchBar *sb =
+        [[ARSearchBar alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2 - folderW - 10, 34)];
+    sb.field.placeholderString =
         L(@"搜索对话、项目、分支或编号", @"Search chats, projects, branches, or IDs");
-    self.search.stringValue = searchText ?: @"";
-    self.search.delegate = self;
-    [v addSubview:self.search];
-    self.folderButton = actionBtn(
+    sb.field.stringValue = searchText ?: @"";
+    sb.field.delegate = self;
+    [sb syncAccessories];
+    [v addSubview:sb];
+    self.searchBar = sb;
+    self.search = sb.field;
+    ARActionButton *fb = actionBtn(
         v,
         self.folder ? [L(@"清除 · ", @"Clear · ") stringByAppendingString:self.folder.lastPathComponent]
                     : L(@"筛选项目", @"Project"),
-        NSMakeRect(W - pad - folderW, 86, folderW, 28), self, @selector(filterFolder:),
+        NSMakeRect(W - pad - folderW, 85, folderW, 32), self, @selector(filterFolder:),
         ARBtnSecondary, @"folder");
-    self.folderButton.toolTip = self.folder ?: L(@"按项目筛选", @"Filter by project folder");
+    fb.cornerRadius = 9.0;
+    fb.toolTip = self.folder ?: L(@"按项目筛选", @"Filter by project folder");
+    self.folderButton = fb;
 
-    CGFloat listTop = 128;
-    CGFloat listH = MAX(140, footY - listTop - 12);
+    CGFloat listTop = 130;
+    CGFloat listH = MAX(140, footY - listTop - 10);
     self.conversations = scroller(v, NSMakeRect(pad, listTop, W - pad * 2, listH));
     if (reload) {
         self.notice.stringValue = @"正在读取最近对话…";
@@ -415,8 +431,21 @@
     self.notice.stringValue =
         [NSString stringWithFormat:@"%@ · %lu 个对话 · 双击可直接绑定", modeStr, (unsigned long)count];
 }
+- (void)controlTextDidBeginEditing:(NSNotification *)note {
+    if (note.object == self.search && self.searchBar) {
+        self.searchBar.focused = YES;
+        [self.searchBar setNeedsDisplay:YES];
+    }
+}
+- (void)controlTextDidEndEditing:(NSNotification *)note {
+    if (note.object == self.search && self.searchBar) {
+        self.searchBar.focused = NO;
+        [self.searchBar setNeedsDisplay:YES];
+    }
+}
 - (void)controlTextDidChange:(NSNotification *)note {
     if (!self.binding && note.object == self.search) {
+        [self.searchBar syncAccessories];
         self.chosen = nil;
         self.connect.enabled = NO;
         [self drawSessions];
@@ -427,10 +456,12 @@
         return;
     NSView *doc = self.conversations.documentView;
     CGFloat listW = self.conversations.bounds.size.width;
-    CGFloat rowW = listW - 4;
+    CGFloat rowW = listW;
     doc.subviews = @[];
     NSString *q = self.search.stringValue ?: @"";
     NSInteger n = 0, idx = 0;
+    NSFont *monoChipFont = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    NSFont *tagChipFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     for (NSDictionary *item in self.sessions) {
         NSInteger tag = idx++;
         BOOL hosted = [item[@"source"] isEqual:@"t3"];
@@ -444,50 +475,97 @@
             continue;
         BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
         BOOL chosenRow = [self.chosen isEqual:item];
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 68, rowW, 60), self, @selector(selectSession:),
+        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 74, rowW, 66), self, @selector(selectSession:),
                              tag, chosenRow, item[@"title"]);
         r.cardStyle = YES;
         r.doubleAction = @selector(bindClient:);
 
         NSString *timeStr = relativeTimeText([item[@"updated_at"] doubleValue]);
-        CGFloat rightReserve = active ? 80 : (timeStr.length ? 94 : 16);
+        CGFloat rightReserve = active ? 88 : (timeStr.length ? 98 : 20);
+        if (chosenRow && !active)
+            rightReserve += 24;
         caption(r, item[@"title"] ?: L(@"未命名", @"Untitled"),
-                NSMakeRect(14, 9, rowW - rightReserve - 18, 20), 13.5, YES);
+                NSMakeRect(15, 11, rowW - rightReserve - 18, 20), 13.5, YES);
 
         if (active) {
-            pillBadge(r, L(@"使用中", @"Active"), NSMakeRect(rowW - 68, 10, 56, 19),
-                      NSColor.systemGreenColor,
-                      [NSColor.systemGreenColor colorWithAlphaComponent:0.15]);
-        } else if (timeStr.length) {
-            NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rowW - 94, 11, 80, 16), 11.5, NO);
-            tLbl.alignment = NSTextAlignmentRight;
+            ARPillView *actPill =
+                pillBadge(r, L(@"● 使用中", @"● Active"), NSMakeRect(rowW - 78, 11, 64, 20),
+                          NSColor.systemGreenColor,
+                          [NSColor.systemGreenColor colorWithAlphaComponent:0.13]);
+            actPill.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.28];
+        } else {
+            CGFloat rx = rowW - 14;
+            if (chosenRow) {
+                NSImageSymbolConfiguration *cCfg =
+                    [NSImageSymbolConfiguration configurationWithPointSize:13.5
+                                                                    weight:NSFontWeightSemibold];
+                NSImageView *chk = [NSImageView
+                    imageViewWithImage:[[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill"
+                                                  accessibilityDescription:nil]
+                                           imageWithSymbolConfiguration:cCfg]];
+                chk.frame = NSMakeRect(rx - 16, 13, 16, 16);
+                chk.contentTintColor = arAccentBlue();
+                [r addSubview:chk];
+                rx -= 22;
+            }
+            if (timeStr.length) {
+                NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rx - 80, 12, 80, 16), 11.5, NO);
+                tLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+                tLbl.textColor = NSColor.tertiaryLabelColor;
+                tLbl.alignment = NSTextAlignmentRight;
+            }
         }
 
+        // Structured inline metadata chips (monospace ID + tinted branch + project path)
+        CGFloat mx = 15;
+        CGFloat chipY = 36;
         NSString *sid = item[@"id"] ?: @"";
         NSString *shortID = [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
-        NSString *rawProj = item[@"project"] ?: @"";
-        NSMutableArray *subParts = [NSMutableArray array];
-        if (shortID.length)
-            [subParts addObject:shortID];
-        if (hosted) {
-            NSString *provTag = provider.length ? [NSString stringWithFormat:@"T3 · %@", provider] : @"T3 Code";
-            [subParts addObject:provTag];
+        if (shortID.length) {
+            CGFloat idW = ceil([shortID sizeWithAttributes:@{NSFontAttributeName : monoChipFont}].width) + 12;
+            ARPillView *idChip =
+                pillBadge(r, shortID, NSMakeRect(mx, chipY, idW, 19), NSColor.secondaryLabelColor,
+                          arSubtleSurface());
+            idChip.font = monoChipFont;
+            idChip.radius = 5.5;
+            idChip.borderColor = arCardBorder();
+            mx += idW + 6;
+        }
+        if (branch.length && mx < rowW - 140) {
+            CGFloat bw = MIN(154, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 27);
+            NSColor *bTint = [NSColor colorWithRed:0.388 green:0.400 blue:0.945 alpha:1.0];
+            ARPillView *bChip = pillBadge(r, branch, NSMakeRect(mx, chipY, bw, 19), bTint,
+                                          [bTint colorWithAlphaComponent:0.10]);
+            bChip.symbolName = @"arrow.triangle.branch";
+            bChip.font = tagChipFont;
+            bChip.radius = 5.5;
+            bChip.borderColor = [bTint colorWithAlphaComponent:0.20];
+            mx += bw + 6;
+        }
+        if (hosted && mx < rowW - 120) {
+            NSString *provTag = provider.length ? [NSString stringWithFormat:@"T3 · %@", provider] : @"T3";
             if ([item[@"settled"] boolValue])
-                [subParts addObject:L(@"已结束", @"Settled")];
+                provTag = [provTag stringByAppendingString:L(@" · 已结束", @" · Settled")];
+            CGFloat pw = MIN(150, ceil([provTag sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 14);
+            ARPillView *pChip = pillBadge(r, provTag, NSMakeRect(mx, chipY, pw, 19),
+                                          arAccentBlue(), [arAccentBlue() colorWithAlphaComponent:0.10]);
+            pChip.font = tagChipFont;
+            pChip.radius = 5.5;
+            mx += pw + 6;
         }
-        if (branch.length)
-            [subParts addObject:[NSString stringWithFormat:@"git:%@", branch]];
-        if ([route isEqual:@"agy"]) {
-            [subParts addObject:L(@"独立 agy · 发送前选目录", @"Standalone agy")];
-        } else if (rawProj.length) {
-            [subParts addObject:[rawProj stringByAbbreviatingWithTildeInPath]];
+        NSString *rawProj = item[@"project"] ?: @"";
+        NSString *tail = [route isEqual:@"agy"]
+                             ? L(@"独立 agy · 发送前选目录", @"Standalone agy")
+                             : (rawProj.length ? [rawProj stringByAbbreviatingWithTildeInPath] : @"");
+        if (tail.length && mx < rowW - 36) {
+            NSTextField *projLbl = caption(r, tail, NSMakeRect(mx + 2, chipY + 1, rowW - mx - 18, 17),
+                                           11.5, NO);
+            projLbl.textColor = NSColor.secondaryLabelColor;
         }
-        caption(r, [subParts componentsJoinedByString:@" · "], NSMakeRect(14, 34, rowW - 28, 17),
-                11.5, NO);
         r.toolTip = text;
         n++;
     }
-    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 68));
+    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 74 + 6));
     if (!self.chosen)
         [self updateSessionNoticeWithMatchCount:n];
     if (!n)
@@ -670,17 +748,19 @@
     CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
     v.subviews = @[];
 
-    control(v, L(@"← 返回", @"← Back"), NSMakeRect(pad, 20, 76, 28), self,
-            @selector(backToHistoryList:));
+    actionBtn(v, L(@"返回", @"Back"), NSMakeRect(pad, 30, 74, 30), self,
+              @selector(backToHistoryList:), ARBtnSecondary, @"chevron.left");
     NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
-    caption(v, title, NSMakeRect(pad + 86, 20, W - pad * 2 - 200, 28), 19, YES);
+    NSTextField *dtTitle =
+        caption(v, title, NSMakeRect(pad + 86, 26, W - pad * 2 - 220, 26), 19, YES);
+    dtTitle.font = [NSFont systemFontOfSize:19 weight:NSFontWeightBold];
 
-    NSButton *cpBtn = control(v, L(@"复制全部 MD", @"Copy All MD"),
-                              NSMakeRect(W - pad - 108, 20, 108, 28), self,
-                              @selector(copyHistoryRow:));
+    ARActionButton *cpBtn =
+        actionBtn(v, L(@"复制全部 MD", @"Copy All MD"),
+                  NSMakeRect(W - pad - 122, 30, 122, 30), self, @selector(copyHistoryRow:),
+                  ARBtnPrimary, @"doc.on.doc");
     cpBtn.tag = idx;
     cpBtn.identifier = @"copyBtn";
-    cpBtn.bezelColor = NSColor.controlAccentColor;
 
     NSMutableArray *meta = [NSMutableArray array];
     if ([item[@"agent"] length])
@@ -696,13 +776,13 @@
     NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
     if (tStr.length)
         [meta addObject:tStr];
-    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad, 54, W - pad * 2, 18), 12.5,
-            NO);
+    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad + 86, 53, W - pad * 2 - 210, 17),
+            12, NO);
 
     CGFloat listH = MAX(160, H - 96);
-    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 82, W - pad * 2, listH));
+    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 84, W - pad * 2, listH));
     NSView *doc = scroll.documentView;
-    CGFloat cardW = W - pad * 2 - 6;
+    CGFloat cardW = W - pad * 2;
     CGFloat y = 4;
 
     NSArray *entries = [item[@"entries"] isKindOfClass:NSArray.class] ? item[@"entries"] : @[];
@@ -902,7 +982,7 @@
     CGFloat listH = MAX(140, H - 108);
     NSScrollView *list = scroller(v, NSMakeRect(pad, 88, W - pad * 2, listH));
     NSView *doc = list.documentView;
-    CGFloat rowW = W - pad * 2 - 4;
+    CGFloat rowW = W - pad * 2;
     NSInteger n = 0;
     for (NSDictionary *item in self.historyItems) {
         ARRow *r = choiceRow(doc, NSMakeRect(0, n * 82, rowW, 74), self,
@@ -1147,17 +1227,17 @@
             NSMakeRect(pad + 4, y, 360, 16), 11, YES)
         .textColor = NSColor.tertiaryLabelColor;
     y += 22;
-    ARCardView *hkCard = cardBox(body, NSMakeRect(pad, y, bw, 92));
+    ARCardView *hkCard = cardBox(body, NSMakeRect(pad, y, bw, 89));
     uint32_t codeA = kVK_ANSI_A, modsA = optionKey | shiftKey;
     uint32_t codeR = kVK_ANSI_R, modsR = optionKey | shiftKey;
     arLoadHotkey(ARHotkeyAnnotateKey, kVK_ANSI_A, optionKey | shiftKey, &codeA, &modsA);
     arLoadHotkey(ARHotkeyRecordKey, kVK_ANSI_R, optionKey | shiftKey, &codeR, &modsR);
 
     __weak Desk *weakSelf = self;
-    caption(hkCard, L(@"点选 / 框选", @"Annotate"), NSMakeRect(ip, 17, 92, 19), 13, NO).textColor =
+    caption(hkCard, L(@"点选 / 框选", @"Annotate"), NSMakeRect(ip, 15, 86, 19), 13, NO).textColor =
         NSColor.labelColor;
     ARHotkeyRecorderButton *recA =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 92, 12, 112, 28)];
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 84, 11, 90, 28)];
     recA.currentKeyCode = codeA;
     recA.currentMods = modsA;
     [recA refreshTitle];
@@ -1172,10 +1252,10 @@
     };
     [hkCard addSubview:recA];
 
-    caption(hkCard, L(@"选区录屏", @"Record"), NSMakeRect(ip + 224, 17, 74, 19), 13, NO).textColor =
+    caption(hkCard, L(@"选区录屏", @"Record"), NSMakeRect(ip + 194, 15, 68, 19), 13, NO).textColor =
         NSColor.labelColor;
     ARHotkeyRecorderButton *recR =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 296, 12, 112, 28)];
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 260, 11, 90, 28)];
     recR.currentKeyCode = codeR;
     recR.currentMods = modsR;
     [recR refreshTitle];
@@ -1185,14 +1265,14 @@
       [weakSelf refreshPermissionMenu];
     };
     [hkCard addSubview:recR];
-    actionBtn(hkCard, L(@"恢复默认", @"Reset"), NSMakeRect(bw - ip - 86, 12, 86, 28), self,
-              @selector(resetHotkeys:), ARBtnSubtle, nil);
-    hairline(hkCard, ip, 52, bw - ip * 2);
+    actionBtn(hkCard, L(@"恢复默认", @"Reset"), NSMakeRect(bw - ip - 102, 11, 102, 28), self,
+              @selector(resetHotkeys:), ARBtnSecondary, @"arrow.counterclockwise");
+    hairline(hkCard, ip, 49, bw - ip * 2);
     caption(hkCard,
             L(@"框选时按 Tab / ↑ 或滚轮扩大到父容器 · Space 选整窗 · C 复制取色 · Esc 取消",
               @"Capture: Tab / ↑ / scroll expands parent · Space snaps window · C copies #HEX · Esc cancels"),
-            NSMakeRect(ip, 62, bw - ip * 2, 18), 11.5, NO);
-    y += 92 + 18;
+            NSMakeRect(ip, 60, bw - ip * 2, 18), 11.5, NO);
+    y += 89 + 18;
 
     // Card 4: Language & Startup
     caption(body, L(@"语言与启动", @"LANGUAGE & STARTUP"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)

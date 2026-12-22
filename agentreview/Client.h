@@ -82,38 +82,59 @@ static NSColor *arDynamicColor(NSColor *light, NSColor *dark) {
                   }];
 }
 static NSColor *arCanvasBg(void) {
-    return arDynamicColor([NSColor colorWithRed:0.957 green:0.961 blue:0.973 alpha:1.0],
-                          [NSColor colorWithRed:0.086 green:0.090 blue:0.106 alpha:1.0]);
+    return arDynamicColor([NSColor colorWithRed:0.961 green:0.965 blue:0.976 alpha:1.0],
+                          [NSColor colorWithRed:0.082 green:0.086 blue:0.102 alpha:1.0]);
 }
 static NSColor *arCardBg(void) {
     return arDynamicColor([NSColor colorWithWhite:1.0 alpha:1.0],
-                          [NSColor colorWithRed:0.133 green:0.141 blue:0.165 alpha:1.0]);
+                          [NSColor colorWithRed:0.129 green:0.137 blue:0.161 alpha:1.0]);
 }
 static NSColor *arCardBorder(void) {
-    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.085],
-                          [NSColor colorWithWhite:1.0 alpha:0.095]);
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.09],
+                          [NSColor colorWithWhite:1.0 alpha:0.10]);
+}
+static NSColor *arCardBorderHover(void) {
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.16],
+                          [NSColor colorWithWhite:1.0 alpha:0.18]);
 }
 static NSColor *arHairlineColor(void) {
-    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.065],
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.065],
                           [NSColor colorWithWhite:1.0 alpha:0.075]);
 }
 static NSColor *arSubtleSurface(void) {
-    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.045],
-                          [NSColor colorWithWhite:1.0 alpha:0.070]);
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.042],
+                          [NSColor colorWithWhite:1.0 alpha:0.068]);
 }
 static NSColor *arHoverSurface(void) {
-    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.085],
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.075],
+                          [NSColor colorWithWhite:1.0 alpha:0.11]);
+}
+static NSColor *arSidebarActiveBg(void) {
+    return arDynamicColor([NSColor colorWithWhite:1.0 alpha:0.86],
                           [NSColor colorWithWhite:1.0 alpha:0.115]);
 }
+static NSColor *arSidebarActiveBorder(void) {
+    return arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.095],
+                          [NSColor colorWithWhite:1.0 alpha:0.14]);
+}
 static NSColor *arStageBg(void) {
-    return arDynamicColor([NSColor colorWithRed:0.918 green:0.925 blue:0.945 alpha:1.0],
-                          [NSColor colorWithRed:0.067 green:0.071 blue:0.086 alpha:1.0]);
+    return arDynamicColor([NSColor colorWithRed:0.922 green:0.929 blue:0.949 alpha:1.0],
+                          [NSColor colorWithRed:0.063 green:0.067 blue:0.082 alpha:1.0]);
 }
 static NSColor *arAccentBlue(void) {
     return [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
 }
+static NSColor *arAccentBlueTop(void) {
+    return [NSColor colorWithRed:0.220 green:0.467 blue:0.976 alpha:1.0];
+}
+static NSColor *arAccentBlueBottom(void) {
+    return [NSColor colorWithRed:0.114 green:0.329 blue:0.863 alpha:1.0];
+}
+static NSColor *arAccentBlueHoverTop(void) {
+    return [NSColor colorWithRed:0.165 green:0.412 blue:0.937 alpha:1.0];
+}
 static NSColor *arAccentBlueHover(void) {
-    return [NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0];
+    return [NSColor colorWithRed:0.094 green:0.278 blue:0.792 alpha:1.0];
 }
 static NSColor *arAgentTint(NSString *key) {
     if ([key isEqual:@"t3"])
@@ -153,15 +174,36 @@ static NSColor *arAgentTint(NSString *key) {
     return self;
 }
 - (void)drawRect:(NSRect)dirty {
-    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect b = NSInsetRect(self.bounds, 1.0, 1.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b
                                                          xRadius:self.cornerRadius
                                                          yRadius:self.cornerRadius];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowBlurRadius = dark ? 4.0 : 5.0;
+    sh.shadowOffset = NSMakeSize(0, dark ? -1.0 : -1.2);
+    sh.shadowColor = dark ? [NSColor colorWithWhite:0 alpha:0.28]
+                          : [NSColor colorWithRed:0.05 green:0.08 blue:0.18 alpha:0.055];
+    [sh set];
     [arCardBg() setFill];
     [path fill];
+    [NSGraphicsContext restoreGraphicsState];
+
     [arCardBorder() setStroke];
     path.lineWidth = 1.0;
     [path stroke];
+
+    // Subtle top specular inner rim (tactile macOS Craft depth)
+    [NSGraphicsContext saveGraphicsState];
+    [path addClip];
+    NSBezierPath *rim = [NSBezierPath bezierPath];
+    [rim moveToPoint:NSMakePoint(b.origin.x + self.cornerRadius * 0.6, b.origin.y + 0.75)];
+    [rim lineToPoint:NSMakePoint(NSMaxX(b) - self.cornerRadius * 0.6, b.origin.y + 0.75)];
+    rim.lineWidth = 1.0;
+    [[NSColor colorWithWhite:1.0 alpha:dark ? 0.08 : 0.85] setStroke];
+    [rim stroke];
+    [NSGraphicsContext restoreGraphicsState];
 }
 @end
 
@@ -169,37 +211,55 @@ static NSColor *arAgentTint(NSString *key) {
 @property(copy) NSString *symbolName;
 @property(strong) NSColor *tintColor;
 @property CGFloat cornerRadius;
+@property BOOL brandStyle;
 @end
 @implementation ARBadgeIcon
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _cornerRadius = 6.5;
+        _cornerRadius = 7.0;
     }
     return self;
 }
 - (void)drawRect:(NSRect)dirty {
     NSColor *tint = self.tintColor ?: arAccentBlue();
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds
+    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b
                                                        xRadius:self.cornerRadius
                                                        yRadius:self.cornerRadius];
-    [[tint colorWithAlphaComponent:0.14] setFill];
-    [bg fill];
-    [[tint colorWithAlphaComponent:0.24] setStroke];
-    bg.lineWidth = 0.75;
-    [bg stroke];
+    NSColor *glyphColor = tint;
+    if (self.brandStyle) {
+        // Rich sapphire-to-indigo squircle emblem matching the macOS App Icon
+        NSGradient *grad = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithRed:0.231 green:0.510 blue:0.980 alpha:1.0]
+                      endingColor:[NSColor colorWithRed:0.294 green:0.267 blue:0.882 alpha:1.0]];
+        [grad drawInBezierPath:bg angle:self.isFlipped ? 90.0 : -90.0];
+        [[NSColor colorWithWhite:1.0 alpha:0.26] setStroke];
+        bg.lineWidth = 0.85;
+        [bg stroke];
+        glyphColor = NSColor.whiteColor;
+    } else {
+        NSGradient *wash = [[NSGradient alloc]
+            initWithStartingColor:[tint colorWithAlphaComponent:0.17]
+                      endingColor:[tint colorWithAlphaComponent:0.09]];
+        [wash drawInBezierPath:bg angle:self.isFlipped ? 90.0 : -90.0];
+        [[tint colorWithAlphaComponent:0.22] setStroke];
+        bg.lineWidth = 0.75;
+        [bg stroke];
+    }
     if (!self.symbolName.length)
         return;
     NSImageSymbolConfiguration *cfg =
         [NSImageSymbolConfiguration configurationWithPointSize:MAX(11, self.bounds.size.height * 0.50)
-                                                        weight:NSFontWeightMedium];
+                                                        weight:self.brandStyle ? NSFontWeightSemibold
+                                                                               : NSFontWeightMedium];
     NSImage *img = [[NSImage imageWithSystemSymbolName:self.symbolName accessibilityDescription:nil]
         imageWithSymbolConfiguration:cfg];
     if (!img)
         return;
     NSImage *tinted = [img copy];
     [tinted lockFocus];
-    [tint set];
+    [glyphColor set];
     NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height),
                              NSCompositingOperationSourceAtop);
     [tinted unlockFocus];
@@ -265,19 +325,29 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
     [self setNeedsDisplay:YES];
 }
 - (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
     CGFloat alpha = self.enabled ? 1.0 : 0.42;
-    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSRect b = NSInsetRect(self.bounds, 0.75, 1.0);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b
                                                          xRadius:self.cornerRadius
                                                          yRadius:self.cornerRadius];
     NSColor *fill = nil;
+    NSGradient *grad = nil;
     NSColor *stroke = nil;
     NSColor *fg = NSColor.labelColor;
+    BOOL drawTopSheen = NO;
+    BOOL drawElevation = NO;
 
     if (self.btnStyle == ARBtnPrimary) {
-        fill = (self.hovered || self.highlighted) ? arAccentBlueHover() : arAccentBlue();
-        stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
+        grad = [[NSGradient alloc]
+            initWithStartingColor:(self.hovered || self.highlighted) ? arAccentBlueHoverTop()
+                                                                     : arAccentBlueTop()
+                      endingColor:(self.hovered || self.highlighted) ? arAccentBlueHover()
+                                                                     : arAccentBlueBottom()];
+        stroke = [NSColor colorWithRed:0.06 green:0.20 blue:0.65 alpha:0.45];
         fg = NSColor.whiteColor;
+        drawTopSheen = YES;
+        drawElevation = YES;
     } else if (self.btnStyle == ARBtnTint) {
         fill = (self.hovered || self.highlighted)
                    ? [arAccentBlue() colorWithAlphaComponent:0.17]
@@ -286,14 +356,14 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         fg = arAccentBlue();
     } else if (self.btnStyle == ARBtnDanger) {
         fill = (self.hovered || self.highlighted)
-                   ? [NSColor.systemRedColor colorWithAlphaComponent:0.20]
-                   : [NSColor.systemRedColor colorWithAlphaComponent:0.11];
-        stroke = [NSColor.systemRedColor colorWithAlphaComponent:0.28];
+                   ? [NSColor.systemRedColor colorWithAlphaComponent:0.19]
+                   : [NSColor.systemRedColor colorWithAlphaComponent:0.10];
+        stroke = [NSColor.systemRedColor colorWithAlphaComponent:0.26];
         fg = NSColor.systemRedColor;
     } else if (self.btnStyle == ARBtnGhost) {
         if (self.activeState) {
-            fill = [arAccentBlue() colorWithAlphaComponent:0.11];
-            stroke = [arAccentBlue() colorWithAlphaComponent:0.30];
+            fill = [arAccentBlue() colorWithAlphaComponent:0.12];
+            stroke = [arAccentBlue() colorWithAlphaComponent:0.32];
             fg = arAccentBlue();
         } else {
             fill = (self.hovered || self.highlighted) ? arHoverSurface() : nil;
@@ -309,20 +379,65 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
             fg = arAccentBlue();
         } else {
             fill = (self.hovered || self.highlighted) ? arHoverSurface() : arSubtleSurface();
-            stroke = nil;
+            stroke = [arCardBorder() colorWithAlphaComponent:dark ? 0.08 : 0.065];
             fg = NSColor.labelColor;
         }
     } else {
-        fill = (self.hovered || self.highlighted) ? arHoverSurface() : arCardBg();
-        stroke = arCardBorder();
+        if (self.hovered || self.highlighted) {
+            fill = arHoverSurface();
+        } else {
+            grad = [[NSGradient alloc]
+                initWithStartingColor:dark ? [NSColor colorWithRed:0.165 green:0.173 blue:0.200 alpha:1.0]
+                                           : [NSColor colorWithWhite:1.0 alpha:1.0]
+                          endingColor:dark ? [NSColor colorWithRed:0.137 green:0.145 blue:0.169 alpha:1.0]
+                                           : [NSColor colorWithRed:0.968 green:0.973 blue:0.984 alpha:1.0]];
+        }
+        stroke = (self.hovered || self.highlighted) ? arCardBorderHover() : arCardBorder();
         fg = NSColor.labelColor;
+        drawElevation = !self.highlighted;
     }
 
     [NSGraphicsContext saveGraphicsState];
     CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
-    if (fill) {
-        [fill setFill];
-        [path fill];
+    if (drawElevation && self.enabled) {
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *sh = [NSShadow new];
+        if (self.btnStyle == ARBtnPrimary) {
+            sh.shadowBlurRadius = 5.0;
+            sh.shadowOffset = NSMakeSize(0, -1.5);
+            sh.shadowColor = [arAccentBlue() colorWithAlphaComponent:dark ? 0.36 : 0.26];
+        } else {
+            sh.shadowBlurRadius = 2.0;
+            sh.shadowOffset = NSMakeSize(0, -0.75);
+            sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.24 : 0.055];
+        }
+        [sh set];
+        if (grad)
+            [grad drawInBezierPath:path angle:self.isFlipped ? 90.0 : -90.0];
+        else if (fill) {
+            [fill setFill];
+            [path fill];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+    } else {
+        if (grad)
+            [grad drawInBezierPath:path angle:self.isFlipped ? 90.0 : -90.0];
+        else if (fill) {
+            [fill setFill];
+            [path fill];
+        }
+    }
+    if (drawTopSheen) {
+        [NSGraphicsContext saveGraphicsState];
+        [path addClip];
+        NSBezierPath *sheen = [NSBezierPath bezierPath];
+        CGFloat sy = self.isFlipped ? (b.origin.y + 0.75) : (NSMaxY(b) - 0.75);
+        [sheen moveToPoint:NSMakePoint(b.origin.x + self.cornerRadius * 0.5, sy)];
+        [sheen lineToPoint:NSMakePoint(NSMaxX(b) - self.cornerRadius * 0.5, sy)];
+        sheen.lineWidth = 1.0;
+        [[NSColor colorWithWhite:1.0 alpha:0.26] setStroke];
+        [sheen stroke];
+        [NSGraphicsContext restoreGraphicsState];
     }
     if (stroke) {
         [stroke setStroke];
@@ -439,6 +554,7 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 @end
 
 @interface ARClientWindow : NSWindow
+@property(copy) void (^onFocusSearch)(void);
 @end
 @implementation ARClientWindow
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
@@ -447,6 +563,10 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
     if (mods == NSEventModifierFlagCommand) {
         if ([key isEqual:@"w"]) {
             [self performClose:nil];
+            return YES;
+        }
+        if ([key isEqual:@"f"] && self.onFocusSearch) {
+            self.onFocusSearch();
             return YES;
         }
         NSString *action = @{
@@ -463,6 +583,110 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
             return YES;
     }
     return [super performKeyEquivalent:event];
+}
+@end
+
+// Bespoke Craft search bar matching the rounded card system with leading icon, ⌘F hint & clear button.
+@interface ARSearchBar : ARStack
+@property(strong) NSTextField *field;
+@property(strong) NSView *shortcutHint;
+@property(strong) NSButton *clearBtn;
+@property BOOL focused;
+@end
+@implementation ARSearchBar
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        CGFloat w = frame.size.width, h = frame.size.height;
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium];
+        NSImage *mag = [[NSImage imageWithSystemSymbolName:@"magnifyingglass"
+                                  accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(11, floor((h - 16) * 0.5), 16, 16)];
+        icon.image = mag;
+        icon.contentTintColor = NSColor.tertiaryLabelColor;
+        [self addSubview:icon];
+
+        _field = [[NSTextField alloc] initWithFrame:NSMakeRect(32, floor((h - 19) * 0.5) + 0.5, w - 72, 19)];
+        _field.bordered = NO;
+        _field.drawsBackground = NO;
+        _field.focusRingType = NSFocusRingTypeNone;
+        _field.font = [NSFont systemFontOfSize:13];
+        _field.textColor = NSColor.labelColor;
+        _field.lineBreakMode = NSLineBreakByTruncatingTail;
+        _field.usesSingleLineMode = YES;
+        [self addSubview:_field];
+
+        NSTextField *hint = [NSTextField labelWithString:@"⌘F"];
+        hint.frame = NSMakeRect(w - 34, floor((h - 18) * 0.5), 25, 18);
+        hint.alignment = NSTextAlignmentCenter;
+        hint.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+        hint.textColor = NSColor.tertiaryLabelColor;
+        hint.wantsLayer = YES;
+        hint.layer.cornerRadius = 4.5;
+        hint.layer.backgroundColor = arSubtleSurface().CGColor;
+        hint.layer.borderWidth = 0.75;
+        hint.layer.borderColor = arCardBorder().CGColor;
+        [self addSubview:hint];
+        _shortcutHint = hint;
+
+        NSImage *clr = [[NSImage imageWithSystemSymbolName:@"xmark.circle.fill"
+                                  accessibilityDescription:nil]
+            imageWithSymbolConfiguration:[NSImageSymbolConfiguration
+                                             configurationWithPointSize:12.5
+                                                                 weight:NSFontWeightRegular]];
+        _clearBtn = [[NSButton alloc] initWithFrame:NSMakeRect(w - 28, floor((h - 18) * 0.5), 18, 18)];
+        _clearBtn.bordered = NO;
+        _clearBtn.title = @"";
+        _clearBtn.image = clr;
+        _clearBtn.contentTintColor = NSColor.tertiaryLabelColor;
+        _clearBtn.target = self;
+        _clearBtn.action = @selector(clearText:);
+        _clearBtn.hidden = YES;
+        [self addSubview:_clearBtn];
+    }
+    return self;
+}
+- (void)clearText:(id)sender {
+    self.field.stringValue = @"";
+    [self syncAccessories];
+    if ([self.field.delegate respondsToSelector:@selector(controlTextDidChange:)]) {
+        [(id<NSControlTextEditingDelegate>)self.field.delegate
+            controlTextDidChange:[NSNotification
+                                     notificationWithName:NSControlTextDidChangeNotification
+                                                   object:self.field]];
+    }
+    [self.window makeFirstResponder:self.field];
+}
+- (void)syncAccessories {
+    BOOL hasText = self.field.stringValue.length > 0;
+    self.clearBtn.hidden = !hasText;
+    self.shortcutHint.hidden = hasText;
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self.field];
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect b = NSInsetRect(self.bounds, 0.75, 1.0);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:9.5 yRadius:9.5];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowBlurRadius = 3.0;
+    sh.shadowOffset = NSMakeSize(0, -1.0);
+    sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.22 : 0.04];
+    [sh set];
+    [arCardBg() setFill];
+    [path fill];
+    [NSGraphicsContext restoreGraphicsState];
+    if (self.focused) {
+        [[arAccentBlue() colorWithAlphaComponent:0.55] setStroke];
+        path.lineWidth = 1.5;
+    } else {
+        [arCardBorder() setStroke];
+        path.lineWidth = 1.0;
+    }
+    [path stroke];
 }
 @end
 
@@ -510,34 +734,65 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
     self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {
-    CGFloat radius = self.cardStyle ? 10.5 : 9.0;
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    CGFloat radius = self.cardStyle ? 11.0 : 9.0;
+    NSRect b = self.cardStyle ? NSInsetRect(self.bounds, 1.0, 1.5) : NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b
                                                          xRadius:radius
                                                          yRadius:radius];
-    if (self.selectedRow) {
-        if (self.cardStyle) {
-            [arCardBg() setFill];
-            [path fill];
-        }
-        [[arAccentBlue() colorWithAlphaComponent:0.10] setFill];
-        [path fill];
-        [[arAccentBlue() colorWithAlphaComponent:0.42] setStroke];
-        path.lineWidth = 1.0;
-        [path stroke];
-        // Crisp 3pt left accent bar (Linear / Things 3 signature detail)
-        CGFloat insetY = self.cardStyle ? 12.0 : 8.0;
-        NSRect bar = NSMakeRect(3.5, insetY, 3.0, MAX(8, self.bounds.size.height - insetY * 2));
-        [arAccentBlue() setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.5 yRadius:1.5] fill];
-    } else if (self.cardStyle) {
+    if (self.cardStyle) {
+        // Elevated session / history card with ambient depth & crisp focus ring when selected
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *sh = [NSShadow new];
+        sh.shadowBlurRadius = self.selectedRow ? 7.0 : (self.hover ? 6.0 : 4.0);
+        sh.shadowOffset = NSMakeSize(0, self.selectedRow ? -1.5 : -1.0);
+        sh.shadowColor = self.selectedRow
+                             ? [arAccentBlue() colorWithAlphaComponent:dark ? 0.24 : 0.14]
+                             : [NSColor colorWithRed:0.05 green:0.08 blue:0.18
+                                               alpha:dark ? 0.26 : (self.hover ? 0.075 : 0.048)];
+        [sh set];
         [arCardBg() setFill];
         [path fill];
-        if (self.hover || self.highlighted) {
-            [arSubtleSurface() setFill];
+        [NSGraphicsContext restoreGraphicsState];
+
+        if (self.selectedRow) {
+            [[arAccentBlue() colorWithAlphaComponent:dark ? 0.14 : 0.055] setFill];
             [path fill];
+            [[arAccentBlue() colorWithAlphaComponent:dark ? 0.65 : 0.58] setStroke];
+            path.lineWidth = 1.5;
+            [path stroke];
+        } else {
+            if (self.hover || self.highlighted) {
+                [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.03 : 0.015] setFill];
+                [path fill];
+            }
+            [(self.hover ? arCardBorderHover() : arCardBorder()) setStroke];
+            path.lineWidth = 1.0;
+            [path stroke];
+            // Top micro specular sheen
+            [NSGraphicsContext saveGraphicsState];
+            [path addClip];
+            NSBezierPath *rim = [NSBezierPath bezierPath];
+            [rim moveToPoint:NSMakePoint(b.origin.x + 8, b.origin.y + 0.75)];
+            [rim lineToPoint:NSMakePoint(NSMaxX(b) - 8, b.origin.y + 0.75)];
+            rim.lineWidth = 1.0;
+            [[NSColor colorWithWhite:1.0 alpha:dark ? 0.08 : 0.88] setStroke];
+            [rim stroke];
+            [NSGraphicsContext restoreGraphicsState];
         }
-        [arCardBorder() setStroke];
-        path.lineWidth = 1.0;
+    } else if (self.selectedRow) {
+        // Calm, native macOS Craft floating frosted pill in the translucent sidebar
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *sh = [NSShadow new];
+        sh.shadowBlurRadius = 4.0;
+        sh.shadowOffset = NSMakeSize(0, -1.0);
+        sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.28 : 0.065];
+        [sh set];
+        [arSidebarActiveBg() setFill];
+        [path fill];
+        [NSGraphicsContext restoreGraphicsState];
+        [arSidebarActiveBorder() setStroke];
+        path.lineWidth = 0.85;
         [path stroke];
     } else if (self.hover || self.highlighted) {
         [arHoverSurface() setFill];
@@ -930,9 +1185,10 @@ static NSImage *cropImageProportional(NSImage *srcImg, NSRect normRect) {
     return out;
 }
 
-// Appearance-aware rounded pill / keycap with true vertical text centering.
+// Appearance-aware rounded pill / keycap with optional leading SF Symbol and true centering.
 @interface ARPillView : NSView
 @property(copy) NSString *text;
+@property(copy) NSString *symbolName;
 @property(strong) NSFont *font;
 @property(strong) NSColor *fgColor;
 @property(strong) NSColor *bgColor;
@@ -952,20 +1208,57 @@ static NSImage *cropImageProportional(NSImage *srcImg, NSRect normRect) {
         [self.borderColor setStroke];
         [path stroke];
     }
-    if (!self.text.length)
+    if (!self.text.length && !self.symbolName.length)
         return;
+    NSColor *fg = self.fgColor ?: NSColor.labelColor;
+    NSFont *font = self.font ?: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    NSImage *iconImg = nil;
+    if (self.symbolName.length) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:MAX(9.0, font.pointSize - 0.5)
+                                                            weight:NSFontWeightMedium];
+        NSImage *raw = [[NSImage imageWithSystemSymbolName:self.symbolName
+                                  accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+        if (raw) {
+            iconImg = [raw copy];
+            [iconImg lockFocus];
+            [fg set];
+            NSRectFillUsingOperation(NSMakeRect(0, 0, iconImg.size.width, iconImg.size.height),
+                                     NSCompositingOperationSourceAtop);
+            [iconImg unlockFocus];
+        }
+    }
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-    ps.alignment = NSTextAlignmentCenter;
+    ps.alignment = iconImg ? NSTextAlignmentLeft : NSTextAlignmentCenter;
     ps.lineBreakMode = NSLineBreakByTruncatingTail;
     NSDictionary *attrs = @{
-        NSFontAttributeName : self.font ?: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName : self.fgColor ?: NSColor.labelColor,
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName : fg,
         NSParagraphStyleAttributeName : ps,
     };
-    NSSize sz = [self.text sizeWithAttributes:attrs];
+    NSSize sz = self.text.length ? [self.text sizeWithAttributes:attrs] : NSZeroSize;
     CGFloat y = floor((self.bounds.size.height - sz.height) * 0.5);
-    [self.text drawInRect:NSMakeRect(6, y, MAX(4, self.bounds.size.width - 12), ceil(sz.height))
-           withAttributes:attrs];
+    if (iconImg) {
+        CGFloat gap = self.text.length ? 3.5 : 0.0;
+        CGFloat availW = MAX(4, self.bounds.size.width - 12);
+        CGFloat textW = MIN(ceil(sz.width), MAX(4, availW - iconImg.size.width - gap));
+        CGFloat totalW = iconImg.size.width + gap + textW;
+        CGFloat x = MAX(6.0, floor((self.bounds.size.width - totalW) * 0.5));
+        CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
+        [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
+                   fromRect:NSZeroRect
+                  operation:NSCompositingOperationSourceOver
+                   fraction:1.0
+             respectFlipped:YES
+                      hints:nil];
+        if (self.text.length) {
+            [self.text drawInRect:NSMakeRect(x + iconImg.size.width + gap, y, textW, ceil(sz.height))
+                   withAttributes:attrs];
+        }
+    } else {
+        [self.text drawInRect:NSMakeRect(6, y, MAX(4, self.bounds.size.width - 12), ceil(sz.height))
+               withAttributes:attrs];
+    }
 }
 @end
 
@@ -1069,6 +1362,7 @@ static NSScrollView *scroller(NSView *parent, NSRect frame) {
     scroll.drawsBackground = NO;
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
     scroll.documentView =
         [[ARStack alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
     [parent addSubview:scroll];
@@ -1223,8 +1517,9 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
     [self setNeedsDisplay:YES];
 }
 - (void)drawRect:(NSRect)dirty {
-    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:7 yRadius:7];
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect b = NSInsetRect(self.bounds, 0.75, 1.0);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:7.5 yRadius:7.5];
     if (self.recordingHotkey) {
         [[arAccentBlue() colorWithAlphaComponent:0.12] setFill];
         [path fill];
@@ -1232,8 +1527,16 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
         path.lineWidth = 1.5;
         [path stroke];
     } else {
+        // Tactile Magic Keyboard keycap surface
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *sh = [NSShadow new];
+        sh.shadowBlurRadius = 1.5;
+        sh.shadowOffset = NSMakeSize(0, -0.75);
+        sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.28 : 0.065];
+        [sh set];
         [arSubtleSurface() setFill];
         [path fill];
+        [NSGraphicsContext restoreGraphicsState];
         [arCardBorder() setStroke];
         path.lineWidth = 1.0;
         [path stroke];
@@ -1243,9 +1546,13 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
                        ? [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium]
                        : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightSemibold];
     NSColor *fg = self.recordingHotkey ? arAccentBlue() : NSColor.labelColor;
-    NSDictionary *attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : fg};
+    NSDictionary *attrs = @{
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName : fg,
+        NSKernAttributeName : self.recordingHotkey ? @0.0 : @2.0,
+    };
     NSSize sz = [text sizeWithAttributes:attrs];
-    [text drawAtPoint:NSMakePoint(floor((self.bounds.size.width - sz.width) * 0.5),
+    [text drawAtPoint:NSMakePoint(floor((self.bounds.size.width - sz.width) * 0.5) + (self.recordingHotkey ? 0.0 : 1.0),
                                   floor((self.bounds.size.height - sz.height) * 0.5) - 0.5)
        withAttributes:attrs];
 }
