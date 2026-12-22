@@ -292,8 +292,8 @@ def test_resolve_active_project_for_t3_and_document(monkeypatch, tmp_path):
     assert loc["candidates"][0]["path"] == "src/App.tsx"
 
 
-def test_terminal_bridge_exact_match_tmux(monkeypatch, tmp_path):
-    """Live terminal bridge delivers only when both agent binary AND project cwd match."""
+def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
+    """Uniform two-stage TUI delivery works across tmux, Ghostty, WezTerm, Kitty, iTerm2 & Terminal.app."""
     from agentreview import terminal_bridge
 
     proj = tmp_path / "myproj"
@@ -301,31 +301,105 @@ def test_terminal_bridge_exact_match_tmux(monkeypatch, tmp_path):
     proj.mkdir()
     other.mkdir()
 
+    # Strict cmdline matching rejects false positives like `grep claude` or `tail -f claude.log`
+    assert terminal_bridge._match_agent_cmdline("claude", "claude --resume abc")
+    assert terminal_bridge._match_agent_cmdline("claude", "/opt/homebrew/bin/node /Users/me/.local/bin/claude")
+    assert terminal_bridge._match_agent_cmdline("codex", "/opt/homebrew/bin/codex")
+    assert not terminal_bridge._match_agent_cmdline("claude", "grep claude README.md")
+    assert not terminal_bridge._match_agent_cmdline("claude", "tail -f /tmp/claude.log")
+
     monkeypatch.delenv("AGENTREVIEW_NO_LIVE_TERMINAL", raising=False)
+    monkeypatch.setattr(terminal_bridge, "TUI_SUBMIT_DELAY_SEC", 0.0)
     monkeypatch.setattr(
         terminal_bridge,
         "_running_agent_ttys",
-        lambda agent, p: [{"pid": 4242, "tty": "/dev/ttys009", "cwd": str(proj)}]
-        if agent == "claude" and terminal_bridge._same_project(str(proj), p)
+        lambda agent, p, session_id=None: [{"pid": 4242, "tty": "/dev/ttys009", "cwd": str(proj)}]
+        if agent in ("claude", "codex") and terminal_bridge._same_project(str(proj), p)
         else [],
     )
-    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/tmux" if n == "tmux" else None)
 
-    sent_cmds: list[list[str]] = []
-
-    def fake_exec(cmd, **kw):
-        sent_cmds.append(cmd)
-        if "list-panes" in cmd:
-            return 0, "%7\t/dev/ttys009\t0\n"
-        return 0, ""
-
-    monkeypatch.setattr(terminal_bridge, "_exec_cmd", fake_exec)
-
-    # Unrelated project must NOT inject
+    # Unrelated project must NEVER inject
     assert terminal_bridge.deliver_live_terminal("claude", str(other), "hi") is None
-    assert not sent_cmds
 
-    # Exact (agent, project) match injects cleanly via tmux send-keys -l + Enter
+    # 1) tmux
+    sent: list[tuple[list[str], str | None]] = []
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/tmux" if n == "tmux" else None)
+    monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda _: False)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_exec_cmd",
+        lambda cmd, timeout=2.5, stdin_text=None: (
+            sent.append((cmd, stdin_text)) or (0, "%7\t/dev/ttys009\t0\n")
+            if "list-panes" in cmd
+            else (sent.append((cmd, stdin_text)) or (0, ""))
+        ),
+    )
     assert terminal_bridge.deliver_live_terminal("claude", str(proj), "fix button") == "tmux"
-    assert any("-l" in c and "fix button" in c for c in sent_cmds)
-    assert any("Enter" in c for c in sent_cmds)
+    assert any("-l" in c and "fix button" in c for c, _ in sent)
+    assert any("Enter" in c for c, _ in sent)
+
+    # 2) Ghostty 1.3+/1.4+ (native AppleScript input text + send key "enter")
+    sent.clear()
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda _: None)
+    monkeypatch.setattr(terminal_bridge.sys, "platform", "darwin")
+    monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "ghostty")
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_exec_cmd",
+        lambda cmd, timeout=2.5, stdin_text=None: sent.append((cmd, stdin_text)) or (0, "SENT\n"),
+    )
+    assert terminal_bridge.deliver_live_terminal("codex", str(proj), "fix padding") == "ghostty"
+    assert any('send key "enter"' in " ".join(c) and "fix padding" in c for c, _ in sent)
+
+    # 3) WezTerm (bracketed paste via stdin + discrete CR --no-paste)
+    sent.clear()
+    monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda _: False)
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/wezterm" if n == "wezterm" else None)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_exec_cmd",
+        lambda cmd, timeout=2.5, stdin_text=None: (
+            sent.append((cmd, stdin_text))
+            or (0, '[{"pane_id": 12, "tty_name": "/dev/ttys009"}]')
+            if "list" in cmd
+            else (sent.append((cmd, stdin_text)) or (0, ""))
+        ),
+    )
+    assert terminal_bridge.deliver_live_terminal("claude", str(proj), "adjust color") == "wezterm"
+    assert any(st == "adjust color" and "--pane-id" in c for c, st in sent)
+    assert any(st == "\r" and "--no-paste" in c for c, st in sent)
+
+    # 4) Kitty (two-stage send-text + discrete CR)
+    sent.clear()
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/kitty" if n == "kitty" else None)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_exec_cmd",
+        lambda cmd, timeout=2.5, stdin_text=None: (
+            sent.append((cmd, stdin_text))
+            or (0, '[{"tabs":[{"windows":[{"id":9,"foreground_processes":[{"pid":4242}]}]}]}]')
+            if "ls" in cmd
+            else (sent.append((cmd, stdin_text)) or (0, ""))
+        ),
+    )
+    assert terminal_bridge.deliver_live_terminal("claude", str(proj), "fix font") == "kitty"
+    assert any("fix font" in c for c, _ in sent)
+    assert any("\r" in c for c, _ in sent)
+
+    # 5) iTerm2 (write text without newline + discrete CR)
+    sent.clear()
+    monkeypatch.setattr(terminal_bridge.shutil, "which", lambda _: None)
+    monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "iTerm2")
+    monkeypatch.setattr(
+        terminal_bridge,
+        "_exec_cmd",
+        lambda cmd, timeout=2.5, stdin_text=None: sent.append((cmd, stdin_text)) or (0, "SENT\n"),
+    )
+    assert terminal_bridge.deliver_live_terminal("claude", str(proj), "fix alignment") == "iterm2"
+    assert any("without newline" in " ".join(c) and "fix alignment" in c for c, _ in sent)
+
+    # 6) Terminal.app (two-stage do script in tab)
+    sent.clear()
+    monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "Terminal")
+    assert terminal_bridge.deliver_live_terminal("codex", str(proj), "fix border") == "terminal"
+    assert any('do script "" in t' in " ".join(c) and "fix border" in c for c, _ in sent)

@@ -423,10 +423,12 @@ def launch_terminal(cfg, prompt):
         record_turn(cfg, session.get("session_id"))
         return "sent"
 
-    # Try safe exact-match in-place delivery into a running terminal (tmux / Kitty / iTerm2 / Terminal)
+    # Try safe exact-match in-place TUI delivery (tmux / Ghostty / WezTerm / Kitty / iTerm2 / Terminal)
     from . import terminal_bridge
 
-    if terminal_bridge.deliver_live_terminal(cfg["agent"], project, prompt):
+    if terminal_bridge.deliver_live_terminal(
+        cfg["agent"], project, prompt, session_id=session.get("session_id")
+    ):
         record_turn(cfg, session.get("session_id"))
         return "sent"
 

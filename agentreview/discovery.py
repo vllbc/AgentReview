@@ -80,10 +80,10 @@ def scan():
             mode = (
                 {
                     "t3": "原对话",
-                    "codex": "入队或续接",
-                    "claude": "终端续接",
-                    "gemini": "终端启动",
-                    "pi": "终端续接",
+                    "codex": "原终端直投 / 入队",
+                    "claude": "原终端直投 / 续接",
+                    "gemini": "原终端直投 / 启动",
+                    "pi": "原终端直投 / 续接",
                     "agy": "终端续接",
                 }.get(key)
                 if binary
