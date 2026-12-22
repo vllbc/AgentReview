@@ -100,6 +100,147 @@ def _has_claude_mcp(json_path: Path) -> bool:
         return False
 
 
+def integration_status() -> dict[str, bool]:
+    """Return whether AgentReview MCP/Skill integration is active for each host."""
+    home = _config_home()
+    return {
+        "skill": (home / ".agents/skills/agentreview/SKILL.md").exists(),
+        "claude": _has_claude_mcp(home / ".claude.json"),
+        "codex": _has_codex_mcp(home / ".codex/config.toml"),
+        "cursor": _has_claude_mcp(home / ".cursor/mcp.json"),
+        "gemini": _has_claude_mcp(home / ".gemini/settings.json"),
+    }
+
+
+def _remove_codex_section(text: str) -> tuple[str, bool]:
+    sec_re = re.compile(
+        r'(?ms)\n?^\[mcp_servers\.(?:agentreview|"agentreview")\]\s*(?:#[^\n]*)?\n.*?(?=^\[|\Z)'
+    )
+    m = sec_re.search(text)
+    if not m:
+        return text, False
+    updated = (text[: m.start()] + text[m.end() :]).lstrip("\n")
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    if updated.strip():
+        tomllib.loads(updated)
+    return updated, True
+
+
+def disconnect(target: str, dry_run: bool = False) -> dict:
+    """Surgically remove AgentReview integration for one host without touching other entries."""
+    home = _config_home()
+    actions: list[dict] = []
+
+    def rm_skill(dest: Path):
+        existed = dest.exists()
+        actions.append({"action": "remove_skill", "path": str(dest), "changed": existed})
+        if existed and not dry_run:
+            dest.unlink(missing_ok=True)
+            with suppress(OSError):
+                dest.parent.rmdir()
+
+    if target in ("skill", "all"):
+        rm_skill(home / ".agents/skills/agentreview/SKILL.md")
+    if target in ("claude", "all"):
+        rm_skill(home / ".claude/skills/agentreview/SKILL.md")
+
+    for client, cfg in [
+        ("claude", home / ".claude.json"),
+        ("cursor", home / ".cursor/mcp.json"),
+        ("gemini", home / ".gemini/settings.json"),
+    ]:
+        if target not in (client, "all") or not cfg.exists():
+            continue
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        changed = isinstance(servers, dict) and "agentreview" in servers
+        actions.append(
+            {"action": f"remove_{client}_mcp", "path": str(cfg), "changed": changed}
+        )
+        if changed and not dry_run:
+            del servers["agentreview"]
+            atomic_write(cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    if target in ("codex", "all"):
+        codex_cfg = home / ".codex/config.toml"
+        if codex_cfg.exists():
+            existing = codex_cfg.read_text(encoding="utf-8")
+            updated, changed = _remove_codex_section(existing)
+            actions.append(
+                {"action": "remove_codex_mcp", "path": str(codex_cfg), "changed": changed}
+            )
+            if changed and not dry_run:
+                atomic_write(codex_cfg, updated)
+
+    return {
+        "dry_run": dry_run,
+        "target": target,
+        "actions": actions,
+        "integrations": integration_status(),
+    }
+
+
+def uninstall(
+    *, purge: bool = False, dry_run: bool = False, remove_app: bool = True
+) -> dict:
+    """Cleanly remove AgentReview integrations, macOS app bundle, CLI symlink, and optionally data."""
+    from . import agents
+
+    res = disconnect("all", dry_run=dry_run)
+    actions: list[dict] = list(res["actions"])
+    home = _config_home()
+
+    if remove_app:
+        if not dry_run:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["pkill", "-f", "/Applications/AgentReview.app/Contents/MacOS/AgentReview"],
+                    capture_output=True,
+                    check=False,
+                )
+                subprocess.run(
+                    ["pkill", "-f", "uvicorn agentreview.server:app"],
+                    capture_output=True,
+                    check=False,
+                )
+        for app_path in (
+            Path("/Applications/AgentReview.app"),
+            home / "Applications/AgentReview.app",
+        ):
+            if app_path.exists():
+                actions.append(
+                    {"action": "remove_app", "path": str(app_path), "changed": True}
+                )
+                if not dry_run:
+                    shutil.rmtree(app_path, ignore_errors=True)
+        cli_link = home / ".local/bin/agentreview"
+        if cli_link.is_symlink() or cli_link.exists():
+            actions.append(
+                {"action": "remove_cli_link", "path": str(cli_link), "changed": True}
+            )
+            if not dry_run:
+                cli_link.unlink(missing_ok=True)
+
+    data_dir = agents.home()
+    if purge and data_dir.exists():
+        actions.append({"action": "purge_data", "path": str(data_dir), "changed": True})
+        if not dry_run:
+            shutil.rmtree(data_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "purge": purge,
+        "actions": actions,
+        "data_preserved": not purge,
+        "data_dir": str(data_dir),
+    }
+
+
 def status(port: int = 7823) -> dict:
     home = _config_home()
     server_ok = False

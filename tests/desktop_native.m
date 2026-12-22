@@ -54,7 +54,34 @@ static void testDock(Desk *desk) {
         exit(15);
     [desk.queue removeAllObjects];
     [panel orderOut:nil];
-    NSLog(@"dock drag, refresh, clamp and reset OK");
+    // Verify per-app dock blocklist, hotkey summary, bilingual helper, and secret OCR detector
+    arHideDockForBundleId(@"com.test.hidden");
+    if (!arIsAppDockHidden(@"com.test.hidden"))
+        exit(20);
+    arClearHiddenDockApps();
+    if (arIsAppDockHidden(@"com.test.hidden"))
+        exit(21);
+    if (![arHotkeySummary(kVK_ANSI_A, optionKey | shiftKey) isEqualToString:@"⌥⇧A"])
+        exit(22);
+    NSImage *secretImg = [NSImage imageWithSize:NSMakeSize(520, 90)
+                                        flipped:NO
+                                 drawingHandler:^BOOL(NSRect rect) {
+                                   [NSColor.whiteColor setFill];
+                                   NSRectFill(rect);
+                                   [@"API_KEY=sk-proj-1234567890abcdef123456"
+                                         drawAtPoint:NSMakePoint(16, 30)
+                                      withAttributes:@{
+                                          NSFontAttributeName :
+                                              [NSFont monospacedSystemFontOfSize:18
+                                                                          weight:NSFontWeightMedium],
+                                          NSForegroundColorAttributeName : NSColor.blackColor,
+                                      }];
+                                   return YES;
+                                 }];
+    NSArray<NSValue *> *secRects = arDetectSecretRects(secretImg);
+    if (secRects.count < 1)
+        exit(23);
+    NSLog(@"dock drag, refresh, clamp, blocklist, hotkeys and secret OCR OK");
 }
 static Desk *gTestDesk = nil;
 

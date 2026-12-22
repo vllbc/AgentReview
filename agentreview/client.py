@@ -6,7 +6,8 @@ import shutil
 import time
 from pathlib import Path
 
-from . import agents, discovery, inbox, messages, updater
+from . import agents, desktop, discovery, inbox, messages, updater
+from . import install as installer
 
 
 def catalog(target):
@@ -52,6 +53,8 @@ def catalog(target):
         "project": project,
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "version": updater.current_version(),
+        "integrations": installer.integration_status(),
+        "signing_stable": desktop.has_stable_signing(),
     }
 
 
@@ -149,6 +152,20 @@ def request(data):
         return updater.check_update(force=bool(data.get("force")))
     if op == "apply_update":
         return updater.apply_update(data.get("tag") or None)
+    if op == "connect_agent":
+        t = str(data.get("target") or "skill")
+        if t not in ("claude", "codex", "cursor", "gemini", "skill", "auto"):
+            raise ValueError(f"不支持的接入目标: {t}")
+        res = installer.install(target=t)
+        res["integrations"] = installer.integration_status()
+        return res
+    if op == "disconnect_agent":
+        t = str(data.get("target") or "")
+        if t not in ("claude", "codex", "cursor", "gemini", "skill"):
+            raise ValueError(f"不支持的解绑目标: {t}")
+        return installer.disconnect(target=t)
+    if op == "setup_signing":
+        return desktop.setup_local_signing()
     name = data["agent"]
     folder = data.get("folder") or None
     if op == "sessions":

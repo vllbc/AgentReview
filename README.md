@@ -2,7 +2,7 @@
   <img src="docs/hero.svg" width="100%" alt="AgentReview — Visual feedback for your coding agent">
 </p>
 
-<p align="center"><strong>Point at a document. Tell your agent what to change. See the result in place.</strong></p>
+<p align="center"><strong>Press <code>⌥⇧A</code> anywhere on macOS. Mark up, auto-redact secrets, and route visual feedback straight into your active coding agent.</strong></p>
 
 <p align="center">
   <a href="#install"><img src="docs/badges/install.svg" height="28" alt="INSTALL · ONE PROMPT"></a>
@@ -49,7 +49,16 @@ Paste this message into Claude Code, Codex, Cursor, or T3 Code. It will follow [
 Install AgentReview from https://github.com/vllbc/AgentReview for this coding agent. Follow INSTALL.md at the repository root and run agentreview doctor to verify it.
 ```
 
-> **macOS first run**: Grant **Screen Recording** and **Accessibility** permissions for `AgentReview` in *System Settings → Privacy & Security*, then press **Option+Shift+A** anywhere. Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
+> **macOS first run**: Grant **Screen Recording** and **Accessibility** permissions for `AgentReview` in *System Settings → Privacy & Security*, then press **Option+Shift+A** anywhere. Run `agentreview setup-signing` once (or click **Enable Signing** in Settings) so future updates never reset permissions. Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
+
+### Update & Clean Uninstall
+
+- **In-app or CLI update**: Click **Check Updates → Update Now** in General Settings, or run `agentreview update`.
+- **Clean uninstall**: Surgically removes only `agentreview` entries from Claude Code / Codex / Cursor / Gemini configs, plus the app bundle and CLI symlink (preserving `~/.agentreview` unless `--purge` is passed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
+```
 
 <details>
 <summary>Manual install from a local checkout</summary>
@@ -68,7 +77,28 @@ See the [installation guide](INSTALL.md) for single-client setup and additional 
 
 <a id="first-review"></a>
 
-## Your first review
+## macOS desktop annotations
+
+Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
+
+<p align="center">
+  <img src="docs/compose.png" width="49%" alt="macOS annotation composer with arrow, step pin, and security mosaic redaction">
+  <img src="docs/client.png" width="49%" alt="Native macOS client with multi-agent routing">
+</p>
+
+- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe** and **`#HEX` color picker** (press **C** to copy the exact hex color, and automatically attach sampled colors to context).
+- **Pro visual markup & automatic secret redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** with 4 color swatches (`⌘1`–`⌘6`). On-device macOS Vision automatically scans crops for leaked API keys / tokens (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, private keys) and offers a **1-click Auto-Redact** button before sending.
+- **Native multi-agent routing & 1-click MCP setup**: Automatically discovers local **T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, and Cursor** sessions; connect or disconnect MCP/Skill integrations directly inside the native window without touching terminal configs. Manual copy mode generates **self-contained structured Markdown** with crop paths, element breadcrumbs, and post-redaction Vision OCR for any non-MCP agent.
+- **Customizable shortcuts, per-app dock & bilingual UI**: Click-to-record custom global shortcuts in Settings, right-click the floating dock to hide it per app (`Hide Dock in <App>`), switch between **Auto / 中文 / English** UI on the fly, check/apply updates in-app (`agentreview update`), and enable persistent local code signing (`agentreview setup-signing`) so rebuilds preserve macOS permissions.
+- **Region recording (`Option+Shift+R`) & persistent queue**: Live red recording frame with 10-second countdown warning, **in-modal video playback preview**, even-dimension H.264 MP4 + evenly spaced keyframes, `0600` crash-safe queue persistence, Queue Manager, and **History** tab.
+
+**Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **Set Receiver** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
+
+1. Run `agentreview desktop` (or double-click `Start AgentReview.command`) and choose **Open AgentReview…** in the menu bar. Pick an agent in the sidebar, click **Connect MCP** if needed, search by title, project, branch or ID, and double-click (or click **Set Receiver**) to bind.
+2. Press **Option+Shift+A** (customizable) to pick an element or drag a region, or **Option+Shift+R** to record. Mark up or auto-redact secrets, then send immediately, queue, or click **Copy MD**.
+3. Check the selected chat or terminal for the result. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **Annotate from Clipboard**.
+
+## Document review (PPTX, DOCX, PDF, HTML & images)
 
 <p align="center">
   <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="720" alt="Select a bar on a PowerPoint slide and change its color"></a>
@@ -91,27 +121,6 @@ The video shows a real PowerPoint selection and refresh. A deterministic script 
 4. **Check the result.** The viewer refreshes when the agent returns the revised file. Only the middle bar should change. Continue annotating the new slide or open the editable PPTX from the chat.
 
 For a walkthrough, choose **录制** (Record), point or draw, then click **完成录制** (Finish). Review the clip, add a note, and click **加入待发列表** (Add to queue) before sending.
-
-## macOS desktop annotations
-
-Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
-
-- **Precision selection across displays**: Hover to highlight native or web UI elements via macOS Accessibility (press **Tab / ↑** or scroll to expand to parent containers, **Space** to snap the whole window, or drag to select any region). Transient dropdowns and hover states are frozen before the overlay activates, with a live **6× pixel magnifier loupe** and **`#HEX` color picker** (press **C** to copy the exact hex color, and automatically attach sampled colors to context).
-- **Built-in visual markup & security mosaic redaction**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, or **irreversible security mosaic redactions** with 4 color swatches (`⌘1`–`⌘6` tool shortcuts) directly on the crop before sending; use 1-click preset chips (`间距对齐`, `文案修改`, `颜色对比`, `交互 Bug`, `布局错位`) and IME-safe multi-line notes (`⇧↩` newline, `⌘↩` send, `⌥↩` queue).
-- **Rich AI context**: Automatically attaches window/URL/file context, AX element hierarchy breadcrumbs, relative window coordinates, sampled hex colors, and on-device **macOS Vision OCR** (computed post-redaction so redacted regions are never leaked). Manual copy mode generates **self-contained structured Markdown** with local screenshot paths so Cursor, Windsurf, ChatGPT, and any non-MCP agent work out of the box.
-- **Region recording (`Option+Shift+R`)**: Shows a live red boundary frame while recording with a 10-second countdown warning before the 60s limit, embeds **in-modal video playback preview**, encodes even-dimension H.264 MP4s with evenly spaced keyframes across the full duration, and supports queuing alongside screenshots.
-- **Persistent Queue Manager & History**: Queued items persist cleanly across restarts (`0600` local store). Inspect or delete individual queued annotations from the menu bar or dock right-click menu, or open **最近发送** in the native Mac window to check delivery status and re-copy structured Markdown.
-- **Diagnostics & Launch at Login**: Run `agentreview doctor` anytime to diagnose Python, local server, SQLite WAL, `ffmpeg`, LibreOffice, Chrome, macOS TCC permissions, and detected coding agents. Drag the six dots on the left of the toolbar to reposition it, or right-click the dock for quick controls.
-
-**Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **设为接收者** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
-
-![Native macOS client with sample conversations](docs/client.png)
-
-![macOS annotation composer with arrow, step pin, and security mosaic redaction](docs/compose.png)
-
-1. Run `agentreview desktop` (or double-click `Start AgentReview.command`) and choose **打开 AgentReview…** in the menu bar. Pick an agent in the sidebar, search by title, project, branch or ID, and double-click (or click **设为接收者**) to bind.
-2. Press **Option+Shift+A** to pick an element or drag a region, or **Option+Shift+R** to record. Mark up or redact sensitive areas, then send immediately, queue, or click **仅复制 MD**.
-3. Check the selected chat or terminal for the result. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **从剪贴板批注**.
 
 The Antigravity tab shows T3 main threads across detected projects (including settled threads) followed by the 60 most recent standalone `agy` conversations. T3 rows route back to the original T3 thread. Other local sources include Codex (with git branch and timestamps), Claude Code, Pi, and Gemini CLI session metadata. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations. To build a local `.dmg` bundle on macOS, run `agentreview build-dmg`.
 

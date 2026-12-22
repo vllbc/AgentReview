@@ -11,6 +11,8 @@ BIN_DIR="${AGENTREVIEW_BIN_DIR:-$HOME/.local/bin}"
 TARGET="skill"
 REF=""
 NO_LAUNCH=0
+UNINSTALL=0
+PURGE=0
 
 usage() {
   cat <<'EOF'
@@ -25,6 +27,8 @@ Options:
   --repo <url>      Git repository URL (default: https://github.com/vllbc/AgentReview.git)
   --ref <branch>    Optional branch or tag to checkout
   --no-launch       Do not launch macOS AgentReview.app after installing
+  --uninstall       Cleanly remove AgentReview integrations, CLI, app, and checkout
+  --purge           With --uninstall, also delete local review database (~/.agentreview)
   -h, --help        Show this help message
 EOF
 }
@@ -45,6 +49,10 @@ while [ "$#" -gt 0 ]; do
       REF="$2"; shift 2 ;;
     --no-launch)
       NO_LAUNCH=1; shift ;;
+    --uninstall)
+      UNINSTALL=1; shift ;;
+    --purge)
+      PURGE=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -74,6 +82,35 @@ export PATH="$BIN_DIR:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/l
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 ok() { printf '\033[1;32m[✓]\033[0m %s\n' "$*"; }
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  log "Uninstalling AgentReview (purge=$PURGE)..."
+  CLI_CAND=""
+  if [ -x "$DEST/.venv/bin/agentreview" ]; then
+    CLI_CAND="$DEST/.venv/bin/agentreview"
+  elif command -v agentreview >/dev/null 2>&1; then
+    CLI_CAND="$(command -v agentreview)"
+  fi
+  if [ -n "$CLI_CAND" ]; then
+    if [ "$PURGE" -eq 1 ]; then
+      "$CLI_CAND" uninstall --purge >/dev/null || true
+    else
+      "$CLI_CAND" uninstall >/dev/null || true
+    fi
+  fi
+  if [ -L "$BIN_DIR/agentreview" ] || [ -f "$BIN_DIR/agentreview" ]; then
+    rm -f "$BIN_DIR/agentreview"
+  fi
+  if [ -d "$DEST" ] && [ -f "$DEST/pyproject.toml" ] && grep -q 'agentreview-local' "$DEST/pyproject.toml" 2>/dev/null; then
+    rm -rf "$DEST"
+    ok "Removed checkout: $DEST"
+  fi
+  ok "AgentReview has been cleanly uninstalled."
+  if [ "$PURGE" -eq 0 ]; then
+    echo "Local review history in ~/.agentreview was preserved (re-run with --purge to delete it)."
+  fi
+  exit 0
+fi
 
 log "Installing AgentReview ($OS, target=$TARGET)..."
 

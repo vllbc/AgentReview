@@ -314,6 +314,13 @@ def main():
         default="auto",
     )
     inst.add_argument("--dry-run", action="store_true")
+    uninst = cmd.add_parser(
+        "uninstall", help="Remove AgentReview MCP/Skill integrations and app bundle"
+    )
+    uninst.add_argument(
+        "--purge", action="store_true", help="Also delete local review database and crops"
+    )
+    uninst.add_argument("--dry-run", action="store_true")
     cmd.add_parser("present").add_argument("path")
     cmd.add_parser("open").add_argument("path")
     f = cmd.add_parser("feedback")
@@ -400,6 +407,15 @@ def main():
             from .desktop import setup_local_signing
 
             print(json.dumps(setup_local_signing(), ensure_ascii=False, indent=2))
+            return
+        if a.cmd == "uninstall":
+            print(
+                json.dumps(
+                    installer.uninstall(purge=a.purge, dry_run=a.dry_run),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return
         if a.cmd == "update":
             from . import updater

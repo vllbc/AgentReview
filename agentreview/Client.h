@@ -618,3 +618,225 @@ static NSBox *rule(NSView *parent, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     [parent addSubview:line];
     return line;
 }
+
+// --- Bilingual UI (auto-detects system locale; overridable in Settings) ---
+static NSString *const ARLanguageKey = @"AR.language";
+static BOOL arUseEnglish(void) {
+    NSString *pref = [NSUserDefaults.standardUserDefaults stringForKey:ARLanguageKey];
+    if ([pref isEqualToString:@"en"])
+        return YES;
+    if ([pref isEqualToString:@"zh"])
+        return NO;
+    NSString *sysLang = NSLocale.preferredLanguages.firstObject ?: @"en";
+    return ![sysLang hasPrefix:@"zh"];
+}
+static inline NSString *L(NSString *zh, NSString *en) {
+    return arUseEnglish() ? en : zh;
+}
+
+// --- Per-app floating dock blocklist ---
+static NSString *const ARDockHiddenAppsKey = @"AR.dockHiddenApps";
+static NSArray<NSString *> *arHiddenDockApps(void) {
+    NSArray *arr = [NSUserDefaults.standardUserDefaults arrayForKey:ARDockHiddenAppsKey];
+    return [arr isKindOfClass:NSArray.class] ? arr : @[];
+}
+static BOOL arIsAppDockHidden(NSString *bundleId) {
+    return bundleId.length && [arHiddenDockApps() containsObject:bundleId];
+}
+static void arHideDockForBundleId(NSString *bundleId) {
+    if (!bundleId.length)
+        return;
+    NSMutableArray *list = [arHiddenDockApps() mutableCopy];
+    if (![list containsObject:bundleId]) {
+        [list addObject:bundleId];
+        [NSUserDefaults.standardUserDefaults setObject:list forKey:ARDockHiddenAppsKey];
+    }
+}
+static void arClearHiddenDockApps(void) {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:ARDockHiddenAppsKey];
+}
+
+// --- Customizable global hotkeys ---
+static NSString *const ARHotkeyAnnotateKey = @"AR.hotkeyAnnotate";
+static NSString *const ARHotkeyRecordKey = @"AR.hotkeyRecord";
+
+static NSDictionary *arKeyCodeMap(void) {
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      map = @{
+          @(kVK_ANSI_A) : @"A", @(kVK_ANSI_B) : @"B", @(kVK_ANSI_C) : @"C", @(kVK_ANSI_D) : @"D",
+          @(kVK_ANSI_E) : @"E", @(kVK_ANSI_F) : @"F", @(kVK_ANSI_G) : @"G", @(kVK_ANSI_H) : @"H",
+          @(kVK_ANSI_I) : @"I", @(kVK_ANSI_J) : @"J", @(kVK_ANSI_K) : @"K", @(kVK_ANSI_L) : @"L",
+          @(kVK_ANSI_M) : @"M", @(kVK_ANSI_N) : @"N", @(kVK_ANSI_O) : @"O", @(kVK_ANSI_P) : @"P",
+          @(kVK_ANSI_Q) : @"Q", @(kVK_ANSI_R) : @"R", @(kVK_ANSI_S) : @"S", @(kVK_ANSI_T) : @"T",
+          @(kVK_ANSI_U) : @"U", @(kVK_ANSI_V) : @"V", @(kVK_ANSI_W) : @"W", @(kVK_ANSI_X) : @"X",
+          @(kVK_ANSI_Y) : @"Y", @(kVK_ANSI_Z) : @"Z", @(kVK_ANSI_0) : @"0", @(kVK_ANSI_1) : @"1",
+          @(kVK_ANSI_2) : @"2", @(kVK_ANSI_3) : @"3", @(kVK_ANSI_4) : @"4", @(kVK_ANSI_5) : @"5",
+          @(kVK_ANSI_6) : @"6", @(kVK_ANSI_7) : @"7", @(kVK_ANSI_8) : @"8", @(kVK_ANSI_9) : @"9",
+          @(kVK_F1) : @"F1", @(kVK_F2) : @"F2", @(kVK_F3) : @"F3", @(kVK_F4) : @"F4",
+          @(kVK_F5) : @"F5", @(kVK_F6) : @"F6", @(kVK_F7) : @"F7", @(kVK_F8) : @"F8",
+      };
+    });
+    return map;
+}
+static NSString *arKeyDisplay(uint32_t keyCode) {
+    return arKeyCodeMap()[@(keyCode)] ?: @"A";
+}
+static NSString *arKeyEquivalent(uint32_t keyCode) {
+    NSString *d = arKeyDisplay(keyCode);
+    return d.length == 1 ? d.lowercaseString : @"";
+}
+static NSEventModifierFlags arCarbonToCocoaMods(uint32_t mods) {
+    NSEventModifierFlags f = 0;
+    if (mods & cmdKey) f |= NSEventModifierFlagCommand;
+    if (mods & optionKey) f |= NSEventModifierFlagOption;
+    if (mods & shiftKey) f |= NSEventModifierFlagShift;
+    if (mods & controlKey) f |= NSEventModifierFlagControl;
+    return f;
+}
+static uint32_t arCocoaToCarbonMods(NSEventModifierFlags flags) {
+    uint32_t m = 0;
+    if (flags & NSEventModifierFlagCommand) m |= cmdKey;
+    if (flags & NSEventModifierFlagOption) m |= optionKey;
+    if (flags & NSEventModifierFlagShift) m |= shiftKey;
+    if (flags & NSEventModifierFlagControl) m |= controlKey;
+    return m;
+}
+static NSString *arHotkeySummary(uint32_t keyCode, uint32_t mods) {
+    NSMutableString *s = [NSMutableString string];
+    if (mods & controlKey) [s appendString:@"⌃"];
+    if (mods & optionKey) [s appendString:@"⌥"];
+    if (mods & shiftKey) [s appendString:@"⇧"];
+    if (mods & cmdKey) [s appendString:@"⌘"];
+    [s appendString:arKeyDisplay(keyCode)];
+    return s;
+}
+static void arLoadHotkey(NSString *prefKey, uint32_t defCode, uint32_t defMods,
+                         uint32_t *outCode, uint32_t *outMods) {
+    NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:prefKey];
+    if ([d isKindOfClass:NSDictionary.class] && d[@"keyCode"] && d[@"mods"]) {
+        uint32_t c = [d[@"keyCode"] unsignedIntValue];
+        uint32_t m = [d[@"mods"] unsignedIntValue];
+        if (arKeyCodeMap()[@(c)] && (m & (cmdKey | optionKey | controlKey))) {
+            *outCode = c;
+            *outMods = m;
+            return;
+        }
+    }
+    *outCode = defCode;
+    *outMods = defMods;
+}
+static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
+    [NSUserDefaults.standardUserDefaults
+        setObject:@{@"keyCode" : @(keyCode), @"mods" : @(mods)}
+           forKey:prefKey];
+}
+
+@interface ARHotkeyRecorderButton : NSButton
+@property BOOL recordingHotkey;
+@property uint32_t currentKeyCode;
+@property uint32_t currentMods;
+@property(copy) void (^onRecord)(uint32_t keyCode, uint32_t mods);
+- (void)refreshTitle;
+@end
+@implementation ARHotkeyRecorderButton
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+- (void)refreshTitle {
+    self.title = self.recordingHotkey
+                     ? L(@"按下快捷键… (Esc取消)", @"Press keys… (Esc)")
+                     : arHotkeySummary(self.currentKeyCode, self.currentMods);
+}
+- (void)mouseDown:(NSEvent *)event {
+    self.recordingHotkey = !self.recordingHotkey;
+    [self refreshTitle];
+    if (self.recordingHotkey)
+        [self.window makeFirstResponder:self];
+}
+- (BOOL)resignFirstResponder {
+    if (self.recordingHotkey) {
+        self.recordingHotkey = NO;
+        [self refreshTitle];
+    }
+    return [super resignFirstResponder];
+}
+- (BOOL)handleKeyEvent:(NSEvent *)event {
+    if (!self.recordingHotkey)
+        return NO;
+    if (event.keyCode == kVK_Escape) {
+        self.recordingHotkey = NO;
+        [self refreshTitle];
+        return YES;
+    }
+    NSEventModifierFlags flags =
+        event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    uint32_t mods = arCocoaToCarbonMods(flags);
+    uint32_t kc = event.keyCode;
+    if (!(mods & (cmdKey | optionKey | controlKey)) || !arKeyCodeMap()[@(kc)]) {
+        NSBeep();
+        return YES;
+    }
+    self.currentKeyCode = kc;
+    self.currentMods = mods;
+    self.recordingHotkey = NO;
+    [self refreshTitle];
+    if (self.onRecord)
+        self.onRecord(kc, mods);
+    return YES;
+}
+- (void)keyDown:(NSEvent *)event {
+    if (![self handleKeyEvent:event])
+        [super keyDown:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (self.recordingHotkey)
+        return [self handleKeyEvent:event];
+    return [super performKeyEquivalent:event];
+}
+@end
+
+// --- Local Vision OCR sensitive credential detector (bottom-left normalized rects) ---
+static NSArray<NSValue *> *arDetectSecretRects(NSImage *img) {
+    if (!img)
+        return @[];
+    CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!cg)
+        return @[];
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      NSString *pat =
+          @"(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+          @"AIza[0-9A-Za-z_-]{26,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\\s+[A-Za-z0-9._-]{16,}|"
+          @"-----BEGIN [A-Z ]*PRIVATE KEY-----)";
+      re = [NSRegularExpression regularExpressionWithPattern:pat options:0 error:nil];
+    });
+    if (!re)
+        return @[];
+    VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:nil];
+    req.recognitionLevel = VNRequestTextRecognitionLevelFast;
+    req.usesLanguageCorrection = NO;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+    NSError *err = nil;
+    if (![handler performRequests:@[ req ] error:&err] || err)
+        return @[];
+    NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+    for (VNRecognizedTextObservation *obs in req.results) {
+        VNRecognizedText *top = [obs topCandidates:1].firstObject;
+        NSString *s = top.string;
+        if (!s.length)
+            continue;
+        NSArray<NSTextCheckingResult *> *matches =
+            [re matchesInString:s options:0 range:NSMakeRange(0, s.length)];
+        for (NSTextCheckingResult *m in matches) {
+            NSError *boxErr = nil;
+            VNRectangleObservation *box = [top boundingBoxForRange:m.range error:&boxErr];
+            CGRect r = box ? box.boundingBox : obs.boundingBox;
+            if (r.size.width > 0.005 && r.size.height > 0.005)
+                [rects addObject:[NSValue valueWithRect:NSRectFromCGRect(r)]];
+        }
+    }
+    return rects;
+}

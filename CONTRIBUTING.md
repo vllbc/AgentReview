@@ -52,3 +52,4 @@ Tagging a version (for example `git tag v0.4.1 && git push origin v0.4.1`) trigg
 2. Builds a portable Universal2 (`arm64` + `x86_64`) `AgentReview-macOS.dmg` with SHA256 checksum on `macos-latest`.
 3. Publishes a GitHub Release attaching the `.dmg`, `.sha256`, wheel, and sdist.
 4. Optionally publishes to PyPI via **OIDC Trusted Publishing** once you register `vllbc/AgentReview` (`release.yml`, environment `pypi`) on PyPI and set repository variable `ENABLE_PYPI_PUBLISH=true`.
+5. A Homebrew Formula template is ready in [`packaging/homebrew/agentreview.rb`](packaging/homebrew/agentreview.rb) for a future `vllbc/homebrew-tap` repository.

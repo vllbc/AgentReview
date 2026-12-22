@@ -416,6 +416,24 @@ def default_app_bundle() -> Path:
 LOCAL_SIGNING_CERT = "AgentReview Local Signer"
 
 
+def has_stable_signing() -> bool:
+    """Return True if the installed macOS app bundle uses a certificate-backed signature."""
+    if sys.platform != "darwin":
+        return False
+    bundle = default_app_bundle()
+    if not bundle.is_dir():
+        return False
+    dr = subprocess.run(
+        ["/usr/bin/codesign", "-d", "-r", "-", str(bundle)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    out = (dr.stdout or "") + (dr.stderr or "")
+    return "certificate leaf" in out or "anchor apple" in out
+
+
 def _resolve_codesign_identity(*, portable: bool = False) -> str:
     """Choose the most stable available macOS code-signing identity."""
     explicit = os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip()
@@ -627,8 +645,8 @@ def build(
             "CFBundleIdentifier": "local.agentreview.desktop",
             "CFBundleName": "AgentReview",
             "CFBundleDisplayName": "AgentReview",
-            "CFBundleShortVersionString": "0.4.1",
-            "CFBundleVersion": "5",
+            "CFBundleShortVersionString": "0.5.0",
+            "CFBundleVersion": "6",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",
             "LSUIElement": True,

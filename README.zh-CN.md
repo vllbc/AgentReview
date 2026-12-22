@@ -2,7 +2,7 @@
   <img src="docs/hero.svg" width="100%" alt="AgentReview — Visual feedback for your coding agent">
 </p>
 
-<p align="center"><strong>在文档上点选想改的地方，告诉 AI 怎么改，在原页面查看新稿。</strong></p>
+<p align="center"><strong>在任意窗口按下 <code>⌥⇧A</code>，截图标注、自动打码，把修改意见直接送到正在工作的 Coding Agent 对话里。</strong></p>
 
 <p align="center">
   <a href="#install"><img src="docs/badges/install.svg" height="28" alt="INSTALL · ONE PROMPT"></a>
@@ -49,7 +49,16 @@ agentreview doctor    # 一键检查环境与权限
 帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并运行 agentreview doctor 验证。
 ```
 
-> **macOS 首次使用**：在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限，随后在任意窗口按 **`⌥⇧A`** 即可批注。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
+> **macOS 首次使用**：在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限，随后在任意窗口按 **`⌥⇧A`** 即可批注。运行一次 `agentreview setup-signing`（或在设置页点 **开启持久化签名**）后，以后更新重编永不掉权限。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
+
+### 更新与一键干净卸载
+
+- **应用内 / 命令行更新**：在客户端「通用设置 → 版本与更新」点 **检查更新 → 立即更新**，或终端运行 `agentreview update`。
+- **一键干净卸载**：精准只撤回写入 Claude Code / Codex / Cursor / Gemini 的 `agentreview` 条目，移除 `.app` 与命令行软链（默认保留 `~/.agentreview` 历史，追加 `--purge` 一并清理）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
+```
 
 <details>
 <summary>从本地仓库手动安装</summary>
@@ -66,7 +75,28 @@ uv run --frozen --no-dev agentreview desktop
 
 <a id="first-review"></a>
 
-## 使用教程
+## Mac 桌面全局批注
+
+在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、敏感密钥自动打码并直接发给正在工作的 AI 对话。
+
+<p align="center">
+  <img src="docs/compose.png" width="49%" alt="Mac 桌面批注弹窗：内置箭头、步骤序号与马赛克打码">
+  <img src="docs/client.png" width="49%" alt="原生 Mac 客户端：自动发现本机 Agent 与对话">
+</p>
+
+- **跨多屏精准选取、冻结画面与 6× 取色放大镜**：悬停自动识别网页与原生 App 控件，按 **Tab / ↑** 或滚轮向上扩选父容器，按 **Space** 一键选中整窗，按住拖拽自由框选；触发前自动冻结屏幕留住下拉菜单与 Hover 状态，附带 **6× 像素放大镜与实时 `#HEX` 取色器**（按 **C** 直接复制色值并附带给 AI）。
+- **专业涂鸦 + 本地敏感密钥自动检测打码**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔** 与 **不可逆安全马赛克打码**（4 色切换 + `⌘1`–`⌘6`）。本地 macOS Vision 自动扫描截图中疑似泄露的 API Key / Token（`sk-...`、`ghp_...`、`AKIA...`、`AIza...`、`Bearer ...`、私钥），出现提醒后点 **一键打码** 自动遮挡。
+- **跨 Agent 原会话直达 + 客户端内一键接入 MCP**：自动扫描本机 **T3 Code / Codex / Claude Code / Antigravity / Pi / Gemini / Cursor**；在客户端内即可直接查看 MCP 接入状态并 **一键接入 / 断开**，无需手改配置文件。手动模式自动复制自带本地截图路径、元素层级与打码后 OCR 的结构化 Markdown。
+- **自定义快捷键、按应用屏蔽悬浮条、中英双语 & 应用内更新**：通用设置支持点击录制自定义全局快捷键、悬浮条右键一键 **「不在当前应用显示」**、**跟随系统 / 中文 / English** 即时切换、**持久化签名** 一键开启，以及 **检查更新 → 立即更新** 自动升级重启。
+- **选区录屏（⌥⇧R）与持久化队列**：录制时红框提示 + 末尾 10 秒倒计时，录完弹窗内直接 **▶ 播放预览**，自动转码偶数分辨率 H.264 MP4 并全时长均匀抽帧；待发队列 `0600` 权限落盘，重启不丢，支持队列管理与 **最近发送** 历史回查。
+
+**直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
+
+1. 运行 `agentreview desktop`（或双击 `Start AgentReview.command`），在菜单栏选择 **打开 AgentReview…**。左侧选择 Agent（需要时直接点 **一键接入 MCP**），右侧按标题、项目、分支或编号搜索对话，双击或点击 **设为接收者** 完成绑定。
+2. 在任意应用按 **⌥⇧A**（可自定义）点选元素或拖框，按 **⌥⇧R** 录制选区。可先标注重点或一键打码密钥，再直接发送、加入队列或点 **仅复制 MD**。
+3. 在所选对话或打开的终端中查看结果。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
+
+## 文档审阅（PPTX / DOCX / PDF / HTML / 图片）
 
 <p align="center">
   <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="720" alt="Select a bar on a PowerPoint slide and change its color"></a>
@@ -98,27 +128,6 @@ uv run --frozen --no-dev agentreview desktop
 **4. 查看结果。** 助手回传后，原页面自动刷新。检查第 1 页中间的柱子是否变成橙色，另外四根是否保持原样。需要再改，直接在新稿上继续圈选。要使用可编辑的 PPT，请打开助手在对话里返回的文件链接。
 
 **想边演示边提意见？** 点 **录制**，翻页、滚动或圈画，再点 **完成录制**。回放并填写说明，点 **加入待发列表**，然后按第 3 步提交。可选的 **语音解说** 使用浏览器语音识别，敏感内容建议改用文字。
-
-## Mac 桌面批注
-
-在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、隐私打码并直接发给正在工作的 AI 对话。
-
-- **跨多屏精准选取、冻结画面与 6× 取色放大镜**：悬停自动识别网页与原生 App 控件，按 **Tab / ↑** 或滚轮向上扩选父容器，按 **Space** 一键选中整窗，按住拖拽自由框选；触发前自动冻结屏幕留住下拉菜单与 Hover 状态，附带 **6× 像素放大镜与实时 `#HEX` 取色器**（按 **C** 直接复制色值，批注自动附带取色上下文）。
-- **内置专业涂鸦与安全马赛克打码**：在批注弹窗内直接画 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔** 与 **不可逆安全马赛克打码**，支持 4 色切换与 `⌘1`–`⌘6` 快捷切工具；提供 5 个一键标签（`间距对齐` / `文案修改` / `颜色对比` / `交互 Bug` / `布局错位`）与中文输入法友好的多行编辑（`⇧↩` 换行、`⌘↩` 发送、`⌥↩` 加入队列）。
-- **高密度结构化上下文**：自动附带窗口/URL/文件路径、AX 层级路径、窗口内相对位置、取色色值，以及**打码后**后台执行的本地 **macOS Vision OCR**；手动复制或「仅复制 MD」会生成自带本地截图路径的结构化 Markdown，直接粘贴到 Cursor、Windsurf、ChatGPT 等无 MCP 工具也能立刻生效。
-- **选区录屏（⌥⇧R）与内嵌视频回放**：录制时屏幕显示醒目红色虚线框及最后 10 秒倒计时提示，录完后支持在批注窗内直接 **▶ 播放预览**，并自动偶数分辨率转码为 H.264 MP4 与全时长均匀抽帧。
-- **持久化待发队列与最近发送**：队列自动加密权限落盘（`0600`），重启应用不丢失；菜单栏或右键悬浮条可打开「管理待发队列」逐条查看与删除，原生客户端 **最近发送** 标签页随时查看送达状态并一键重新复制 Markdown。
-- **一键诊断与开机自启**：随时运行 `agentreview doctor` 一键检查 Python、本地服务、SQLite WAL、FFmpeg、LibreOffice、Chrome、macOS 权限与已装 Coding Agent；支持悬浮条拖动、右键菜单与开机自启。
-
-**直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
-
-![原生 Mac 客户端，图中为示例对话](docs/client.png)
-
-![Mac 桌面批注弹窗：内置箭头、步骤序号与马赛克打码](docs/compose.png)
-
-1. 运行 `agentreview desktop`（或双击 `Start AgentReview.command`），在菜单栏选择 **打开 AgentReview…**。左侧选择 Agent，右侧按标题、项目、分支或编号搜索对话，双击或点击 **设为接收者** 完成绑定。
-2. 在任意应用按 **⌥⇧A** 点选元素或拖框，按 **⌥⇧R** 录制选区。可先用箭头/框选/打码标注重点，再直接发送、加入队列或点 **仅复制 MD**。
-3. 在所选对话或打开的终端中查看结果。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
 会话列表仅在本机生成。Antigravity 页优先显示各项目的 T3 对话（含已结束未归档主对话），随后列出最近 60 条独立 `agy` 记录。标有 T3 Code 的记录通过原线程接收批注。其他本机来源支持 Codex（含分支与更新时间）、Claude Code、Pi 与 Gemini CLI。用 `agentreview agents` 查看检测结果，`agentreview agents --sessions codex` 查看本地对话；运行 `agentreview build-dmg` 可重新构建本地 macOS `.dmg` 安装包。
 

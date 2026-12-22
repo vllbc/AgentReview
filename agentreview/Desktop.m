@@ -97,6 +97,8 @@ static BOOL isDockAllowedApp(NSRunningApplication *app) {
         if ([bid isEqualToString:excluded])
             return NO;
     }
+    if (arIsAppDockHidden(bid))
+        return NO;
     return YES;
 }
 
@@ -796,16 +798,26 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(copy) NSString *label;
 @property(copy) NSString *pythonPath;
 @property(strong) NSMenuItem *targetStatusItem;
+@property(strong) NSMenuItem *openClientMenuItem;
+@property(strong) NSMenuItem *capMenuItem;
+@property(strong) NSMenuItem *pasteMenuItem;
+@property(strong) NSMenuItem *quitMenuItem;
 @property(strong) NSMenuItem *queueSendItem;
 @property(strong) NSMenuItem *queueManageItem;
 @property(strong) NSMenuItem *recordMenuItem;
 @property(strong) NSMenuItem *dockToggleItem;
 @property(strong) NSMenuItem *dockResetItem;
 @property(strong) NSMenuItem *dockMenuQueueItem;
+@property(strong) NSMenuItem *dockMenuHideAppItem;
 @property(strong) NSMenuItem *updateMenuItem;
 @property(strong) NSDictionary *updateInfo;
+@property(strong) NSDictionary *integrations;
 @property(copy) NSString *appVersion;
-@property BOOL checkingUpdate, updatingApp;
+@property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent;
+@property EventHotKeyRef hotKeyRefA, hotKeyRefR;
+@property(strong) NSArray<NSValue *> *pendingSecretRects;
+@property(weak) NSView *secretBanner;
+@property(weak) NSTextField *secretLabel;
 @property(strong) NSWindow *client;
 @property(strong) ARSidebar *sidebar;
 @property(strong) ARSheet *detail;
@@ -1062,77 +1074,134 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [self refreshPermissionMenu];
 }
 
+- (BOOL)registerGlobalHotkeys {
+    if (self.hotKeyRefA) {
+        UnregisterEventHotKey(self.hotKeyRefA);
+        self.hotKeyRefA = NULL;
+    }
+    if (self.hotKeyRefR) {
+        UnregisterEventHotKey(self.hotKeyRefR);
+        self.hotKeyRefR = NULL;
+    }
+    uint32_t codeA = kVK_ANSI_A, modsA = optionKey | shiftKey;
+    uint32_t codeR = kVK_ANSI_R, modsR = optionKey | shiftKey;
+    arLoadHotkey(ARHotkeyAnnotateKey, kVK_ANSI_A, optionKey | shiftKey, &codeA, &modsA);
+    arLoadHotkey(ARHotkeyRecordKey, kVK_ANSI_R, optionKey | shiftKey, &codeR, &modsR);
+
+    EventHotKeyRef refA = NULL, refR = NULL;
+    BOOL okA = !RegisterEventHotKey(codeA, modsA, (EventHotKeyID){'ARvw', 1},
+                                    GetApplicationEventTarget(), 0, &refA);
+    BOOL okR = !RegisterEventHotKey(codeR, modsR, (EventHotKeyID){'ARvw', 2},
+                                    GetApplicationEventTarget(), 0, &refR);
+    self.hotKeyRefA = okA ? refA : NULL;
+    self.hotKeyRefR = okR ? refR : NULL;
+
+    if (self.capMenuItem) {
+        self.capMenuItem.keyEquivalent = arKeyEquivalent(codeA);
+        self.capMenuItem.keyEquivalentModifierMask = arCarbonToCocoaMods(modsA);
+    }
+    if (self.recordMenuItem) {
+        self.recordMenuItem.keyEquivalent = arKeyEquivalent(codeR);
+        self.recordMenuItem.keyEquivalentModifierMask = arCarbonToCocoaMods(modsR);
+    }
+    if (self.item.button) {
+        self.item.button.toolTip = [NSString
+            stringWithFormat:@"AgentReview · %@ %@ · %@ %@", arHotkeySummary(codeA, modsA),
+                             L(@"批注", @"Annotate"), arHotkeySummary(codeR, modsR),
+                             L(@"录屏", @"Record")];
+    }
+    return okA;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     self.pythonPath = resolvePythonPath();
     [self setupEditMenu];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
-    EventHotKeyRef refA = NULL, refR = NULL;
-    BOOL hotkeyOk =
-        !InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL) &&
-        !RegisterEventHotKey(kVK_ANSI_A, optionKey | shiftKey, (EventHotKeyID){'ARvw', 1},
-                             GetApplicationEventTarget(), 0, &refA);
+    BOOL handlerOk = !InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
+    BOOL hotkeyOk = handlerOk && [self registerGlobalHotkeys];
     if (!hotkeyOk) {
-        alert(@"全局快捷键 ⌥⇧A 已被其他应用占用",
-              @"AgentReview 仍已启动，你可以继续通过顶部菜单栏或窗口悬浮条进行批注和录屏。");
+        uint32_t cA = kVK_ANSI_A, mA = optionKey | shiftKey;
+        arLoadHotkey(ARHotkeyAnnotateKey, kVK_ANSI_A, optionKey | shiftKey, &cA, &mA);
+        alert([NSString stringWithFormat:L(@"全局快捷键 %@ 已被其他应用占用",
+                                           @"Shortcut %@ is already in use"),
+                                         arHotkeySummary(cA, mA)],
+              L(@"AgentReview 仍已启动，可在「通用设置 → 快捷键」中修改为其他快捷键。",
+                @"AgentReview is still running. You can customize the shortcut in General Settings."));
     }
-    RegisterEventHotKey(kVK_ANSI_R, optionKey | shiftKey, (EventHotKeyID){'ARvw', 2},
-                        GetApplicationEventTarget(), 0, &refR);
 
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.button.image = statusIcon();
     self.item.button.imagePosition = NSImageLeft;
     self.item.button.title = @"";
-    self.item.button.toolTip = @"AgentReview · ⌥⇧A 批注 · ⌥⇧R 录屏";
 
     self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
-    self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: @"自动适配";
+    self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: L(@"自动适配", @"Auto");
 
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
     self.targetStatusItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     self.targetStatusItem.enabled = NO;
-    [menu addItemWithTitle:@"打开 AgentReview…" action:@selector(showClient:) keyEquivalent:@","].target =
-        self;
+    self.openClientMenuItem =
+        [menu addItemWithTitle:L(@"打开 AgentReview…", @"Open AgentReview…")
+                        action:@selector(showClient:)
+                 keyEquivalent:@","];
+    self.openClientMenuItem.target = self;
     self.updateMenuItem =
-        [menu addItemWithTitle:@"发现新版本…" action:@selector(openUpdateSettings:) keyEquivalent:@""];
+        [menu addItemWithTitle:L(@"发现新版本…", @"Update available…")
+                        action:@selector(openUpdateSettings:)
+                 keyEquivalent:@""];
     self.updateMenuItem.target = self;
     self.updateMenuItem.hidden = YES;
     [menu addItem:NSMenuItem.separatorItem];
 
-    NSMenuItem *capItem =
-        [menu addItemWithTitle:@"点选 / 框选批注" action:@selector(capture:) keyEquivalent:@"a"];
-    capItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagShift;
-    capItem.target = self;
+    self.capMenuItem =
+        [menu addItemWithTitle:L(@"点选 / 框选批注", @"Annotate Screen")
+                        action:@selector(capture:)
+                 keyEquivalent:@"a"];
+    self.capMenuItem.target = self;
 
     self.recordMenuItem =
-        [menu addItemWithTitle:@"选区录屏给 AI" action:@selector(toggleRecord:) keyEquivalent:@"r"];
-    self.recordMenuItem.keyEquivalentModifierMask =
-        NSEventModifierFlagOption | NSEventModifierFlagShift;
+        [menu addItemWithTitle:L(@"选区录屏给 AI", @"Record Screen Region")
+                        action:@selector(toggleRecord:)
+                 keyEquivalent:@"r"];
     self.recordMenuItem.target = self;
 
     self.queueSendItem =
-        [menu addItemWithTitle:@"立即发送待发队列 (0)" action:@selector(sendQueue:) keyEquivalent:@""];
+        [menu addItemWithTitle:L(@"立即发送待发队列 (0)", @"Send Queue (0)")
+                        action:@selector(sendQueue:)
+                 keyEquivalent:@""];
     self.queueSendItem.target = self;
     self.queueSendItem.hidden = YES;
 
     self.queueManageItem =
-        [menu addItemWithTitle:@"管理待发队列 (0)…" action:@selector(manageQueue:) keyEquivalent:@""];
+        [menu addItemWithTitle:L(@"管理待发队列 (0)…", @"Manage Queue (0)…")
+                        action:@selector(manageQueue:)
+                 keyEquivalent:@""];
     self.queueManageItem.target = self;
     self.queueManageItem.hidden = YES;
 
-    [menu addItemWithTitle:@"从剪贴板批注" action:@selector(pasteShot:) keyEquivalent:@""].target =
-        self;
+    self.pasteMenuItem =
+        [menu addItemWithTitle:L(@"从剪贴板批注", @"Annotate from Clipboard")
+                        action:@selector(pasteShot:)
+                 keyEquivalent:@""];
+    self.pasteMenuItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
 
     self.dockToggleItem =
-        [menu addItemWithTitle:@"显示窗口悬浮条" action:@selector(toggleDockEnabled:) keyEquivalent:@""];
+        [menu addItemWithTitle:L(@"显示窗口悬浮条", @"Show Floating Dock")
+                        action:@selector(toggleDockEnabled:)
+                 keyEquivalent:@""];
     self.dockToggleItem.target = self;
     self.dockResetItem =
         [menu addItemWithTitle:@"恢复悬浮条自动定位" action:@selector(resetPlacement:) keyEquivalent:@""];
     self.dockResetItem.target = self;
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"退出 AgentReview" action:@selector(quit:) keyEquivalent:@"q"].target =
-        self;
+    self.quitMenuItem =
+        [menu addItemWithTitle:L(@"退出 AgentReview", @"Quit AgentReview")
+                        action:@selector(quit:)
+                 keyEquivalent:@"q"];
+    self.quitMenuItem.target = self;
+    [self registerGlobalHotkeys];
     [self updateLabel];
     [self refreshPermissionMenu];
 
@@ -1229,10 +1298,19 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [dockMenu addItemWithTitle:@"管理待发队列…" action:@selector(manageQueue:) keyEquivalent:@""];
     self.dockMenuQueueItem.target = self;
     [dockMenu addItem:NSMenuItem.separatorItem];
-    [dockMenu addItemWithTitle:@"恢复悬浮条自动定位" action:@selector(resetPlacement:) keyEquivalent:@""]
+    [dockMenu addItemWithTitle:L(@"恢复悬浮条自动定位", @"Reset Dock Position")
+                        action:@selector(resetPlacement:)
+                 keyEquivalent:@""]
         .target = self;
-    [dockMenu addItemWithTitle:@"隐藏悬浮条" action:@selector(snoozeDock:) keyEquivalent:@""].target =
-        self;
+    self.dockMenuHideAppItem =
+        [dockMenu addItemWithTitle:L(@"不在当前应用显示悬浮条", @"Hide Dock in This App")
+                            action:@selector(hideDockForCurrentApp:)
+                     keyEquivalent:@""];
+    self.dockMenuHideAppItem.target = self;
+    [dockMenu addItemWithTitle:L(@"隐藏悬浮条", @"Hide Floating Dock")
+                        action:@selector(snoozeDock:)
+                 keyEquivalent:@""]
+        .target = self;
     pill.menu = dockMenu;
     self.dockPanel.contentView = pill;
     self.grip=[[DockGrip alloc] initWithFrame:NSMakeRect(0,0,25,38)];
@@ -1273,8 +1351,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     CGFloat x = 25;
     if (!recording) {
         self.dockPickBtn.hidden = NO;
-        self.dockPickBtn.frame = NSMakeRect(x, 6, 72, 26);
-        x += 76;
+        self.dockPickBtn.pillTitle = L(@"◎ 批注", @"◎ Annotate");
+        CGFloat pickW = arUseEnglish() ? 88 : 72;
+        self.dockPickBtn.frame = NSMakeRect(x, 6, pickW, 26);
+        [self.dockPickBtn setNeedsDisplay:YES];
+        x += pickW + 4;
     } else {
         self.dockPickBtn.hidden = YES;
     }
@@ -1287,9 +1368,10 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         NSInteger remaining = MAX(0, 60 - elapsed);
         self.dockRecBtn.pillTitle =
             remaining <= 10
-                ? [NSString stringWithFormat:@"■ 停止 %@ (余%lds)", formatDurationSec(elapsed),
-                                             (long)remaining]
-                : [NSString stringWithFormat:@"■ 停止 %@", formatDurationSec(elapsed)];
+                ? [NSString stringWithFormat:L(@"■ 停止 %@ (余%lds)", @"■ Stop %@ (%lds)"),
+                                             formatDurationSec(elapsed), (long)remaining]
+                : [NSString stringWithFormat:L(@"■ 停止 %@", @"■ Stop %@"),
+                                             formatDurationSec(elapsed)];
         self.dockRecBtn.isMonospace = YES;
         self.dockRecBtn.fillColor = [NSColor colorWithRed:0.863 green:0.149 blue:0.149 alpha:1.0];
         self.dockRecBtn.hoverColor = [NSColor colorWithRed:0.725 green:0.110 blue:0.110 alpha:1.0];
@@ -1299,14 +1381,15 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [self.dockRecBtn setNeedsDisplay:YES];
         x += recW + 4;
     } else {
-        self.dockRecBtn.pillTitle = @"● 录制";
+        self.dockRecBtn.pillTitle = L(@"● 录制", @"● Record");
         self.dockRecBtn.isMonospace = NO;
         self.dockRecBtn.fillColor = NSColor.clearColor;
         self.dockRecBtn.hoverColor = [NSColor colorWithWhite:1 alpha:0.14];
         self.dockRecBtn.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
-        self.dockRecBtn.frame = NSMakeRect(x, 6, 66, 26);
+        CGFloat rW = arUseEnglish() ? 76 : 66;
+        self.dockRecBtn.frame = NSMakeRect(x, 6, rW, 26);
         [self.dockRecBtn setNeedsDisplay:YES];
-        x += 70;
+        x += rW + 4;
     }
 
     if (qCount > 0 && !recording) {
@@ -1315,10 +1398,12 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         self.dockSendBtn.fillColor = [NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
         self.dockSendBtn.hoverColor = [NSColor colorWithRed:0.114 green:0.306 blue:0.847 alpha:1.0];
         self.dockSendBtn.pillTitle =
-            self.sending ? @"发送中…" : [NSString stringWithFormat:@"发送 (%lu)", (unsigned long)qCount];
-        self.dockSendBtn.frame = NSMakeRect(x, 6, 78, 26);
+            self.sending ? L(@"发送中…", @"Sending…")
+                         : [NSString stringWithFormat:L(@"发送 (%lu)", @"Send (%lu)"),
+                                                      (unsigned long)qCount];
+        self.dockSendBtn.frame = NSMakeRect(x, 6, 82, 26);
         [self.dockSendBtn setNeedsDisplay:YES];
-        x += 82;
+        x += 86;
     } else if (self.dockToast.length && !recording) {
         self.dockSendBtn.hidden = NO;
         self.dockSendBtn.enabled = NO;
@@ -1479,26 +1564,70 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [self refreshPermissionMenu];
 }
 
+- (void)hideDockForCurrentApp:(id)sender {
+    NSRunningApplication *app = self.lastTargetApp ?: NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSString *bid = app.bundleIdentifier;
+    if (bid.length && ![bid isEqualToString:@"local.agentreview.desktop"]) {
+        arHideDockForBundleId(bid);
+        [self syncFloatingDock];
+        if (self.showingSettings)
+            [self general:nil];
+    }
+}
+
+- (void)clearHiddenDockApps:(id)sender {
+    arClearHiddenDockApps();
+    if (self.showingSettings)
+        [self general:nil];
+    [self syncFloatingDock];
+}
+
 - (void)refreshPermissionMenu {
-    self.recordMenuItem.title = self.recSession ? @"■ 停止当前录屏" : @"选区录屏给 AI";
+    if (self.openClientMenuItem)
+        self.openClientMenuItem.title = L(@"打开 AgentReview…", @"Open AgentReview…");
+    if (self.capMenuItem)
+        self.capMenuItem.title = L(@"点选 / 框选批注", @"Annotate Screen");
+    if (self.pasteMenuItem)
+        self.pasteMenuItem.title = L(@"从剪贴板批注", @"Annotate from Clipboard");
+    self.recordMenuItem.title =
+        self.recSession ? L(@"■ 停止当前录屏", @"■ Stop Recording")
+                        : L(@"选区录屏给 AI", @"Record Screen Region");
     if (self.queue.count > 0) {
         self.queueSendItem.hidden = NO;
         self.queueSendItem.title = [NSString
-            stringWithFormat:@"立即发送待发队列 (%lu 条)", (unsigned long)self.queue.count];
+            stringWithFormat:L(@"立即发送待发队列 (%lu 条)", @"Send Queue (%lu)"),
+                             (unsigned long)self.queue.count];
         self.queueManageItem.hidden = NO;
         self.queueManageItem.title = [NSString
-            stringWithFormat:@"管理待发队列 (%lu 条)…", (unsigned long)self.queue.count];
+            stringWithFormat:L(@"管理待发队列 (%lu 条)…", @"Manage Queue (%lu)…"),
+                             (unsigned long)self.queue.count];
     } else {
         self.queueSendItem.hidden = YES;
         self.queueManageItem.hidden = YES;
     }
     BOOL dockOn = self.dockEnabled && !self.dockDismissed;
-    self.dockToggleItem.title = dockOn ? @"隐藏窗口悬浮条" : @"显示窗口悬浮条";
+    self.dockToggleItem.title =
+        dockOn ? L(@"隐藏窗口悬浮条", @"Hide Floating Dock")
+               : L(@"显示窗口悬浮条", @"Show Floating Dock");
+    self.dockResetItem.title = L(@"恢复悬浮条自动定位", @"Reset Dock Position");
     self.dockResetItem.hidden = ![NSUserDefaults.standardUserDefaults objectForKey:DockPlacement];
     self.dockMenuQueueItem.hidden = self.queue.count == 0;
     if (self.queue.count > 0) {
         self.dockMenuQueueItem.title = [NSString
-            stringWithFormat:@"管理待发队列 (%lu 条)…", (unsigned long)self.queue.count];
+            stringWithFormat:L(@"管理待发队列 (%lu 条)…", @"Manage Queue (%lu)…"),
+                             (unsigned long)self.queue.count];
+    }
+    if (self.dockMenuHideAppItem) {
+        NSRunningApplication *app = self.lastTargetApp;
+        NSString *name = app.localizedName;
+        if (name.length && app.bundleIdentifier.length &&
+            ![app.bundleIdentifier isEqualToString:@"local.agentreview.desktop"]) {
+            self.dockMenuHideAppItem.hidden = NO;
+            self.dockMenuHideAppItem.title = [NSString
+                stringWithFormat:L(@"不在 %@ 显示悬浮条", @"Hide Dock in %@"), name];
+        } else {
+            self.dockMenuHideAppItem.hidden = YES;
+        }
     }
 }
 
@@ -2665,6 +2794,30 @@ static void flushWindowServer(void) {
     return NO;
 }
 
+- (void)autoRedactSecrets:(id)sender {
+    ARMarkupCanvas *canvas = self.activeCanvas;
+    if (!canvas || !self.pendingSecretRects.count)
+        return;
+    for (NSValue *val in self.pendingSecretRects) {
+        NSRect r = val.rectValue;
+        CGFloat padX = 0.012, padY = 0.014;
+        CGFloat x0 = MAX(0.0, r.origin.x - padX);
+        CGFloat y0 = MAX(0.0, r.origin.y - padY);
+        CGFloat x1 = MIN(1.0, NSMaxX(r) + padX);
+        CGFloat y1 = MIN(1.0, NSMaxY(r) + padY);
+        ARMarkupShape *sh = [ARMarkupShape new];
+        sh.tool = ARMarkupToolRedact;
+        sh.startNorm = NSMakePoint(x0, y0);
+        sh.endNorm = NSMakePoint(x1, y1);
+        [canvas.shapes addObject:sh];
+    }
+    [canvas setNeedsDisplay:YES];
+    if (canvas.onChange)
+        canvas.onChange(canvas.shapes.count);
+    self.pendingSecretRects = nil;
+    self.secretBanner.hidden = YES;
+}
+
 - (void)compose:(NSImage *)img info:(NSMutableDictionary *)info {
     BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
     if (self.target)
@@ -2707,13 +2860,15 @@ static void flushWindowServer(void) {
     bg.state = NSVisualEffectStateActive;
     panel.contentView = bg;
 
-    NSTextField *titleLabel = [NSTextField labelWithString:@"这里怎么改？"];
-    titleLabel.frame = NSMakeRect(20, H - 38, 200, 22);
+    NSTextField *titleLabel =
+        [NSTextField labelWithString:L(@"这里怎么改？", @"What should change?")];
+    titleLabel.frame = NSMakeRect(20, H - 38, 220, 22);
     titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
     titleLabel.textColor = NSColor.labelColor;
     [bg addSubview:titleLabel];
 
-    NSString *agentTag = linked ? (self.label.length ? self.label : @"T3") : @"手动复制";
+    NSString *agentTag =
+        linked ? (self.label.length ? self.label : @"T3") : L(@"手动复制", @"Copy MD");
     NSFont *badgeFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     CGFloat bw = MIN(220, MAX(60, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 20));
     ARPillView *hdrBadge = pillBadge(
@@ -2732,8 +2887,11 @@ static void flushWindowServer(void) {
     [bg addSubview:subLabel];
 
     // Pro visual markup toolbar (View / Arrow / Box / Step Pin / Pen / Mosaic Redact + Colors + Undo/Clear)
+    NSArray<NSString *> *toolLabels = arUseEnglish()
+                                          ? @[ @"View", @"Arrow", @"Box", @"Pin", @"Pen", @"Redact" ]
+                                          : @[ @"查看", @"箭头", @"框选", @"序号", @"画笔", @"打码" ];
     NSSegmentedControl *tools = [NSSegmentedControl
-        segmentedControlWithLabels:@[ @"查看", @"箭头", @"框选", @"序号", @"画笔", @"打码" ]
+        segmentedControlWithLabels:toolLabels
                       trackingMode:NSSegmentSwitchTrackingSelectOne
                             target:self
                             action:@selector(markupToolChanged:)];
@@ -2771,14 +2929,18 @@ static void flushWindowServer(void) {
     }
     self.colorSwatchBtns = swatches;
 
-    NSButton *undoBtn = [NSButton buttonWithTitle:@"撤销" target:self action:@selector(markupUndo:)];
+    NSButton *undoBtn = [NSButton buttonWithTitle:L(@"撤销", @"Undo")
+                                           target:self
+                                           action:@selector(markupUndo:)];
     undoBtn.bezelStyle = NSBezelStyleRounded;
     undoBtn.controlSize = NSControlSizeSmall;
     undoBtn.enabled = NO;
     undoBtn.frame = NSMakeRect(W - 122, H - 89, 48, 22);
     [bg addSubview:undoBtn];
 
-    NSButton *clearBtn = [NSButton buttonWithTitle:@"清除" target:self action:@selector(markupClear:)];
+    NSButton *clearBtn = [NSButton buttonWithTitle:L(@"清除", @"Clear")
+                                            target:self
+                                            action:@selector(markupClear:)];
     clearBtn.bezelStyle = NSBezelStyleRounded;
     clearBtn.controlSize = NSControlSizeSmall;
     clearBtn.enabled = NO;
@@ -2802,12 +2964,58 @@ static void flushWindowServer(void) {
       clearBtn.enabled = count > 0;
     };
     [previewFrame addSubview:canvas];
+
+    // Auto-redact banner for detected API keys / tokens (hidden unless Vision OCR finds secrets)
+    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(8, 8, 268, 28)];
+    sBanner.wantsLayer = YES;
+    sBanner.layer.cornerRadius = 7;
+    sBanner.layer.backgroundColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.92].CGColor;
+    sBanner.layer.borderWidth = 1.0;
+    sBanner.layer.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.65].CGColor;
+    sBanner.hidden = YES;
+    NSTextField *sLbl = [NSTextField labelWithString:@""];
+    sLbl.frame = NSMakeRect(8, 5, 174, 17);
+    sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    sLbl.textColor = [NSColor colorWithRed:0.99 green:0.78 blue:0.32 alpha:1.0];
+    [sBanner addSubview:sLbl];
+    NSButton *redactNow = [NSButton buttonWithTitle:L(@"一键打码", @"Auto-Redact")
+                                             target:self
+                                             action:@selector(autoRedactSecrets:)];
+    redactNow.bezelStyle = NSBezelStyleRounded;
+    redactNow.controlSize = NSControlSizeSmall;
+    redactNow.frame = NSMakeRect(184, 3, 78, 22);
+    [sBanner addSubview:redactNow];
+    [previewFrame addSubview:sBanner];
+    self.secretBanner = sBanner;
+    self.secretLabel = sLbl;
+    self.pendingSecretRects = nil;
+
     [bg addSubview:previewFrame];
     self.activeCanvas = canvas;
 
+    // Async on-device Vision scan for leaked API keys / tokens inside the crop
+    __weak ARMarkupCanvas *weakCanvas = canvas;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSArray<NSValue *> *found = arDetectSecretRects(img);
+      if (!found.count)
+          return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (weakSelf.activeCanvas != weakCanvas || !weakSelf.secretBanner)
+            return;
+        weakSelf.pendingSecretRects = found;
+        weakSelf.secretLabel.stringValue = [NSString
+            stringWithFormat:L(@"⚠ 检测到 %lu 处疑似密钥", @"⚠ %lu secret(s) detected"),
+                             (unsigned long)found.count];
+        weakSelf.secretBanner.hidden = NO;
+      });
+    });
+
     // Quick preset chips
     CGFloat cx = 20;
-    for (NSString *chip in @[ @"间距对齐", @"文案修改", @"颜色对比", @"交互 Bug", @"布局错位" ]) {
+    NSArray<NSString *> *chips =
+        arUseEnglish() ? @[ @"Spacing", @"Copy edit", @"Contrast", @"UI bug", @"Alignment" ]
+                       : @[ @"间距对齐", @"文案修改", @"颜色对比", @"交互 Bug", @"布局错位" ];
+    for (NSString *chip in chips) {
         NSButton *cb = [NSButton buttonWithTitle:chip target:self action:@selector(insertPresetChip:)];
         cb.bezelStyle = NSBezelStyleRecessed;
         cb.controlSize = NSControlSizeSmall;
@@ -2838,7 +3046,9 @@ static void flushWindowServer(void) {
     field.cell.wraps = YES;
     field.cell.scrollable = NO;
     field.stringValue = info[@"text"] ?: @"";
-    field.placeholderString = @"写下修改要求（⇧↩ 换行 · ⌘↩ 发送 · ⌥↩ 加入队列 · ⌘1-6 切工具）";
+    field.placeholderString =
+        L(@"写下修改要求（⇧↩ 换行 · ⌘↩ 发送 · ⌥↩ 加入队列 · ⌘1-6 切工具）",
+          @"Describe the change (⇧↩ newline · ⌘↩ send · ⌥↩ queue · ⌘1-6 tools)");
     field.delegate = self;
     [fieldBox addSubview:field];
     self.activeField = field;
@@ -3086,7 +3296,9 @@ static void flushWindowServer(void) {
       dispatch_semaphore_signal(sem);
     });
     int64_t timeoutSec =
-        [info[@"client"] isEqual:@"apply_update"] ? 180 : (info[@"client"] ? 15 : 48);
+        ([info[@"client"] isEqual:@"apply_update"] || [info[@"client"] isEqual:@"setup_signing"])
+            ? 180
+            : (info[@"client"] ? 15 : 48);
     if (dispatch_semaphore_wait(
             sem, dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC)) != 0) {
         if (task.isRunning)

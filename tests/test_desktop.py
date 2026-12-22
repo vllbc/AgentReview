@@ -272,3 +272,57 @@ def test_resolve_codesign_identity_selection(monkeypatch):
 
     monkeypatch.setenv("AGENTREVIEW_CODESIGN_ID", "Custom Signer")
     assert desktop._resolve_codesign_identity(portable=True) == "Custom Signer"
+
+
+def test_integration_connect_disconnect_and_clean_uninstall(tmp_path, monkeypatch):
+    from agentreview import client as client_mod
+    from agentreview import install as installer
+
+    ar_home = tmp_path / "ar-data"
+    cfg_home = tmp_path / "cfg"
+    ar_home.mkdir()
+    cfg_home.mkdir()
+    (ar_home / "review.db").write_text("keep-unless-purge", encoding="utf-8")
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(ar_home))
+    monkeypatch.setenv("AGENTREVIEW_CONFIG_HOME", str(cfg_home))
+
+    # Pre-populate sibling entries that MUST be preserved on uninstall
+    (cfg_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"other": {"command": "other-bin"}}}),
+        encoding="utf-8",
+    )
+    (cfg_home / ".codex").mkdir(parents=True)
+    (cfg_home / ".codex/config.toml").write_text(
+        '# user comment\n[mcp_servers.other]\ncommand = "other"\n',
+        encoding="utf-8",
+    )
+
+    # Connect via client IPC (same path as macOS GUI button)
+    c_res = client_mod.request({"client": "connect_agent", "target": "claude"})
+    assert c_res["integrations"]["claude"] is True
+    assert c_res["integrations"]["skill"] is True
+    installer.install(target="codex")
+    assert installer.integration_status()["codex"] is True
+
+    # Disconnect only Claude via client IPC; Codex & sibling remain intact
+    d_res = client_mod.request({"client": "disconnect_agent", "target": "claude"})
+    assert d_res["integrations"]["claude"] is False
+    assert d_res["integrations"]["codex"] is True
+    claude_data = json.loads((cfg_home / ".claude.json").read_text(encoding="utf-8"))
+    assert "other" in claude_data["mcpServers"]
+    assert "agentreview" not in claude_data["mcpServers"]
+
+    # Clean uninstall without purge removes Codex & skill but keeps review.db
+    u1 = installer.uninstall(purge=False, remove_app=False)
+    assert u1["ok"] is True and u1["data_preserved"] is True
+    assert installer.integration_status()["codex"] is False
+    assert installer.integration_status()["skill"] is False
+    codex_txt = (cfg_home / ".codex/config.toml").read_text(encoding="utf-8")
+    assert "# user comment" in codex_txt and "[mcp_servers.other]" in codex_txt
+    assert "agentreview" not in codex_txt
+    assert (ar_home / "review.db").exists()
+
+    # Uninstall with purge deletes data directory too
+    u2 = installer.uninstall(purge=True, remove_app=False)
+    assert u2["ok"] is True and u2["data_preserved"] is False
+    assert not ar_home.exists()
