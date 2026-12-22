@@ -95,11 +95,15 @@ def history(limit: int = 30):
                 else ""
             )
             md = ""
+            detail_entries: list[dict] = []
             if kind == "desktop" and batch:
                 entries = []
                 for c in comments:
                     elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
                     el = elems[0] if elems else {}
+                    crop_p = el.get("crop_path") or ""
+                    if crop_p and not Path(crop_p).is_file():
+                        crop_p = ""
                     entries.append(
                         {
                             "text": c.get("text", ""),
@@ -110,18 +114,90 @@ def history(limit: int = 30):
                             "element": el.get("element"),
                             "ocr_text": el.get("ocr_text"),
                             "relative_box": el.get("relative_box"),
-                            "crop_path": el.get("crop_path"),
+                            "crop_path": crop_p or None,
+                        }
+                    )
+                    ctx_parts = [
+                        x
+                        for x in (
+                            el.get("application"),
+                            el.get("url")
+                            or (
+                                Path(el["document"]).name
+                                if el.get("document")
+                                else el.get("window")
+                            ),
+                        )
+                        if x
+                    ]
+                    detail_entries.append(
+                        {
+                            "type": "comment",
+                            "text": c.get("text", ""),
+                            "context": " · ".join(ctx_parts),
+                            "crop_path": crop_p,
+                            "ocr_text": (el.get("ocr_text") or "")[:240],
+                            "created": float(c.get("created") or 0),
                         }
                     )
                 for r in recs:
+                    vp = r.get("path") or ""
+                    if vp and not Path(vp).is_file():
+                        vp = ""
+                    kfs = [k for k in (r.get("keyframe_paths") or []) if Path(k).is_file()]
                     entries.append(
                         {
                             "text": r.get("note", ""),
-                            "video_file_path": r.get("path"),
-                            "keyframe_paths": r.get("keyframe_paths") or [],
+                            "video_file_path": vp or None,
+                            "keyframe_paths": kfs,
+                        }
+                    )
+                    detail_entries.append(
+                        {
+                            "type": "recording",
+                            "text": r.get("note", ""),
+                            "duration_ms": int(r.get("duration_ms") or 0),
+                            "video_path": vp,
+                            "keyframe_paths": kfs,
+                            "created": float(r.get("created") or 0),
                         }
                     )
                 md = messages.desktop_markdown(rid, batch, entries)
+            else:
+                for c in comments:
+                    detail_entries.append(
+                        {
+                            "type": "comment",
+                            "text": c.get("text", ""),
+                            "context": f"Page {c.get('page', 1)}",
+                            "crop_path": "",
+                            "ocr_text": "",
+                            "created": float(c.get("created") or 0),
+                        }
+                    )
+                for r in recs:
+                    vp = r.get("path") or ""
+                    if vp and not Path(vp).is_file():
+                        vp = ""
+                    kfs = [k for k in (r.get("keyframe_paths") or []) if Path(k).is_file()]
+                    detail_entries.append(
+                        {
+                            "type": "recording",
+                            "text": r.get("note", ""),
+                            "duration_ms": int(r.get("duration_ms") or 0),
+                            "video_path": vp,
+                            "keyframe_paths": kfs,
+                            "created": float(r.get("created") or 0),
+                        }
+                    )
+            thumb_path = ""
+            for de in detail_entries:
+                if de["type"] == "comment" and de.get("crop_path"):
+                    thumb_path = de["crop_path"]
+                    break
+                if de["type"] == "recording" and de.get("keyframe_paths"):
+                    thumb_path = de["keyframe_paths"][0]
+                    break
             items.append(
                 {
                     "id": rid,
@@ -133,6 +209,10 @@ def history(limit: int = 30):
                     "completed": bool(s.get("completed")),
                     "agent": s.get("agent") or "手动复制",
                     "count": len(comments) + len(recs),
+                    "shot_count": len(comments),
+                    "rec_count": len(recs),
+                    "thumb_path": thumb_path,
+                    "entries": detail_entries,
                     "created": max(times) if times else 0,
                     "preview": " ".join(first_text.split())[:100],
                     "message": msg,

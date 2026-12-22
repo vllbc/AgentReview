@@ -822,6 +822,7 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(strong) ARSidebar *sidebar;
 @property(strong) ARSheet *detail;
 @property(strong) NSArray *agentRows, *sessions, *historyItems;
+@property NSInteger selectedHistoryIndex;
 @property(strong) NSDictionary *selectedAgent, *chosen;
 @property(copy) NSString *activeAgent, *activeSession, *folder;
 @property(strong) NSTextField *notice;

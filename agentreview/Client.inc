@@ -556,28 +556,272 @@
     self.loadID++;
     self.showingSettings = NO;
     self.showingHistory = YES;
+    self.selectedHistoryIndex = -1;
     [self drawSidebar];
     NSView *v = self.detail;
     CGFloat W = v.bounds.size.width;
     v.subviews = @[];
-    caption(v, @"最近发送", NSMakeRect(28, 20, 300, 30), 22, YES);
-    self.notice = caption(v, @"正在加载最近批注记录…", NSMakeRect(28, 60, W - 56, 20), 13, NO);
+    caption(v, L(@"最近发送", @"History"), NSMakeRect(28, 20, 300, 30), 22, YES);
+    self.notice = caption(v, L(@"正在加载最近批注记录…", @"Loading recent batches…"),
+                          NSMakeRect(28, 60, W - 56, 20), 13, NO);
     [self clientRequest:@{@"client" : @"history", @"limit" : @30}
                    done:^(NSDictionary *reply) {
                      self.historyItems = reply[@"items"] ?: @[];
                      [self drawHistory];
                    }];
 }
-- (void)drawHistory {
-    if (!self.detail || !self.showingHistory)
+- (void)openHistoryDetail:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
         return;
+    self.selectedHistoryIndex = sender.tag;
+    [self drawHistory];
+}
+- (void)backToHistoryList:(id)sender {
+    self.selectedHistoryIndex = -1;
+    [self drawHistory];
+}
+- (void)openHistoryFile:(NSButton *)sender {
+    NSString *path = sender.identifier;
+    if (path.length && [NSFileManager.defaultManager isReadableFileAtPath:path])
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]];
+}
+- (void)revealHistoryFile:(NSButton *)sender {
+    NSString *path = sender.identifier;
+    if (path.length && [NSFileManager.defaultManager fileExistsAtPath:path])
+        [NSWorkspace.sharedWorkspace
+            activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
+}
+- (void)drawHistoryDetail:(NSDictionary *)item index:(NSInteger)idx {
     NSView *v = self.detail;
     CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
     v.subviews = @[];
-    caption(v, @"最近发送", NSMakeRect(pad, 20, 260, 30), 22, YES);
-    caption(v, @"查看近期批注送达状态，随时重新复制结构化 Markdown", NSMakeRect(pad, 54, W - pad * 2 - 90, 19),
-            12.5, NO);
-    control(v, @"刷新", NSMakeRect(W - pad - 68, 22, 68, 28), self, @selector(showHistory:));
+
+    control(v, L(@"← 返回", @"← Back"), NSMakeRect(pad, 20, 76, 28), self,
+            @selector(backToHistoryList:));
+    NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
+    caption(v, title, NSMakeRect(pad + 86, 20, W - pad * 2 - 200, 28), 19, YES);
+
+    NSButton *cpBtn = control(v, L(@"复制全部 MD", @"Copy All MD"),
+                              NSMakeRect(W - pad - 108, 20, 108, 28), self,
+                              @selector(copyHistoryRow:));
+    cpBtn.tag = idx;
+    cpBtn.identifier = @"copyBtn";
+    cpBtn.bezelColor = NSColor.controlAccentColor;
+
+    NSMutableArray *meta = [NSMutableArray array];
+    if ([item[@"agent"] length])
+        [meta addObject:item[@"agent"]];
+    NSInteger shots = [item[@"shot_count"] integerValue];
+    NSInteger recs = [item[@"rec_count"] integerValue];
+    if (shots > 0)
+        [meta addObject:[NSString stringWithFormat:L(@"%ld 张截图", @"%ld screenshot(s)"),
+                                                   (long)shots]];
+    if (recs > 0)
+        [meta addObject:[NSString stringWithFormat:L(@"%ld 段录屏", @"%ld recording(s)"),
+                                                   (long)recs]];
+    NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
+    if (tStr.length)
+        [meta addObject:tStr];
+    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad, 54, W - pad * 2, 18), 12.5,
+            NO);
+
+    CGFloat listH = MAX(160, H - 96);
+    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 82, W - pad * 2, listH));
+    NSView *doc = scroll.documentView;
+    CGFloat cardW = W - pad * 2 - 6;
+    CGFloat y = 4;
+
+    NSArray *entries = [item[@"entries"] isKindOfClass:NSArray.class] ? item[@"entries"] : @[];
+    NSInteger num = 1;
+    for (NSDictionary *entry in entries) {
+        BOOL isRec = [entry[@"type"] isEqual:@"recording"];
+        NSString *noteText = entry[@"text"] ?: @"";
+        NSString *ctx = entry[@"context"] ?: @"";
+        NSString *ocr = entry[@"ocr_text"] ?: @"";
+        NSString *cropPath = entry[@"crop_path"] ?: @"";
+        NSString *videoPath = entry[@"video_path"] ?: @"";
+        NSArray *kfs =
+            [entry[@"keyframe_paths"] isKindOfClass:NSArray.class] ? entry[@"keyframe_paths"] : @[];
+        NSInteger durMs = [entry[@"duration_ms"] integerValue];
+
+        CGFloat cy = 12;
+        CGFloat headerH = 26;
+        cy += headerH + 6;
+        BOOL hasCropImg = !isRec && cropPath.length &&
+                          [NSFileManager.defaultManager isReadableFileAtPath:cropPath];
+        BOOL hasKfs = isRec && kfs.count > 0;
+        CGFloat mediaH = hasCropImg ? 188 : (hasKfs ? 96 : 0);
+        if (mediaH > 0)
+            cy += mediaH + 10;
+
+        NSDictionary *noteAttrs = @{NSFontAttributeName : [NSFont systemFontOfSize:13]};
+        CGFloat textW = cardW - 28;
+        NSString *displayNote = noteText.length ? noteText : L(@"（无文字说明）", @"(No note)");
+        NSRect noteBounds =
+            [displayNote boundingRectWithSize:NSMakeSize(textW, 400)
+                                      options:NSStringDrawingUsesLineFragmentOrigin |
+                                              NSStringDrawingUsesFontLeading
+                                   attributes:noteAttrs];
+        CGFloat noteH = MAX(20, ceil(noteBounds.size.height) + 4);
+        cy += noteH + 8;
+        if (ocr.length)
+            cy += 22;
+        cy += 8;
+
+        NSView *card = [[ARStack alloc] initWithFrame:NSMakeRect(0, y, cardW, cy)];
+        card.wantsLayer = YES;
+        card.layer.cornerRadius = 10;
+        card.layer.borderWidth = 1.0;
+        card.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
+        card.layer.backgroundColor =
+            [NSColor.controlBackgroundColor colorWithAlphaComponent:0.55].CGColor;
+
+        CGFloat innerY = 12;
+        NSString *kindBadge =
+            isRec
+                ? [NSString stringWithFormat:L(@"#%ld 录屏 · %lds", @"#%ld Video · %lds"),
+                                             (long)num, (long)MAX(1, (durMs + 500) / 1000)]
+                : [NSString stringWithFormat:L(@"#%ld 截图批注", @"#%ld Screenshot"), (long)num];
+        ARPillView *kb = pillBadge(
+            card, kindBadge, NSMakeRect(12, innerY + 2, isRec ? 116 : 92, 20),
+            isRec ? NSColor.systemRedColor : NSColor.controlAccentColor,
+            [(isRec ? NSColor.systemRedColor : NSColor.controlAccentColor)
+                colorWithAlphaComponent:0.14]);
+        CGFloat ctxX = NSMaxX(kb.frame) + 10;
+        CGFloat rightBtnX = cardW - 12;
+
+        if (isRec && videoPath.length &&
+            [NSFileManager.defaultManager isReadableFileAtPath:videoPath]) {
+            NSButton *rev = control(card, L(@"访达", @"Finder"),
+                                    NSMakeRect(rightBtnX - 58, innerY - 1, 58, 24), self,
+                                    @selector(revealHistoryFile:));
+            rev.controlSize = NSControlSizeSmall;
+            rev.identifier = videoPath;
+            rightBtnX -= 64;
+            NSButton *play = control(card, L(@"▶ 播放视频", @"▶ Play Video"),
+                                     NSMakeRect(rightBtnX - 94, innerY - 1, 94, 24), self,
+                                     @selector(openHistoryFile:));
+            play.controlSize = NSControlSizeSmall;
+            play.bezelColor = NSColor.controlAccentColor;
+            play.identifier = videoPath;
+            rightBtnX -= 100;
+        } else if (hasCropImg) {
+            NSButton *rev = control(card, L(@"访达", @"Finder"),
+                                    NSMakeRect(rightBtnX - 58, innerY - 1, 58, 24), self,
+                                    @selector(revealHistoryFile:));
+            rev.controlSize = NSControlSizeSmall;
+            rev.identifier = cropPath;
+            rightBtnX -= 64;
+            NSButton *openImg = control(card, L(@"查看大图", @"Open Image"),
+                                        NSMakeRect(rightBtnX - 86, innerY - 1, 86, 24), self,
+                                        @selector(openHistoryFile:));
+            openImg.controlSize = NSControlSizeSmall;
+            openImg.identifier = cropPath;
+            rightBtnX -= 92;
+        }
+        if (ctx.length && rightBtnX > ctxX + 40) {
+            caption(card, ctx, NSMakeRect(ctxX, innerY + 3, rightBtnX - ctxX - 6, 18), 11.5, NO);
+        }
+        innerY += headerH + 6;
+
+        if (hasCropImg) {
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:cropPath];
+            NSButton *imgBtn =
+                [[NSButton alloc] initWithFrame:NSMakeRect(12, innerY, cardW - 24, mediaH)];
+            imgBtn.bordered = NO;
+            imgBtn.title = @"";
+            imgBtn.image = img;
+            imgBtn.imageScaling = NSImageScaleProportionallyDown;
+            imgBtn.target = self;
+            imgBtn.action = @selector(openHistoryFile:);
+            imgBtn.identifier = cropPath;
+            imgBtn.toolTip = L(@"点击用系统预览打开原图", @"Click to open full-size image");
+            imgBtn.wantsLayer = YES;
+            imgBtn.layer.cornerRadius = 8;
+            imgBtn.layer.backgroundColor =
+                [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.85].CGColor;
+            imgBtn.layer.borderWidth = 0.8;
+            imgBtn.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.4].CGColor;
+            imgBtn.layer.masksToBounds = YES;
+            [card addSubview:imgBtn];
+            innerY += mediaH + 10;
+        } else if (hasKfs) {
+            CGFloat kx = 12;
+            NSUInteger maxKf = MIN(kfs.count, (NSUInteger)4);
+            CGFloat kfW = floor((cardW - 24 - (maxKf - 1) * 8) / MAX(1, maxKf));
+            for (NSUInteger i = 0; i < maxKf; i++) {
+                NSString *kp = kfs[i];
+                NSImage *kImg = [[NSImage alloc] initWithContentsOfFile:kp];
+                NSButton *kbBtn =
+                    [[NSButton alloc] initWithFrame:NSMakeRect(kx, innerY, kfW, mediaH)];
+                kbBtn.bordered = NO;
+                kbBtn.title = @"";
+                kbBtn.image = kImg;
+                kbBtn.imageScaling = NSImageScaleProportionallyDown;
+                kbBtn.target = self;
+                kbBtn.action = @selector(openHistoryFile:);
+                kbBtn.identifier = kp;
+                kbBtn.toolTip = L(@"点击查看关键帧", @"Click to open keyframe");
+                kbBtn.wantsLayer = YES;
+                kbBtn.layer.cornerRadius = 6;
+                kbBtn.layer.backgroundColor =
+                    [NSColor.underPageBackgroundColor colorWithAlphaComponent:0.85].CGColor;
+                kbBtn.layer.borderWidth = 0.8;
+                kbBtn.layer.borderColor =
+                    [NSColor.separatorColor colorWithAlphaComponent:0.4].CGColor;
+                kbBtn.layer.masksToBounds = YES;
+                [card addSubview:kbBtn];
+                kx += kfW + 8;
+            }
+            innerY += mediaH + 10;
+        }
+
+        NSTextField *noteLbl = [NSTextField wrappingLabelWithString:displayNote];
+        noteLbl.frame = NSMakeRect(14, innerY, textW, noteH);
+        noteLbl.font = [NSFont systemFontOfSize:13];
+        noteLbl.textColor =
+            noteText.length ? NSColor.labelColor : NSColor.secondaryLabelColor;
+        noteLbl.selectable = YES;
+        [card addSubview:noteLbl];
+        innerY += noteH + 6;
+
+        if (ocr.length) {
+            NSString *ocrLine = [NSString
+                stringWithFormat:@"OCR: %@",
+                                 [ocr stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+            caption(card, ocrLine, NSMakeRect(14, innerY, textW, 16), 11, NO);
+        }
+
+        [doc addSubview:card];
+        y += cy + 12;
+        num++;
+    }
+
+    if (!entries.count) {
+        caption(doc, L(@"该记录暂无明细内容。", @"No detailed items found."),
+                NSMakeRect(12, 24, cardW - 24, 22), 13, NO);
+    }
+    doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, y + 12));
+}
+- (void)drawHistory {
+    if (!self.detail || !self.showingHistory)
+        return;
+    if (self.selectedHistoryIndex >= 0 &&
+        self.selectedHistoryIndex < (NSInteger)self.historyItems.count) {
+        [self drawHistoryDetail:self.historyItems[self.selectedHistoryIndex]
+                          index:self.selectedHistoryIndex];
+        return;
+    }
+    NSView *v = self.detail;
+    CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
+    v.subviews = @[];
+    caption(v, L(@"最近发送", @"History"), NSMakeRect(pad, 20, 260, 30), 22, YES);
+    caption(v,
+            L(@"点击任意记录查看全部截图、录屏与批注详情，或直接复制 Markdown",
+              @"Click any batch to view all screenshots, recordings & notes, or copy Markdown"),
+            NSMakeRect(pad, 54, W - pad * 2 - 90, 19), 12.5, NO);
+    control(v, L(@"刷新", @"Refresh"), NSMakeRect(W - pad - 76, 22, 76, 28), self,
+            @selector(showHistory:));
 
     CGFloat listH = MAX(140, H - 104);
     NSScrollView *list = scroller(v, NSMakeRect(pad, 88, W - pad * 2, listH));
@@ -585,31 +829,49 @@
     CGFloat rowW = W - pad * 2 - 4;
     NSInteger n = 0;
     for (NSDictionary *item in self.historyItems) {
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 68, rowW, 63), self, @selector(copyHistoryRow:),
-                             n, NO, item[@"name"]);
+        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 76, rowW, 70), self,
+                             @selector(openHistoryDetail:), n, NO, item[@"name"]);
+        NSString *thumbPath = item[@"thumb_path"] ?: @"";
+        BOOL hasThumb = thumbPath.length &&
+                        [NSFileManager.defaultManager isReadableFileAtPath:thumbPath];
+        CGFloat textX = 12;
+        if (hasThumb) {
+            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 10, 74, 50)];
+            iv.image = [[NSImage alloc] initWithContentsOfFile:thumbPath];
+            iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+            iv.wantsLayer = YES;
+            iv.layer.cornerRadius = 6;
+            iv.layer.masksToBounds = YES;
+            iv.layer.borderWidth = 0.6;
+            iv.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
+            [r addSubview:iv];
+            textX = 94;
+        }
+
         NSString *title = item[@"preview"];
         if (!title.length)
-            title = item[@"name"] ?: @"桌面批注";
-        caption(r, title, NSMakeRect(12, 8, rowW - 186, 20), 13.5, YES);
+            title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
+        caption(r, title, NSMakeRect(textX, 11, rowW - textX - 186, 20), 13.5, YES);
 
-        NSString *statusLabel = @"已记录";
+        NSString *statusLabel = L(@"已记录", @"Saved");
         NSColor *statusColor = NSColor.secondaryLabelColor;
         if ([item[@"completed"] boolValue]) {
-            statusLabel = @"已完成";
+            statusLabel = L(@"已完成", @"Done");
             statusColor = NSColor.systemGreenColor;
         } else if ([item[@"delivery"] isEqual:@"sent"] || [item[@"delivery"] isEqual:@"launched"]) {
-            statusLabel = @"已送达";
+            statusLabel = L(@"已送达", @"Sent");
             statusColor = NSColor.systemBlueColor;
         } else if ([item[@"delivery"] isEqual:@"local"]) {
-            statusLabel = @"已复制";
+            statusLabel = L(@"已复制", @"Copied");
             statusColor = NSColor.secondaryLabelColor;
         } else if ([item[@"delivery"] isEqual:@"blocked"] || [item[@"delivery"] isEqual:@"uncertain"]) {
-            statusLabel = @"待确认";
+            statusLabel = L(@"待确认", @"Pending");
             statusColor = NSColor.systemOrangeColor;
         }
-        pillBadge(r, statusLabel, NSMakeRect(rowW - 168, 21, 56, 20), statusColor,
+        pillBadge(r, statusLabel, NSMakeRect(rowW - 172, 25, 58, 20), statusColor,
                   [statusColor colorWithAlphaComponent:0.14]);
-        NSButton *cpBtn = control(r, @"复制 MD", NSMakeRect(rowW - 104, 18, 92, 26), self,
+        NSButton *cpBtn = control(r, L(@"复制 MD", @"Copy MD"),
+                                  NSMakeRect(rowW - 106, 22, 94, 26), self,
                                   @selector(copyHistoryRow:));
         cpBtn.tag = n;
         cpBtn.identifier = @"copyBtn";
@@ -617,20 +879,26 @@
         NSMutableArray *meta = [NSMutableArray array];
         if ([item[@"agent"] length])
             [meta addObject:item[@"agent"]];
-        if ([item[@"count"] integerValue] > 0)
-            [meta addObject:[NSString stringWithFormat:@"%ld 条", (long)[item[@"count"] integerValue]]];
+        NSInteger shots = [item[@"shot_count"] integerValue];
+        NSInteger recs = [item[@"rec_count"] integerValue];
+        if (shots > 0)
+            [meta addObject:[NSString stringWithFormat:L(@"%ld 图", @"%ld shot"), (long)shots]];
+        if (recs > 0)
+            [meta addObject:[NSString stringWithFormat:L(@"%ld 录屏", @"%ld video"), (long)recs]];
         NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
         if (tStr.length)
             [meta addObject:tStr];
         if ([item[@"delivery_error"] length])
             r.toolTip = item[@"delivery_error"];
-        caption(r, [meta componentsJoinedByString:@" · "], NSMakeRect(12, 34, rowW - 188, 17), 11.5,
-                NO);
+        caption(r, [meta componentsJoinedByString:@" · "],
+                NSMakeRect(textX, 38, rowW - textX - 188, 17), 11.5, NO);
         n++;
     }
-    doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, n * 68));
+    doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, n * 76));
     if (!n)
-        caption(doc, @"还没有发送过批注，按 ⌥⇧A 开始第一次桌面批注吧。",
+        caption(doc,
+                L(@"还没有发送过批注，按 ⌥⇧A 开始第一次桌面批注吧。",
+                  @"No annotations sent yet. Press ⌥⇧A anywhere to start."),
                 NSMakeRect(12, 36, rowW - 24, 24), 13.5, NO);
 }
 - (void)copyHistoryRow:(NSButton *)sender {
@@ -651,10 +919,12 @@
             }
         }
     }
-    targetBtn.title = @"已复制 ✓";
+    NSString *prevTitle = targetBtn.title;
+    NSString *copiedLbl = L(@"已复制 ✓", @"Copied ✓");
+    targetBtn.title = copiedLbl;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      if ([targetBtn.title isEqual:@"已复制 ✓"])
-          targetBtn.title = @"复制 MD";
+      if ([targetBtn.title isEqual:copiedLbl])
+          targetBtn.title = prevTitle ?: L(@"复制 MD", @"Copy MD");
     });
 }
 - (void)general:(id)sender {

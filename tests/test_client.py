@@ -80,22 +80,47 @@ def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
 
 def test_client_history(monkeypatch, tmp_path):
     import base64
+    from pathlib import Path
 
     from test_review import img
 
     from agentreview import desktop
 
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    fake_mov = tmp_path / "demo.mov"
+    fake_mov.write_bytes(b"\x00\x00\x00\x14ftypqt  " + b"0" * 2048)
+    monkeypatch.setattr(desktop.shutil, "which", lambda _: None)
     res = desktop.send(
         {
-            "application": "Brave",
-            "text": "调整按钮圆角",
-            "png": base64.b64encode(img()[1]).decode(),
+            "items": [
+                {
+                    "application": "Brave",
+                    "url": "https://localhost:3000/home",
+                    "text": "调整按钮圆角",
+                    "ocr_text": "Submit",
+                    "png": base64.b64encode(img()[1]).decode(),
+                },
+                {
+                    "application": "Brave",
+                    "text": "hover 闪烁录屏",
+                    "video_path": str(fake_mov),
+                    "duration_ms": 4200,
+                },
+            ]
         },
         None,
     )
     hist = client.request({"client": "history", "limit": 10})["items"]
     assert len(hist) == 1
-    assert hist[0]["id"] == res["id"]
-    assert hist[0]["preview"] == "调整按钮圆角"
-    assert "# AgentReview 桌面批注" in hist[0]["markdown"]
+    item = hist[0]
+    assert item["id"] == res["id"]
+    assert item["preview"] == "调整按钮圆角"
+    assert item["shot_count"] == 1 and item["rec_count"] == 1
+    assert Path(item["thumb_path"]).is_file()
+    assert len(item["entries"]) == 2
+    shot_entry, rec_entry = item["entries"]
+    assert shot_entry["type"] == "comment" and shot_entry["text"] == "调整按钮圆角"
+    assert Path(shot_entry["crop_path"]).is_file()
+    assert rec_entry["type"] == "recording" and rec_entry["duration_ms"] == 4200
+    assert Path(rec_entry["video_path"]).is_file()
+    assert "# AgentReview 桌面批注" in item["markdown"]
