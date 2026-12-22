@@ -253,8 +253,46 @@ def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> 
     return str(out)
 
 
+_HISTORY_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+
+def _db_signature() -> tuple:
+    db_file = agents.home() / "review.db"
+    wal_file = agents.home() / "review.db-wal"
+    sig = []
+    for p in (db_file, wal_file):
+        try:
+            st = p.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((0, 0))
+    return tuple(sig)
+
+
+def _history_files_present(result: dict) -> bool:
+    for item in result.get("items") or ():
+        tp = item.get("thumb_path")
+        if tp and not Path(tp).is_file():
+            return False
+        for ent in item.get("entries") or ():
+            cp = ent.get("crop_path")
+            if cp and not Path(cp).is_file():
+                return False
+            vp = ent.get("video_path")
+            if vp and not Path(vp).is_file():
+                return False
+    return True
+
+
 def history(limit: int = 30):
     from .server import db, page_elements
+
+    cache_key = (str(agents.home()), int(limit))
+    sig = _db_signature()
+    with _CACHE_LOCK:
+        cached = _HISTORY_CACHE.get(cache_key)
+        if cached and cached[0] == sig and _history_files_present(cached[1]):
+            return cached[1]
 
     items = []
     with db() as con:
@@ -291,11 +329,14 @@ def history(limit: int = 30):
             )
             md = ""
             detail_entries: list[dict] = []
+            first_screen_rect = None
             if kind == "desktop" and batch:
                 entries = []
-                for c in comments:
+                for idx_c, c in enumerate(comments):
                     elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
                     el = elems[0] if elems else {}
+                    if idx_c == 0 and isinstance(el.get("screen_rect"), list) and len(el["screen_rect"]) == 4:
+                        first_screen_rect = el["screen_rect"]
                     crop_p = _materialize_crop(con, rid, c, el.get("crop_path") or "")
                     entries.append(
                         {
@@ -412,46 +453,18 @@ def history(limit: int = 30):
                     "thumb_path": thumb_path,
                     "entries": detail_entries,
                     "verification": s.get("verification"),
-                    "can_verify": bool(
-                        kind == "desktop"
-                        and comments
-                        and (
-                            (
-                                elems0 := page_elements(
-                                    con,
-                                    rid,
-                                    comments[0].get("version", 1),
-                                    comments[0].get("page", 1),
-                                )
-                            )
-                            and isinstance(elems0[0].get("screen_rect"), list)
-                            and len(elems0[0]["screen_rect"]) == 4
-                        )
-                    ),
-                    "screen_rect": (
-                        elems0[0]["screen_rect"]
-                        if (
-                            kind == "desktop"
-                            and comments
-                            and (
-                                elems0 := page_elements(
-                                    con,
-                                    rid,
-                                    comments[0].get("version", 1),
-                                    comments[0].get("page", 1),
-                                )
-                            )
-                            and isinstance(elems0[0].get("screen_rect"), list)
-                        )
-                        else None
-                    ),
+                    "can_verify": bool(first_screen_rect),
+                    "screen_rect": first_screen_rect,
                     "created": max(times) if times else 0,
                     "preview": " ".join(first_text.split())[:100],
                     "message": msg,
                     "markdown": md or msg,
                 }
             )
-    return {"items": items}
+    result = {"items": items}
+    with _CACHE_LOCK:
+        _HISTORY_CACHE[cache_key] = (_db_signature(), result)
+    return result
 
 
 def request(data):

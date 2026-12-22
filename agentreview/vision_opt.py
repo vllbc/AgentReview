@@ -82,7 +82,10 @@ def estimate_vision_tokens(width: int, height: int) -> dict[str, int]:
 
 
 def optimize_image_for_ai(
-    raw_png_bytes: bytes, mode: str | None = None
+    raw_png_bytes: bytes,
+    mode: str | None = None,
+    *,
+    orig_size: tuple[int, int] | list[int] | None = None,
 ) -> tuple[bytes, dict]:
     """Downscale Retina captures to 28px-aligned dimensions while keeping UI text crisp."""
     active_mode = mode if mode in VISION_MODES else vision_mode()
@@ -90,21 +93,33 @@ def optimize_image_for_ai(
     with Image.open(io.BytesIO(raw_png_bytes)) as im:
         if im.format != "PNG" or im.width * im.height > 32_000_000:
             raise ValueError("请选择较小的截图")
-        orig_w, orig_h = im.size
+        cur_w, cur_h = im.size
+        if (
+            isinstance(orig_size, (list, tuple))
+            and len(orig_size) == 2
+            and int(orig_size[0]) >= cur_w
+            and int(orig_size[1]) >= cur_h
+        ):
+            orig_w, orig_h = int(orig_size[0]), int(orig_size[1])
+        else:
+            orig_w, orig_h = cur_w, cur_h
         before_tok = estimate_vision_tokens(orig_w, orig_h)
-        rgb = im.convert("RGB")
-        new_w, new_h = orig_w, orig_h
-        if max_side and max(orig_w, orig_h) > max_side:
-            ratio = max_side / float(max(orig_w, orig_h))
+        new_w, new_h = cur_w, cur_h
+        if max_side and max(cur_w, cur_h) > max_side:
+            rgb = im.convert("RGB")
+            ratio = max_side / float(max(cur_w, cur_h))
             # Align to 28px grid when large enough so Claude never wastes partial patches
-            raw_w = max(28, round(orig_w * ratio))
-            raw_h = max(28, round(orig_h * ratio))
+            raw_w = max(28, round(cur_w * ratio))
+            raw_h = max(28, round(cur_h * ratio))
             new_w = max(28, (raw_w // 28) * 28) if raw_w >= 84 else raw_w
             new_h = max(28, (raw_h // 28) * 28) if raw_h >= 84 else raw_h
-            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        out = io.BytesIO()
-        rgb.save(out, "PNG", optimize=True, compress_level=6)
-        out_bytes = out.getvalue()
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.BICUBIC)
+            out = io.BytesIO()
+            rgb.save(out, "PNG", optimize=False, compress_level=1)
+            out_bytes = out.getvalue()
+        else:
+            # Already within target bounds (e.g. pre-scaled in native CoreGraphics) -> zero re-encode!
+            out_bytes = raw_png_bytes
     after_tok = estimate_vision_tokens(new_w, new_h)
     saved_claude = max(0, before_tok["claude"] - after_tok["claude"])
     saved_openai = max(0, before_tok["openai"] - after_tok["openai"])
@@ -152,9 +167,9 @@ def dedup_keyframes(
                 ratio = max_side / float(max(rgb.size))
                 nw = max(28, (round(rgb.width * ratio) // 28) * 28)
                 nh = max(28, (round(rgb.height * ratio) // 28) * 28)
-                rgb = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+                rgb = rgb.resize((nw, nh), Image.Resampling.BICUBIC)
             buf = io.BytesIO()
-            rgb.save(buf, "PNG", optimize=True, compress_level=6)
+            rgb.save(buf, "PNG", optimize=False, compress_level=1)
             kept_bytes.append(buf.getvalue())
             kept_imgs.append(rgb)
             tokens_after += estimate_vision_tokens(*rgb.size)["claude"]

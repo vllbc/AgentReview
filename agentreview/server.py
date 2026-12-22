@@ -96,6 +96,10 @@ def db(write=False):
                     "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
                 )
             _INIT_DBS.add(key)
+        with suppress(sqlite3.Error):
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA temp_store=MEMORY")
+            con.execute("PRAGMA mmap_size=67108864")
         with con:
             if write:
                 con.execute("BEGIN IMMEDIATE")

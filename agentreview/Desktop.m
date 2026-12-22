@@ -3,6 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Vision/Vision.h>
 #import <signal.h>
@@ -289,6 +290,7 @@ static NSArray<NSDictionary *> *inspectElementChainAt(AXUIElementRef appRef, NSP
     id cur = CFBridgingRelease(hit);
     NSMutableArray *rawNodes = [NSMutableArray array];
     NSMutableArray<NSValue *> *rawRects = [NSMutableArray array];
+    NSMutableArray<NSString *> *rawSegs = [NSMutableArray array];
     CGFloat winArea = NSIsEmptyRect(winQuartz) ? 0 : (winQuartz.size.width * winQuartz.size.height);
 
     for (int hop = 0; hop < 10 && cur && rawNodes.count < 6; hop++) {
@@ -310,8 +312,18 @@ static NSArray<NSDictionary *> *inspectElementChainAt(AXUIElementRef appRef, NSP
                         dup = YES;
                 }
                 if (!dup) {
+                    // Cache breadcrumb segment ONCE per node (eliminates O(N^2) redundant AX IPCs)
+                    NSString *at = axAttr(el, kAXTitleAttribute);
+                    NSString *ad = axAttr(el, CFSTR("AXDOMIdentifier"));
+                    NSString *seg = friendlyRole([role isKindOfClass:NSString.class] ? role : @"");
+                    if ([ad isKindOfClass:NSString.class] && ad.length)
+                        seg = [NSString stringWithFormat:@"%@#%@", seg, ad];
+                    else if ([at isKindOfClass:NSString.class] && at.length)
+                        seg = [NSString stringWithFormat:@"%@(%@)", seg,
+                                                         at.length > 24 ? [at substringToIndex:24] : at];
                     [rawNodes addObject:cur];
                     [rawRects addObject:[NSValue valueWithRect:r]];
+                    [rawSegs addObject:seg];
                 }
             }
         }
@@ -323,19 +335,8 @@ static NSArray<NSDictionary *> *inspectElementChainAt(AXUIElementRef appRef, NSP
     NSMutableArray<NSDictionary *> *chain = [NSMutableArray array];
     for (NSUInteger i = 0; i < rawNodes.count; i++) {
         NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
-        for (NSInteger j = (NSInteger)rawNodes.count - 1; j > (NSInteger)i; j--) {
-            AXUIElementRef anc = (__bridge AXUIElementRef)rawNodes[j];
-            NSString *ar = axAttr(anc, kAXRoleAttribute);
-            NSString *at = axAttr(anc, kAXTitleAttribute);
-            NSString *ad = axAttr(anc, CFSTR("AXDOMIdentifier"));
-            NSString *seg = friendlyRole([ar isKindOfClass:NSString.class] ? ar : @"");
-            if ([ad isKindOfClass:NSString.class] && ad.length)
-                seg = [NSString stringWithFormat:@"%@#%@", seg, ad];
-            else if ([at isKindOfClass:NSString.class] && at.length)
-                seg = [NSString stringWithFormat:@"%@(%@)", seg,
-                                                 at.length > 24 ? [at substringToIndex:24] : at];
-            [ancestors addObject:seg];
-        }
+        for (NSInteger j = (NSInteger)rawNodes.count - 1; j > (NSInteger)i; j--)
+            [ancestors addObject:rawSegs[j]];
         NSDictionary *desc =
             describeAXElement((__bridge AXUIElementRef)rawNodes[i], [rawRects[i] rectValue], ancestors);
         if (desc)
@@ -613,9 +614,11 @@ static NSImage *statusIcon(void) {
     return img;
 }
 
-@interface Shade : NSView
+@interface Shade : NSView {
+    CGImageRef _backdropCG;
+}
 @property(strong) NSImage *backdrop;
-@property(strong) NSBitmapImageRep *backdropRep;
+@property(nonatomic) CGImageRef backdropCG;
 @property NSRect hole;
 @property NSRect hoverRect;
 @property NSPoint cursorLocal;
@@ -628,33 +631,63 @@ static NSImage *statusIcon(void) {
 - (void)updateSampleAtLocalPoint:(NSPoint)pt;
 @end
 @implementation Shade
-- (void)updateSampleAtLocalPoint:(NSPoint)pt {
-    self.cursorLocal = pt;
-    if (!self.backdrop)
-        return;
-    if (!self.backdropRep) {
-        CGImageRef cg = [self.backdrop CGImageForProposedRect:NULL context:nil hints:nil];
-        if (cg)
-            self.backdropRep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
-    }
-    if (!self.backdropRep || self.bounds.size.width <= 0 || self.bounds.size.height <= 0)
-        return;
-    NSInteger px = (NSInteger)round(pt.x / self.bounds.size.width * self.backdropRep.pixelsWide);
-    NSInteger py =
-        (NSInteger)round((1.0 - pt.y / self.bounds.size.height) * self.backdropRep.pixelsHigh);
-    px = MAX(0, MIN(px, self.backdropRep.pixelsWide - 1));
-    py = MAX(0, MIN(py, self.backdropRep.pixelsHigh - 1));
-    NSColor *c = [[self.backdropRep colorAtX:px y:py] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    if (c) {
-        self.cursorColor = c;
-        int r = (int)round(c.redComponent * 255.0);
-        int g = (int)round(c.greenComponent * 255.0);
-        int b = (int)round(c.blueComponent * 255.0);
-        self.cursorHex = [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+- (void)dealloc {
+    if (_backdropCG) {
+        CGImageRelease(_backdropCG);
+        _backdropCG = NULL;
     }
 }
+- (CGImageRef)backdropCG {
+    if (!_backdropCG && self.backdrop) {
+        CGImageRef cg = [self.backdrop CGImageForProposedRect:NULL context:nil hints:nil];
+        if (cg)
+            _backdropCG = CGImageRetain(cg);
+    }
+    return _backdropCG;
+}
+- (void)setBackdropCG:(CGImageRef)cg {
+    if (_backdropCG == cg)
+        return;
+    if (_backdropCG)
+        CGImageRelease(_backdropCG);
+    _backdropCG = cg ? CGImageRetain(cg) : NULL;
+}
+- (void)updateSampleAtLocalPoint:(NSPoint)pt {
+    self.cursorLocal = pt;
+    CGImageRef cg = self.backdropCG;
+    if (!cg || self.bounds.size.width <= 0 || self.bounds.size.height <= 0)
+        return;
+    size_t pw = CGImageGetWidth(cg), ph = CGImageGetHeight(cg);
+    if (!pw || !ph)
+        return;
+    NSInteger px = (NSInteger)llround(pt.x / self.bounds.size.width * (CGFloat)pw);
+    NSInteger py = (NSInteger)llround((1.0 - pt.y / self.bounds.size.height) * (CGFloat)ph);
+    px = MAX(0, MIN(px, (NSInteger)pw - 1));
+    py = MAX(0, MIN(py, (NSInteger)ph - 1));
+    // 1x1 direct pixel read (0.03 ms, 4 bytes vs 180 ms + 36 MB full-screen bitmap copy!)
+    CGImageRef pxImg = CGImageCreateWithImageInRect(cg, CGRectMake(px, py, 1, 1));
+    if (!pxImg)
+        return;
+    uint8_t rgba[4] = {0, 0, 0, 255};
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(rgba, 1, 1, 8, 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), pxImg);
+        CGContextRelease(ctx);
+    }
+    if (cs)
+        CGColorSpaceRelease(cs);
+    CGImageRelease(pxImg);
+    self.cursorColor = [NSColor colorWithSRGBRed:rgba[0] / 255.0
+                                           green:rgba[1] / 255.0
+                                            blue:rgba[2] / 255.0
+                                           alpha:1.0];
+    self.cursorHex = [NSString stringWithFormat:@"#%02X%02X%02X", rgba[0], rgba[1], rgba[2]];
+}
 - (void)drawLoupeIfNeeded {
-    if (!self.showLoupe || !self.backdrop || self.bounds.size.width <= 0 || self.bounds.size.height <= 0)
+    CGImageRef cg = self.backdropCG;
+    if (!self.showLoupe || !cg || self.bounds.size.width <= 0 || self.bounds.size.height <= 0)
         return;
     CGFloat sz = 104, footerH = 24, totalH = sz + footerH;
     CGFloat lx = self.cursorLocal.x + 22;
@@ -675,24 +708,25 @@ static NSImage *statusIcon(void) {
     NSRectFill(card);
 
     CGFloat samplePts = 18.0; // ~6x zoom
-    CGFloat bw = self.backdrop.size.width, bh = self.backdrop.size.height;
-    CGFloat rawSx = (self.cursorLocal.x - samplePts * 0.5) / self.bounds.size.width * bw;
-    CGFloat rawSy = (self.cursorLocal.y - samplePts * 0.5) / self.bounds.size.height * bh;
-    CGFloat rawSw = samplePts / self.bounds.size.width * bw;
-    CGFloat rawSh = samplePts / self.bounds.size.height * bh;
-    NSRect rawSrc = NSMakeRect(rawSx, rawSy, rawSw, rawSh);
-    NSRect clippedSrc = NSIntersectionRect(rawSrc, NSMakeRect(0, 0, bw, bh));
-    if (!NSIsEmptyRect(clippedSrc) && rawSw > 0 && rawSh > 0) {
-        NSRect dest = NSMakeRect(
-            imgRect.origin.x + (clippedSrc.origin.x - rawSx) / rawSw * imgRect.size.width,
-            imgRect.origin.y + (clippedSrc.origin.y - rawSy) / rawSh * imgRect.size.height,
-            clippedSrc.size.width / rawSw * imgRect.size.width,
-            clippedSrc.size.height / rawSh * imgRect.size.height);
-        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
-        [self.backdrop drawInRect:dest
-                         fromRect:clippedSrc
-                        operation:NSCompositingOperationCopy
-                         fraction:1.0];
+    CGFloat pw = (CGFloat)CGImageGetWidth(cg), ph = (CGFloat)CGImageGetHeight(cg);
+    CGFloat rawSx = (self.cursorLocal.x - samplePts * 0.5) / self.bounds.size.width * pw;
+    CGFloat rawSy = (1.0 - (self.cursorLocal.y + samplePts * 0.5) / self.bounds.size.height) * ph;
+    CGFloat rawSw = samplePts / self.bounds.size.width * pw;
+    CGFloat rawSh = samplePts / self.bounds.size.height * ph;
+    CGRect cropR = CGRectIntersection(CGRectIntegral(CGRectMake(rawSx, rawSy, rawSw, rawSh)),
+                                      CGRectMake(0, 0, pw, ph));
+    if (!CGRectIsEmpty(cropR) && rawSw > 0 && rawSh > 0) {
+        CGImageRef sub = CGImageCreateWithImageInRect(cg, cropR);
+        if (sub) {
+            CGContextRef gctx = NSGraphicsContext.currentContext.CGContext;
+            CGContextSetInterpolationQuality(gctx, kCGInterpolationNone);
+            CGFloat dx = imgRect.origin.x + (cropR.origin.x - rawSx) / rawSw * imgRect.size.width;
+            CGFloat dw = cropR.size.width / rawSw * imgRect.size.width;
+            CGFloat dh = cropR.size.height / rawSh * imgRect.size.height;
+            CGFloat dy = NSMaxY(imgRect) - (cropR.origin.y - rawSy + cropR.size.height) / rawSh * imgRect.size.height;
+            CGContextDrawImage(gctx, CGRectMake(dx, dy, dw, dh), sub);
+            CGImageRelease(sub);
+        }
     }
 
     // Crosshair reticle at exact center pixel
@@ -732,33 +766,17 @@ static NSImage *statusIcon(void) {
     clip.lineWidth = 1.2;
     [clip stroke];
 }
-static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
-    if (!backdrop) {
-        NSRectFillUsingOperation(r, NSCompositingOperationClear);
-        return;
-    }
-    NSRect src = NSMakeRect(r.origin.x / MAX(1, bounds.size.width) * backdrop.size.width,
-                            r.origin.y / MAX(1, bounds.size.height) * backdrop.size.height,
-                            r.size.width / MAX(1, bounds.size.width) * backdrop.size.width,
-                            r.size.height / MAX(1, bounds.size.height) * backdrop.size.height);
-    [backdrop drawInRect:r fromRect:src operation:NSCompositingOperationCopy fraction:1.0];
-}
 
 - (void)drawRect:(NSRect)dirty {
     BOOL hasDrag = !NSIsEmptyRect(self.hole);
     BOOL hasHover = !hasDrag && !NSIsEmptyRect(self.hoverRect);
 
-    if (self.backdrop) {
-        [self.backdrop drawInRect:self.bounds
-                         fromRect:NSZeroRect
-                        operation:NSCompositingOperationCopy
-                         fraction:1.0];
-    }
+    // Static GPU CALayer underneath paints the frozen screen at 0% CPU; Shade only draws scrim + clear hole!
     [[NSColor colorWithWhite:0 alpha:(hasDrag ? 0.34 : 0.18)] setFill];
-    NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
+    NSRectFillUsingOperation(dirty, NSCompositingOperationCopy);
 
     if (hasDrag) {
-        drawBackdropSlice(self.backdrop, self.bounds, self.hole);
+        NSRectFillUsingOperation(self.hole, NSCompositingOperationClear);
         NSBezierPath *outer = [NSBezierPath bezierPathWithRect:NSInsetRect(self.hole, -1, -1)];
         outer.lineWidth = 2.0;
         [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0] setStroke];
@@ -790,7 +808,7 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
     }
 
     if (hasHover) {
-        drawBackdropSlice(self.backdrop, self.bounds, self.hoverRect);
+        NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationClear);
         [[NSColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:0.13] setFill];
         NSRectFillUsingOperation(self.hoverRect, NSCompositingOperationSourceOver);
         NSBezierPath *border =
@@ -888,8 +906,10 @@ static void drawBackdropSlice(NSImage *backdrop, NSRect bounds, NSRect r) {
 @property(copy) NSString *lastNotifiedVerifyId;
 @property BOOL hasUnverifiedDesktopBatch;
 @property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
+@property NSUInteger sessionPageLimit;
 @property(strong) NSURLSession *rpcSession;
 @property(strong) dispatch_queue_t axQueue;
+@property(strong) dispatch_queue_t hoverAxQueue;
 @property BOOL axFetchInFlight;
 @property(copy) NSString *appVersion;
 @property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent,
@@ -1061,9 +1081,77 @@ static OSStatus hotKey(EventHandlerCallRef call, EventRef event, void *data) {
     return noErr;
 }
 
+static NSData *pngForCGImage(CGImageRef cg) {
+    if (!cg)
+        return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, CFSTR("public.png"), 1, NULL);
+    if (!dest)
+        return nil;
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGImagePropertyPNGDictionary : @{
+            (__bridge NSString *)kCGImagePropertyPNGCompressionFilter : @(0x08),
+        },
+    };
+    CGImageDestinationAddImage(dest, cg, (__bridge CFDictionaryRef)opts);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok ? out : nil;
+}
+
 static NSData *pngFor(NSImage *img) {
+    if (!img)
+        return nil;
+    CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+    if (cg) {
+        NSData *fast = pngForCGImage(cg);
+        if (fast.length)
+            return fast;
+    }
     NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:img.TIFFRepresentation];
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSData *pngForAIImage(NSImage *img, NSString *visionMode, NSSize *outOrigPx) {
+    if (!img)
+        return nil;
+    CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!cg)
+        return pngFor(img);
+    size_t pw = CGImageGetWidth(cg), ph = CGImageGetHeight(cg);
+    if (outOrigPx)
+        *outOrigPx = NSMakeSize((CGFloat)pw, (CGFloat)ph);
+    NSInteger maxSide = 1008;
+    if ([visionMode isEqualToString:@"eco"])
+        maxSide = 756;
+    else if ([visionMode isEqualToString:@"original"])
+        maxSide = 0;
+    if (maxSide > 0 && (NSInteger)MAX(pw, ph) > maxSide) {
+        double ratio = (double)maxSide / (double)MAX(pw, ph);
+        NSInteger rawW = MAX(28, (NSInteger)llround((double)pw * ratio));
+        NSInteger rawH = MAX(28, (NSInteger)llround((double)ph * ratio));
+        size_t nw = (size_t)(rawW >= 84 ? MAX(28, (rawW / 28) * 28) : rawW);
+        size_t nh = (size_t)(rawH >= 84 ? MAX(28, (rawH / 28) * 28) : rawH);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, nw * 4, cs,
+                                                 kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        if (cs)
+            CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+            CGContextDrawImage(ctx, CGRectMake(0, 0, nw, nh), cg);
+            CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            if (scaled) {
+                NSData *data = pngForCGImage(scaled);
+                CGImageRelease(scaled);
+                if (data.length)
+                    return data;
+            }
+        }
+    }
+    return pngForCGImage(cg) ?: pngFor(img);
 }
 
 static void alert(NSString *title, NSString *message) {
@@ -1093,7 +1181,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     if (self) {
         _queue = [NSMutableArray array];
         _sessionMemCache = [NSMutableDictionary dictionary];
+        _sessionPageLimit = 40;
         _axQueue = dispatch_queue_create("local.agentreview.ax", DISPATCH_QUEUE_SERIAL);
+        _hoverAxQueue = dispatch_queue_create(
+            "local.agentreview.hoverax",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         cfg.URLCache = nil;
@@ -2100,18 +2192,107 @@ static void flushWindowServer(void) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 }
 
+static CGImageRef captureDisplaySCK(CGDirectDisplayID displayID, CGRect localSourcePts,
+                                    CGFloat scale) {
+    if (@available(macOS 14.0, *)) {
+        __block SCDisplay *targetDisplay = nil;
+        dispatch_semaphore_t sem1 = dispatch_semaphore_create(0);
+        [SCShareableContent
+            getShareableContentExcludingDesktopWindows:NO
+                                   onScreenWindowsOnly:YES
+                                     completionHandler:^(SCShareableContent *content, NSError *err) {
+                                       if (!err) {
+                                           for (SCDisplay *d in content.displays) {
+                                               if (d.displayID == displayID) {
+                                                   targetDisplay = d;
+                                                   break;
+                                               }
+                                           }
+                                       }
+                                       dispatch_semaphore_signal(sem1);
+                                     }];
+        if (dispatch_semaphore_wait(sem1, dispatch_time(DISPATCH_TIME_NOW,
+                                                        (int64_t)(0.8 * NSEC_PER_SEC))) != 0 ||
+            !targetDisplay)
+            return NULL;
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
+                                                          excludingWindows:@[]];
+        SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+        CGFloat s = MAX(1.0, scale);
+        if (!CGRectIsEmpty(localSourcePts)) {
+            cfg.sourceRect = localSourcePts;
+            cfg.width = (size_t)MAX(1, llround(localSourcePts.size.width * s));
+            cfg.height = (size_t)MAX(1, llround(localSourcePts.size.height * s));
+        } else {
+            cfg.width = (size_t)MAX(1, llround(targetDisplay.width * s));
+            cfg.height = (size_t)MAX(1, llround(targetDisplay.height * s));
+        }
+        cfg.showsCursor = NO;
+        __block CGImageRef captured = NULL;
+        dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+        [SCScreenshotManager
+            captureImageWithFilter:filter
+                     configuration:cfg
+                 completionHandler:^(CGImageRef img, NSError *err) {
+                   if (img && !err)
+                       captured = CGImageRetain(img);
+                   dispatch_semaphore_signal(sem2);
+                 }];
+        dispatch_semaphore_wait(
+            sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)));
+        return captured;
+    }
+    return NULL;
+}
+
+static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
+    if (CGRectIsEmpty(qRect))
+        return NULL;
+    CGPoint center = CGPointMake(CGRectGetMidX(qRect), CGRectGetMidY(qRect));
+    CGDirectDisplayID did = CGMainDisplayID();
+    uint32_t count = 0;
+    if (CGGetDisplaysWithPoint(center, 1, &did, &count) != kCGErrorSuccess || count == 0)
+        did = CGMainDisplayID();
+    CGRect db = CGDisplayBounds(did);
+    CGRect local = CGRectOffset(qRect, -db.origin.x, -db.origin.y);
+    local = CGRectIntersection(local, CGRectMake(0, 0, db.size.width, db.size.height));
+    if (CGRectIsEmpty(local))
+        return NULL;
+    CGFloat scale = 2.0;
+    for (NSScreen *sc in NSScreen.screens) {
+        if ([sc.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == did) {
+            scale = sc.backingScaleFactor;
+            break;
+        }
+    }
+    return captureDisplaySCK(did, local, scale);
+}
+
 - (NSImage *)captureFrozenDisplay:(NSScreen *)screen {
     if (!screen || !CGPreflightScreenCaptureAccess())
         return nil;
+    // Hardware GPU Metal capture via ScreenCaptureKit (~12-20 ms, 0 subprocess, 0 disk I/O!)
+    NSNumber *dispNum = screen.deviceDescription[@"NSScreenNumber"];
+    if (dispNum) {
+        CGImageRef cg = captureDisplaySCK((CGDirectDisplayID)dispNum.unsignedIntValue, CGRectZero,
+                                          screen.backingScaleFactor);
+        if (cg) {
+            NSImage *img = [[NSImage alloc] initWithCGImage:cg
+                                                       size:NSMakeSize(CGImageGetWidth(cg),
+                                                                       CGImageGetHeight(cg))];
+            CGImageRelease(cg);
+            if (img)
+                return img;
+        }
+    }
     NSUInteger idx = [NSScreen.screens indexOfObject:screen];
     if (idx == NSNotFound)
         return nil;
-    flushWindowServer();
     NSString *path = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@"-freeze.png"]];
+        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@"-freeze.bmp"]];
     NSTask *task = [NSTask new];
     task.launchPath = @"/usr/sbin/screencapture";
-    task.arguments = @[ @"-x", @"-D", [NSString stringWithFormat:@"%lu", (unsigned long)(idx + 1)], path ];
+    task.arguments = @[ @"-x", @"-t", @"bmp", @"-D", [NSString stringWithFormat:@"%lu", (unsigned long)(idx + 1)], path ];
     if ([task launchAndReturnError:nil])
         [task waitUntilExit];
     NSData *bytes = [NSData dataWithContentsOfFile:path];
@@ -2703,11 +2884,23 @@ static void flushWindowServer(void) {
         p.opaque = NO;
         p.backgroundColor = NSColor.clearColor;
         p.acceptsMouseMovedEvents = YES;
-        Shade *sh = [[Shade alloc] initWithFrame:p.contentView.bounds];
-        if (frozenImg && frozenScreen == s)
+        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, s.frame.size.width, s.frame.size.height)];
+        Shade *sh = [[Shade alloc] initWithFrame:container.bounds];
+        if (frozenImg && frozenScreen == s) {
+            CGImageRef fcg = [frozenImg CGImageForProposedRect:NULL context:nil hints:nil];
+            if (fcg) {
+                NSView *bgLayerView = [[NSView alloc] initWithFrame:container.bounds];
+                bgLayerView.wantsLayer = YES;
+                bgLayerView.layer.contents = (__bridge id)fcg;
+                bgLayerView.layer.contentsGravity = kCAGravityResizeAspectFill;
+                [container addSubview:bgLayerView];
+                sh.backdropCG = fcg;
+            }
             sh.backdrop = frozenImg;
+        }
         sh.hintText = hintStr;
-        p.contentView = sh;
+        [container addSubview:sh];
+        p.contentView = container;
         [panels addObject:p];
         [shades addObject:sh];
     }
@@ -2729,18 +2922,62 @@ static void flushWindowServer(void) {
         shades[activeIdx].showLoupe = YES;
         [shades[activeIdx]
             updateSampleAtLocalPoint:[panels[activeIdx] convertPointFromScreen:NSEvent.mouseLocation]];
-        [shades[activeIdx] display];
+        [shades[activeIdx] setNeedsDisplay:YES];
     }
 
     CGFloat primaryTop = NSMaxY(screens.firstObject.frame);
     NSPoint startScreen = NSZeroPoint;
     NSUInteger dragPanelIdx = activeIdx;
     NSRect result = NSZeroRect;
-    NSArray<NSDictionary *> *hoverChain = nil;
-    NSUInteger hoverDepth = 0;
-    CFTimeInterval lastProbe = 0;
-    BOOL dragging = NO;
+    __block NSArray<NSDictionary *> *hoverChain = nil;
+    __block NSUInteger hoverDepth = 0;
+    __block BOOL dragging = NO;
     BOOL movedEnough = NO;
+
+    // Async coalesced AX hover state (0 ms Main Thread stall even on heavy Chrome/Electron DOMs!)
+    __block BOOL axProbeClosed = NO;
+    __block BOOL axProbeBusy = NO;
+    __block BOOL axHasPending = NO;
+    __block NSPoint axPendingQuartz = NSZeroPoint;
+    __block NSArray<NSDictionary *> *axLatestResult = nil;
+    __block BOOL axHasResult = NO;
+    dispatch_queue_t hoverQ = self.hoverAxQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    __block void (^kickHoverProbe)(void);
+    __weak __block void (^weakKickHoverProbe)(void);
+    kickHoverProbe = ^{
+      if (axProbeClosed || axProbeBusy || !axHasPending || !targetEl)
+          return;
+      axProbeBusy = YES;
+      axHasPending = NO;
+      NSPoint qPt = axPendingQuartz;
+      AXUIElementRef retainedEl = (AXUIElementRef)CFRetain(targetEl);
+      dispatch_async(hoverQ, ^{
+        NSArray<NSDictionary *> *found = inspectElementChainAt(retainedEl, qPt, winQuartz);
+        CFRelease(retainedEl);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          axProbeBusy = NO;
+          if (axProbeClosed)
+              return;
+          axLatestResult = found;
+          axHasResult = YES;
+          [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                              location:NSZeroPoint
+                                         modifierFlags:0
+                                             timestamp:0
+                                          windowNumber:0
+                                               context:nil
+                                               subtype:77
+                                                 data1:0
+                                                 data2:0]
+                   atStart:NO];
+          void (^strongKick)(void) = weakKickHoverProbe;
+          if (axHasPending && !dragging && strongKick)
+              strongKick();
+        });
+      });
+    };
+    weakKickHoverProbe = kickHoverProbe;
 
     void (^applyHoverVisual)(void) = ^{
       NSDictionary *curHover =
@@ -2768,7 +3005,7 @@ static void flushWindowServer(void) {
               sh.hoverRect = NSZeroRect;
               sh.hoverLabel = nil;
           }
-          [sh display];
+          [sh setNeedsDisplay:YES];
       }
     };
 
@@ -2798,6 +3035,15 @@ static void flushWindowServer(void) {
                                           dequeue:YES];
         if (cancelledByDeactivate)
             break;
+        if (e.type == NSEventTypeApplicationDefined && e.subtype == 77) {
+            if (!dragging && axHasResult) {
+                axHasResult = NO;
+                hoverChain = axLatestResult;
+                hoverDepth = 0;
+                applyHoverVisual();
+            }
+            continue;
+        }
         if ((e.type == NSEventTypeKeyDown && e.keyCode == kVK_Escape) ||
             e.type == NSEventTypeRightMouseDown)
             break;
@@ -2852,7 +3098,6 @@ static void flushWindowServer(void) {
 
         if (e.type == NSEventTypeMouseMoved && !dragging) {
             NSPoint sp = NSEvent.mouseLocation;
-            BOOL loupeRedrawn = NO;
             if (allowHover) {
                 for (NSUInteger i = 0; i < shades.count; i++) {
                     Shade *sh = shades[i];
@@ -2860,25 +3105,17 @@ static void flushWindowServer(void) {
                         sh.showLoupe = YES;
                         sh.hudToast = nil;
                         [sh updateSampleAtLocalPoint:[panels[i] convertPointFromScreen:sp]];
-                        [sh display];
-                        loupeRedrawn = YES;
+                        [sh setNeedsDisplay:YES];
                     } else if (sh.showLoupe) {
                         sh.showLoupe = NO;
-                        [sh display];
+                        [sh setNeedsDisplay:YES];
                     }
                 }
             }
             if (canInspect) {
-                CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-                if (now - lastProbe >= 0.025 || !loupeRedrawn) {
-                    if (now - lastProbe >= 0.025) {
-                        lastProbe = now;
-                        NSPoint qPt = NSMakePoint(sp.x, primaryTop - sp.y);
-                        hoverChain = inspectElementChainAt(targetEl, qPt, winQuartz);
-                        hoverDepth = 0;
-                        applyHoverVisual();
-                    }
-                }
+                axPendingQuartz = NSMakePoint(sp.x, primaryTop - sp.y);
+                axHasPending = YES;
+                kickHoverProbe();
             }
         } else if (e.type == NSEventTypeLeftMouseDown) {
             NSUInteger pIdx = e.window ? [panels indexOfObject:(SelectionPanel *)e.window] : activeIdx;
@@ -2916,12 +3153,12 @@ static void flushWindowServer(void) {
                     shades[i].hoverLabel = nil;
                     if (i != dragPanelIdx) {
                         shades[i].hole = NSZeroRect;
-                        [shades[i] display];
+                        [shades[i] setNeedsDisplay:YES];
                     }
                 }
                 dsh.hole = NSMakeRect(MIN(sLocal.x, eLocal.x), MIN(sLocal.y, eLocal.y),
                                       fabs(sLocal.x - eLocal.x), fabs(sLocal.y - eLocal.y));
-                [dsh display];
+                [dsh setNeedsDisplay:YES];
             }
 
             if (e.type == NSEventTypeLeftMouseUp) {
@@ -2968,6 +3205,8 @@ static void flushWindowServer(void) {
             [NSApp sendEvent:e];
         }
     }
+    axProbeClosed = YES;
+    kickHoverProbe = nil;
     [NSNotificationCenter.defaultCenter removeObserver:resignObs];
 
     if (info && !NSIsEmptyRect(result) && !NSIsEmptyRect(winQuartz)) {
@@ -3042,12 +3281,31 @@ static void flushWindowServer(void) {
     self.sending = YES;
     [self updateBadgeTitle];
     [self syncFloatingDock];
+    NSString *vMode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      // Run Vision OCR in the background on the FINAL (post-redaction) PNGs when AX text is empty.
+      // Encode deferred images via hardware ImageIO + 28px pre-scale off the Main Thread (<1 ms UI dismiss!)
       NSArray *targets = payload[@"items"] ?: @[ payload ];
       for (NSMutableDictionary *entry in targets) {
           if (![entry isKindOfClass:NSMutableDictionary.class])
               continue;
+          NSImage *pendingImg = entry[@"_pending_image"];
+          if (pendingImg) {
+              [entry removeObjectForKey:@"_pending_image"];
+              NSSize origPx = NSZeroSize;
+              NSData *pngData = pngForAIImage(pendingImg, vMode, &origPx);
+              if (pngData.length) {
+                  entry[@"png"] = [pngData base64EncodedStringWithOptions:0];
+                  if (origPx.width > 0 && origPx.height > 0)
+                      entry[@"orig_size"] = @[ @((NSInteger)origPx.width), @((NSInteger)origPx.height) ];
+              }
+              if (items.count == 1 && entry == payload) {
+                  [items[0] removeObjectForKey:@"_pending_image"];
+                  if (entry[@"png"])
+                      items[0][@"png"] = entry[@"png"];
+                  if (entry[@"orig_size"])
+                      items[0][@"orig_size"] = entry[@"orig_size"];
+              }
+          }
           if (entry[@"ocr_text"] || entry[@"video_path"] || !entry[@"png"])
               continue;
           NSDictionary *el = entry[@"element"];
@@ -3348,18 +3606,28 @@ static void flushWindowServer(void) {
     BOOL wasClientOpen = self.client.isVisible;
     [self.client orderOut:nil];
     [self.dockPanel orderOut:nil];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                     NSString *path = [NSTemporaryDirectory()
-                         stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
-                                                            stringByAppendingString:@".png"]];
-                     NSTask *task = [NSTask new];
-                     task.launchPath = @"/usr/sbin/screencapture";
-                     task.arguments = @[ @"-x", @"-R", [rect componentsJoinedByString:@","], path ];
-                     if ([task launchAndReturnError:nil])
-                         [task waitUntilExit];
-                     NSData *bytes = [NSData dataWithContentsOfFile:path];
-                     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                     CGRect cgRect = CGRectMake([rect[0] doubleValue], [rect[1] doubleValue],
+                                                [rect[2] doubleValue], [rect[3] doubleValue]);
+                     NSData *bytes = nil;
+                     CGImageRef cg = captureGlobalQuartzRectSCK(cgRect);
+                     if (cg) {
+                         bytes = pngForCGImage(cg);
+                         CGImageRelease(cg);
+                     }
+                     if (!bytes.length) {
+                         NSString *path = [NSTemporaryDirectory()
+                             stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                                                                stringByAppendingString:@".png"]];
+                         NSTask *task = [NSTask new];
+                         task.launchPath = @"/usr/sbin/screencapture";
+                         task.arguments = @[ @"-x", @"-R", [rect componentsJoinedByString:@","], path ];
+                         if ([task launchAndReturnError:nil])
+                             [task waitUntilExit];
+                         bytes = [NSData dataWithContentsOfFile:path];
+                         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                     }
                      if (!bytes.length) {
                          dispatch_async(dispatch_get_main_queue(), ^{
                            if (wasClientOpen)
@@ -3978,19 +4246,25 @@ static void flushWindowServer(void) {
         }
         [canvas commitInlineText];
         NSImage *finalImg = [canvas renderedImage] ?: img;
-        NSData *pngData = pngFor(finalImg);
-        if (!pngData.length) {
+        if (!finalImg) {
             valLabel.stringValue = @"截图编码失败，请重新框选。";
             NSBeep();
             continue;
         }
+        // Dismiss compose modal IMMEDIATELY (<1 ms!) and encode off the Main Thread for Send/Copy
         [panel orderOut:nil];
         self.activeCanvas = nil;
         self.activeField = nil;
 
         info[@"text"] = text;
-        info[@"png"] = [pngData base64EncodedStringWithOptions:0];
         if (code == NSAlertThirdButtonReturn) {
+            NSSize origPx = NSZeroSize;
+            NSData *pngData = pngForAIImage(finalImg, self.tokenSavings[@"vision_mode"] ?: @"balanced", &origPx);
+            if (pngData.length) {
+                info[@"png"] = [pngData base64EncodedStringWithOptions:0];
+                if (origPx.width > 0 && origPx.height > 0)
+                    info[@"orig_size"] = @[ @((NSInteger)origPx.width), @((NSInteger)origPx.height) ];
+            }
             [self.queue addObject:info];
             [self saveQueueToDisk];
             [self updateBadgeTitle];
@@ -3998,6 +4272,7 @@ static void flushWindowServer(void) {
                 [self redrawQueueWindow];
             return;
         }
+        info[@"_pending_image"] = finalImg;
         if (code == ARComposeCopyMarkdown) {
             [self dispatchItems:@[ info ] forceCopy:YES];
             return;

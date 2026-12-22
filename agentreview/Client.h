@@ -1278,18 +1278,34 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
         [head fill];
     }
 }
+static NSColor *arDotGridPatternColor(BOOL dark) {
+    static NSColor *lightPat = nil, *darkPat = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      NSImage * (^makeTile)(BOOL) = ^NSImage *(BOOL isDark) {
+        return [NSImage imageWithSize:NSMakeSize(16, 16)
+                              flipped:NO
+                       drawingHandler:^BOOL(NSRect r) {
+                         [[NSColor colorWithWhite:(isDark ? 1.0 : 0.0)
+                                            alpha:(isDark ? 0.08 : 0.055)] setFill];
+                         NSRectFillUsingOperation(NSMakeRect(12, 12, 1.2, 1.2),
+                                                  NSCompositingOperationSourceOver);
+                         return YES;
+                       }];
+      };
+      lightPat = [NSColor colorWithPatternImage:makeTile(NO)];
+      darkPat = [NSColor colorWithPatternImage:makeTile(YES)];
+    });
+    return dark ? darkPat : lightPat;
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
     [arStageBg() setFill];
     NSRectFill(self.bounds);
-    // Subtle micro-dot grid (SourceOver blending avoids white pegboard dots in Dark Mode)
-    [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.08 : 0.055] setFill];
-    for (CGFloat gx = 12; gx < self.bounds.size.width; gx += 16) {
-        for (CGFloat gy = 12; gy < self.bounds.size.height; gy += 16) {
-            NSRectFillUsingOperation(NSMakeRect(gx, gy, 1.2, 1.2),
-                                     NSCompositingOperationSourceOver);
-        }
-    }
+    // Cached 16x16 pattern fill (1 CoreGraphics call instead of 750+ per drag frame)
+    [arDotGridPatternColor(dark) setFill];
+    NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
     if (!self.image)
         return;
     NSRect ir = [self imageDrawRect];
@@ -1427,10 +1443,8 @@ typedef NS_ENUM(NSInteger, ARMarkupTool) {
     BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
     [arStageBg() setFill];
     NSRectFill(self.bounds);
-    [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.08 : 0.055] setFill];
-    for (CGFloat gx = 12; gx < self.bounds.size.width; gx += 16)
-        for (CGFloat gy = 12; gy < self.bounds.size.height; gy += 16)
-            NSRectFillUsingOperation(NSMakeRect(gx, gy, 1.2, 1.2), NSCompositingOperationSourceOver);
+    [arDotGridPatternColor(dark) setFill];
+    NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
 
     NSRect ir = [self imageFitRect];
     [NSGraphicsContext saveGraphicsState];
@@ -1536,10 +1550,10 @@ static NSImage *cropImageProportional(NSImage *srcImg, NSRect normRect) {
     CGImageRef sub = CGImageCreateWithImageInRect(cg, cropPx);
     if (!sub)
         return nil;
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:sub];
+    NSImage *out = [[NSImage alloc] initWithCGImage:sub
+                                               size:NSMakeSize(CGImageGetWidth(sub),
+                                                               CGImageGetHeight(sub))];
     CGImageRelease(sub);
-    NSImage *out = [[NSImage alloc] initWithSize:NSMakeSize(rep.pixelsWide, rep.pixelsHigh)];
-    [out addRepresentation:rep];
     return out;
 }
 

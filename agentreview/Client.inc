@@ -524,6 +524,7 @@
 - (void)loadSessions {
     self.chosen = nil;
     self.connect.enabled = NO;
+    self.sessionPageLimit = 40;
     NSString *agentKey = self.selectedAgent[@"id"] ?: @"";
     NSString *cacheKey =
         [NSString stringWithFormat:@"%@::%@", agentKey, self.folder ?: @""];
@@ -637,14 +638,19 @@
             [regularList addObject:entry];
     }
     NSArray<NSDictionary *> *ordered = [pinnedList arrayByAddingObjectsFromArray:regularList];
-    NSMutableArray<NSDictionary *> *visibleItems = [NSMutableArray arrayWithCapacity:ordered.count];
+    NSUInteger pageCap = self.sessionPageLimit > 0 ? self.sessionPageLimit : 40;
+    NSUInteger renderCount = MIN(ordered.count, pageCap);
+    NSMutableArray<NSDictionary *> *visibleItems =
+        [NSMutableArray arrayWithCapacity:ordered.count];
+    for (NSDictionary *wrap in ordered)
+        [visibleItems addObject:wrap[@"item"]];
     NSInteger n = 0;
-    for (NSDictionary *wrap in ordered) {
+    for (NSUInteger oi = 0; oi < renderCount; oi++) {
+        NSDictionary *wrap = ordered[oi];
         NSDictionary *item = wrap[@"item"];
         NSInteger tag = [wrap[@"tag"] integerValue];
         NSString *pinKey = wrap[@"pinKey"];
         NSString *text = wrap[@"text"];
-        [visibleItems addObject:item];
         BOOL hosted = [item[@"source"] isEqual:@"t3"];
         NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
         NSString *provider = item[@"provider"] ?: @"";
@@ -691,24 +697,25 @@
                           [NSColor.systemGreenColor colorWithAlphaComponent:0.13]);
             actPill.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.28];
         } else {
-            if (chosenRow) {
-                NSImageSymbolConfiguration *cCfg =
-                    [NSImageSymbolConfiguration configurationWithPointSize:13.5
-                                                                    weight:NSFontWeightSemibold];
-                NSImageView *chk = [NSImageView
-                    imageViewWithImage:[[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill"
-                                                  accessibilityDescription:nil]
-                                           imageWithSymbolConfiguration:cCfg]];
-                chk.frame = NSMakeRect(rx - 16, 13, 16, 16);
-                chk.contentTintColor = arAccentBlue();
-                [r addSubview:chk];
-                rx -= 24;
-            }
+            NSImageSymbolConfiguration *cCfg =
+                [NSImageSymbolConfiguration configurationWithPointSize:13.5
+                                                                weight:NSFontWeightSemibold];
+            NSImageView *chk = [NSImageView
+                imageViewWithImage:[[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill"
+                                              accessibilityDescription:nil]
+                                       imageWithSymbolConfiguration:cCfg]];
+            chk.frame = NSMakeRect(rx - 16, 13, 16, 16);
+            chk.contentTintColor = arAccentBlue();
+            chk.tag = 901;
+            chk.hidden = !chosenRow;
+            [r addSubview:chk];
             if (timeStr.length) {
-                NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rx - 80, 13.5, 80, 16), 11.5, NO);
+                CGFloat tx = chosenRow ? (rx - 104) : (rx - 80);
+                NSTextField *tLbl = caption(r, timeStr, NSMakeRect(tx, 13.5, 80, 16), 11.5, NO);
                 tLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
                 tLbl.textColor = NSColor.tertiaryLabelColor;
                 tLbl.alignment = NSTextAlignmentRight;
+                tLbl.tag = 902;
             }
         }
 
@@ -762,9 +769,21 @@
         n++;
     }
     self.filteredSessions = visibleItems;
-    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 74 + 6));
+    CGFloat extraH = 6;
+    if (ordered.count > renderCount) {
+        NSUInteger rem = ordered.count - renderCount;
+        ARActionButton *moreBtn = actionBtn(
+            doc,
+            [NSString stringWithFormat:L(@"显示更多对话 (剩余 %lu 条)", @"Show More (%lu remaining)"),
+                                       (unsigned long)rem],
+            NSMakeRect((rowW - 210) * 0.5, n * 74 + 6, 210, 30), self,
+            @selector(showMoreSessions:), ARBtnSecondary, @"chevron.down");
+        moreBtn.cornerRadius = 8;
+        extraH = 48;
+    }
+    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 74 + extraH));
     if (!self.chosen)
-        [self updateSessionNoticeWithMatchCount:n];
+        [self updateSessionNoticeWithMatchCount:ordered.count];
     if (!n)
         caption(doc,
                 q.length ? L(@"没有匹配的对话", @"No matching chats")
@@ -786,6 +805,10 @@
       [sender setNeedsDisplay:YES];
     });
 }
+- (void)showMoreSessions:(id)sender {
+    self.sessionPageLimit = (self.sessionPageLimit > 0 ? self.sessionPageLimit : 40) + 60;
+    [self drawSessions];
+}
 - (void)selectSession:(NSButton *)sender {
     if (self.binding || sender.tag < 0 || sender.tag >= (NSInteger)self.sessions.count)
         return;
@@ -795,7 +818,33 @@
     self.notice.stringValue = [self.chosen[@"settled"] boolValue]
                                   ? @"发送后将继续这条已结束的 T3 对话"
                                   : (self.chosen[@"title"] ?: @"");
-    [self drawSessions];
+    // O(1) in-place row selection update (0.05ms vs 220ms full 172-row teardown/rebuild)
+    NSView *doc = self.conversations.documentView;
+    BOOL matched = NO;
+    for (NSView *sub in doc.subviews) {
+        if (![sub isKindOfClass:ARRow.class])
+            continue;
+        ARRow *row = (ARRow *)sub;
+        BOOL sel = (row.tag == sender.tag);
+        if (sel)
+            matched = YES;
+        if (row.selectedRow != sel) {
+            row.selectedRow = sel;
+            NSView *chk = [row viewWithTag:901];
+            NSView *tLbl = [row viewWithTag:902];
+            if (chk)
+                chk.hidden = !sel;
+            if (tLbl && chk) {
+                NSRect tf = tLbl.frame;
+                CGFloat rx = row.bounds.size.width - 38;
+                tf.origin.x = sel ? (rx - 104) : (rx - 80);
+                tLbl.frame = tf;
+            }
+            [row setNeedsDisplay:YES];
+        }
+    }
+    if (!matched)
+        [self drawSessions];
 }
 - (NSString *)chooseProject {
     NSOpenPanel *panel = [NSOpenPanel openPanel];

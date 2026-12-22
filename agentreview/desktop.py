@@ -271,7 +271,9 @@ def send(data, tid):
         if not 0 < len(text) <= 4000:
             raise ValueError("请填写 1 至 4000 字批注")
         raw = base64.b64decode(entry["png"], validate=True)
-        png_bytes, opt_info = vision_opt.optimize_image_for_ai(raw)
+        png_bytes, opt_info = vision_opt.optimize_image_for_ai(
+            raw, orig_size=entry.get("orig_size")
+        )
         total_vision_saved += int(opt_info.get("tokens_saved") or 0)
         crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         crop_file = crop_dir / f"crop-{idx}.png"
@@ -736,6 +738,8 @@ def build(
                     "QuartzCore",
                     "-framework",
                     "ImageIO",
+                    "-weak_framework",
+                    "ScreenCaptureKit",
                     str(src),
                     "-o",
                     str(out),
