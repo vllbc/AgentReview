@@ -18,7 +18,7 @@ from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agents, install
+from . import agents, artifacts, install
 
 _LOCK = threading.RLock()
 
@@ -386,7 +386,6 @@ def notify_revision(
     prev_path = (cur or {}).get("deliverable_path") or deliv.get("path") or ""
     next_path = str(deliverable_path) if deliverable_path else (deliv.get("path") or prev_path)
     next_snap = str(snapshot_path) if snapshot_path else (deliv.get("snapshot_path") or (cur or {}).get("snapshot_path") or "")
-    same_path_reused = bool(prev_path and next_path and prev_path == next_path and next_snap)
     updated = {
         **(cur or {}),
         "review_id": rid,
@@ -395,7 +394,7 @@ def notify_revision(
         "version": version,
         "deliverable_path": next_path,
         "snapshot_path": next_snap,
-        "prefer_snapshot": same_path_reused,
+        "prefer_snapshot": False,
         "deliverable_url": deliv.get("url") or (cur or {}).get("deliverable_url") or "",
         "target": (cur or {}).get("target", ""),
         "agent_label": (cur or {}).get("agent_label") or review_state.get("agent") or "",
@@ -460,6 +459,11 @@ def get_active_review() -> dict | None:
         merged["deliverable_url"] = deliv["url"]
     if s.get("agent") and not merged.get("agent_label"):
         merged["agent_label"] = s["agent"]
+    if policy := s.get("file_policy"):
+        merged["file_policy"] = policy
+        if policy.get("restored") or policy["disk"] == merged["version"]:
+            merged["deliverable_path"] = policy["path"]
+            merged["prefer_snapshot"] = False
     merged["pending_verify"] = bool(s.get("pending_verify"))
     pend = verify.pending_verification(review_id=rid) if merged["pending_verify"] else None
     if pend:
@@ -479,6 +483,93 @@ def clear_active_review(review_id: str | None = None) -> dict:
     return {"ok": True, "cleared": None}
 
 
+def resolve_review_file(s):
+    """Resolve only on explicit open. Never hash a PDF in the dock poll loop."""
+    policy = s.get("file_policy") or {}
+    delivery = s.get("deliverable") or {}
+    version = s["version"]
+    latest = s["versions"][-1]
+    snap = delivery.get("snapshot_path")
+    if policy.get("restored") or policy.get("disk") == version:
+        target = policy["path"]
+        if not Path(target).is_file():
+            raise ValueError("原稿已移动或删除，请检查文件位置")
+        return target
+    source = delivery.get("path") or latest.get("source_path")
+    if source and Path(source).is_file() and source != snap:
+        expected = latest.get("snapshot_digest")
+        if not expected or (Path(source).stat().st_size <= 50*1024*1024
+                            and hashlib.sha256(Path(source).read_bytes()).hexdigest() == expected):
+            return source
+    if snap and Path(snap).is_file():
+        expected = latest.get("snapshot_digest")
+        if expected and hashlib.sha256(Path(snap).read_bytes()).hexdigest() != expected:
+            raise ValueError("修订文件和快照已变化，请重新选择交付物")
+        return snap
+    return ""
+
+
+def binding_target(review_id: str) -> str:
+    """Return the receiver originally bound to a review, without consulting current settings."""
+    from . import server
+
+    if not artifacts.valid_id(review_id):
+        return ""
+    with server.db() as con:
+        row = con.execute("SELECT thread FROM bindings WHERE id=?", (review_id,)).fetchone()
+    return str(row[0]) if row and row[0] else ""
+
+
+def resume_link(review_id: str) -> dict:
+    """Resume a trusted review from an ``agentreview://`` URL.
+
+    The URL contains only an opaque review id. The deliverable path and the
+    original receiver are read from the private local database, so a browser
+    link cannot choose an arbitrary file or silently switch conversations.
+    """
+    from . import server
+
+    if not artifacts.valid_id(review_id):
+        raise ValueError("无效的审阅链接")
+    with server.db() as con:
+        review = server.get(con, review_id)
+        bound = con.execute("SELECT thread FROM bindings WHERE id=?", (review_id,)).fetchone()
+    if review.get("status") in {"transferred", "deleted"}:
+        raise ValueError("这条审阅已经结束，请从历史记录打开新的审阅")
+    deliv = review.get("deliverable") or {}
+    kind = "web" if review.get("web") or deliv.get("kind") == "web" else "file"
+    target = (deliv.get("url") or "") if kind == "web" else resolve_review_file(review)
+    if kind == "web" and urlsplit(target).scheme not in ("http", "https"):
+        raise ValueError("审阅链接不是受支持的 HTTP(S) 地址")
+    if not target:
+        raise ValueError("找不到这条审阅对应的交付物文件")
+    opened = open_deliverable(target, kind=kind, viewer="native")
+    if opened.get("viewer_mode") != "native" or not opened.get("opened"):
+        raise ValueError("无法用系统应用打开交付物")
+    target_id = str(bound[0]) if bound and bound[0] else ""
+    receiver_label = review.get("agent") or ""
+    if target_id and not receiver_label:
+        with suppress(ValueError, TypeError, KeyError):
+            receiver_label = agents.desktop_label(target_id)
+    if not receiver_label:
+        receiver_label = "仅复制"
+    state = set_active_review(
+        review_id,
+        name=review.get("name") or Path(target).name,
+        kind=kind,
+        version=int(review.get("version") or 1),
+        deliverable_path=target if kind == "file" else None,
+        snapshot_path=deliv.get("snapshot_path") or None,
+        deliverable_url=target if kind == "web" else None,
+        target=target_id,
+        agent_label=receiver_label,
+        linked=bool(target_id or review.get("linked")),
+        web_url=f"http://127.0.0.1:{os.getenv('AGENTREVIEW_PORT', '7823')}/#{review_id}",
+        opened_with=opened.get("opened_with"),
+    )
+    return {"ok": True, "id": review_id, "version": state["version"], "bound_target": target_id, **opened}
+
+
 def reopen_active_review(review_id: str | None = None) -> dict:
     """Reopen the latest deliverable version natively (handles Office file locks/caches)."""
     state = get_active_review()
@@ -491,18 +582,20 @@ def reopen_active_review(review_id: str | None = None) -> dict:
         res = open_deliverable(url, kind="web", viewer="native")
         return {"ok": True, "target": url, "version": state["version"], **res}
 
-    snap = state.get("snapshot_path") or ""
-    src = state.get("deliverable_path") or ""
-    # When Agent overwrote the original file in-place, PowerPoint/Word/Keynote often keep
-    # the old buffer open; opening the versioned snapshot vN.<ext> guarantees fresh content.
-    chosen = ""
-    if state.get("prefer_snapshot") and snap and Path(snap).is_file():
-        chosen = snap
-    elif src and Path(src).is_file():
-        chosen = src
-    elif snap and Path(snap).is_file():
-        chosen = snap
+    return open_review_file(state["review_id"], state["version"])
+
+
+def open_review_file(rid, version):
+    """Open exactly the reviewed revision without switching the active recipient."""
+    from . import server
+
+    with server.db() as con:
+        review = server.get(con, rid, version)
+    if not version or (review.get("deliverable") or {}).get("kind") != "file":
+        raise ValueError("请选择文件审阅")
+    chosen = resolve_review_file(review)
+    snap = review.get("deliverable", {}).get("snapshot_path")
     if not chosen:
         raise ValueError("找不到最新版本的交付物文件")
     res = open_deliverable(chosen, kind="file", viewer="native")
-    return {"ok": True, "target": chosen, "version": state["version"], **res}
+    return {"ok": True, "target": chosen, "snapshot_only": chosen == snap, "version": version, **res}

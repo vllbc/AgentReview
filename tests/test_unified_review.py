@@ -394,7 +394,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert active_v2["pending_verify_info"]["id"] == rid
         assert active_v2["pending_verify_info"]["comment_id"] == c1["id"]
 
-        # 9. Reopen v2 via RPC opens new path v2 (and overwriting same path prefers snapshot)
+        # 9. Reopen v2 via RPC opens new path v2 (including in-place revisions)
         reopen2 = client.request({"client": "reopen_review", "id": rid})
         assert reopen2["ok"] is True and reopen2["version"] == 2
         assert opened_targets[-1] == str(v2.resolve())
@@ -418,7 +418,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert c2["id"] == rej["comment_id"]
         assert "字号还是偏小" in c2["text"]
 
-        # Agent overwrites v2 in-place and submits v3 -> reopen_review must prefer snapshot v3.pptx!
+        # Agent overwrites v2 in-place and submits v3 -> reopen_review must open the actual updated file
         staged = isolated / "临时修订.pptx"
         staged.write_bytes(v1.read_bytes())
         saved = v2.read_bytes()
@@ -431,7 +431,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert v2.read_bytes() == staged.read_bytes() != saved
         assert rev3["version"] == 3
         reopen3 = client.request({"client": "reopen_review", "id": rid})
-        assert Path(reopen3["target"]).name == "v3.pptx"
+        assert Path(reopen3["target"]) == v2.resolve() and not reopen3["snapshot_only"]
 
         # Final verify & accept -> review becomes approved
         after_v3_png = _make_png(accent=(150, 20, 210, 80))
@@ -698,6 +698,9 @@ def test_native_page_hint_visual_grounding_and_auto_v1_v2_diff(isolated, monkeyp
     auto_rep = pend.get("auto_report")
     assert auto_rep and auto_rep["ok"] is True
     assert auto_rep["auto_document_diff"] is True
+    assert auto_rep["comparison_scope"] == "page"
+    assert Path(auto_rep["before_path"]).read_bytes() == p2_v1
+    assert Path(auto_rep["after_path"]).read_bytes() == p2_v2
     assert auto_rep["verdict"] == "changed"
     assert Path(auto_rep["before_path"]).read_bytes().startswith(b"\x89PNG")
     assert Path(auto_rep["after_path"]).read_bytes().startswith(b"\x89PNG")
@@ -1012,7 +1015,7 @@ def test_gui_vs_tui_discovery_t3_dedup_opencode_http_and_official_brands(isolate
         assert bound["target"]
         cfg = json.loads(bound["target"])
         assert cfg["surface"] == "gui_http" and cfg["server_url"] == base_url
-        assert agents.launch_terminal(cfg, "Fix chart padding") == "sent"
+        assert agents.launch_terminal(cfg, "Fix chart padding") == "queued"
         assert len(received_prompts) == 1
         assert received_prompts[0][0] == "/session/ses_gui_live/prompt_async"
         assert received_prompts[0][1]["parts"][0]["text"] == "Fix chart padding"
@@ -1267,3 +1270,66 @@ def test_non_t3_environment_zero_coupling_and_data_driven_capabilities(isolated,
         assert [r["id"] for r in rows] == [f"standalone-{ag}"]
         assert rows[0]["route_agent"] == ag
         assert "host_badge" not in rows[0]
+
+
+def test_document_page_proof_does_not_trust_weak_boxes_or_bypass_masks(isolated):
+    rid = "d" * 32
+    before = _make_png()
+    after = _make_png(accent=(10, 5, 60, 75))
+    comments = []
+    for index, extra in enumerate(({}, {"masks": [[0, 0, .2, .2]]}, {"minimal": True}, {})):
+        comments.append({
+            "id": str(index) * 32, "version": 1, "page": 3, "status": "review",
+            "text": "Make the figure larger", "box": [0, 0, 1, 1],
+            "desktop_capture": {"document_match": {"page": 3, "match_kind": "exact"}, **extra},
+        })
+    for c in comments[:3]:
+        c["doc_box"] = [.6146, .2426, .1771, .0588]
+    s = {"id": rid, "name": "paper.pdf", "version": 2, "versions": [{"pages": 9}] * 2,
+         "deliverable": {"kind": "file"}, "comments": comments}
+    with server.db(True) as con:
+        for v, data in enumerate((before, after), 1):
+            con.execute("INSERT INTO images VALUES(?,?,?,?)", (rid, v, 3, data))
+        assert verify.auto_verify_document_revision(con, s)
+        for c in (comments[0], comments[3]):
+            assert Path(c["verification"]["before_path"]).read_bytes() == before
+            assert Path(c["verification"]["after_path"]).read_bytes() == after
+        assert not any(c.get("verification") for c in comments[1:3])
+        a, b = (comments[n]["verification"] for n in (0, 3))
+        assert a["report_id"] != b["report_id"]
+        assert Path(a["after_path"]).samefile(b["after_path"])
+        server.save(con, s)
+    assert verify.pending_verification(review_id=rid)["auto_report"]["page"] == 3
+
+
+def test_reordered_document_proof_and_manual_correction(isolated):
+    import json
+
+    rid, cid = "b"*32, "e"*32
+    comment = {"id":cid, "version":1, "page":1, "status":"review", "text":"Layout",
+        "box":[0,0,1,1], "doc_box":[0,0,.2,.2], "desktop_capture":{"screen_rect":[0,0,10,10]}}
+    s = {"id":rid, "name":"example.pdf", "version":2, "versions":[{"pages":2}]*2,
+        "deliverable":{"kind":"file"}, "comments":[comment]}
+    table="Cost breakdown for international distribution and delivery by geographic area"
+    other="Description of the lab and experimental setup with unrelated material"
+    with server.db(True) as con:
+        for v, pages in [(1,[table,other]),(2,[other,"A "+table])]:
+            for page, text in enumerate(pages,1):
+                con.execute("INSERT INTO structures VALUES(?,?,?,?)",(rid,v,page,json.dumps([{"text":"Company Report 2025"},{"text":text}])))
+                con.execute("INSERT INTO images VALUES(?,?,?,?)",(rid,v,page,_make_png(accent=(1,2,30*page,40))))
+        assert verify.auto_verify_document_revision(con,s)
+        server.save(con,s)
+    report=comment["verification"]
+    assert report["after_page"]==2 and report["page_match"]=="content"
+    assert Path(report["after_path"]).read_bytes()==_make_png(accent=(1,2,60,40))
+    changed=verify.select_document_page(rid,cid,report["report_id"],1)
+    assert changed["page_match"]=="manual" and changed["after_page"]==1
+    assert Path(changed["after_path"]).read_bytes()==_make_png(accent=(1,2,30,40))
+    with pytest.raises(ValueError):
+        verify.accept_verification(rid,cid,expected=report["report_id"])
+    with pytest.raises(ValueError):
+        verify.accept_verification(rid,cid,version=1)
+    corrected=verify.select_document_page(rid,cid,changed["report_id"],1,before=2)
+    assert corrected["page"]==2
+    assert Path(corrected["before_path"]).read_bytes()==_make_png(accent=(1,2,60,40))
+    assert verify.accept_verification(rid,cid,expected=corrected["report_id"])["ok"]

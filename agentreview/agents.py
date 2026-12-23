@@ -517,65 +517,66 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
     return [binary, prompt]
 
 
-def _try_codex_queue(cfg: dict, prompt: str) -> bool:
+def _try_codex_queue(cfg: dict, prompt: str) -> str | None:
     """When an explicit Codex thread is configured, queue directly into it if live."""
     thread_ref = cfg.get("session_id")
     if cfg.get("agent") != "codex" or not thread_ref:
-        return False
-    with suppress(OSError):
+        return None
+    try:
         res = subprocess.run(
-            [
-                cfg["binary"],
-                "queue",
-                "--thread",
-                thread_ref,
-                "--message",
-                prompt,
-                "--resume",
-            ],
-            cwd=cfg["project"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
+            [cfg["binary"], "queue", "--thread", thread_ref, "--message", prompt, "--resume"],
+            cwd=cfg["project"], capture_output=True, text=True, timeout=10, check=False,
         )
-        if res.returncode == 0:
-            return True
-        if res.returncode < 0:
-            raise subprocess.TimeoutExpired("codex queue", 10)
-        # Fall back to interactive `codex resume` when queue daemon/subcommand isn't live.
-        return False
-    return False
+    except subprocess.TimeoutExpired:
+        # A timeout may mean the daemon accepted the message before hanging.
+        # Never retry automatically and risk a duplicate delivery.
+        return "uncertain"
+    except OSError:
+        # A disappearing binary is definitely not a delivery. Try the exact
+        # TUI route below instead of stranding the review.
+        return None
+    if res.returncode == 0:
+        return "queued"
+    error = (res.stderr or "").lower()
+    if not res.stdout and any(msg in error for msg in ("no active daemon", "unrecognized subcommand", "unknown command", "unexpected argument")):
+        return None
+    # Preserve the no-duplicate safeguard when Codex explicitly says it queued
+    # something but could not resume. Ordinary command errors are safe to retry
+    # through the live terminal or a normal CLI launch.
+    if "queued" in error and ("could not" in error or "unable" in error):
+        return "uncertain"
+    return None
 
 
-def _try_opencode_http(cfg: dict, prompt: str) -> bool:
-    """Deliver directly into an active OpenCode Desktop / local HTTP server session."""
-    if cfg.get("agent") != "opencode":
-        return False
-    sid = cfg.get("session_id")
-    if not sid or str(sid).startswith("live-tty:"):
-        return False
-    base = _valid_loopback_url(cfg.get("server_url"))
-    if not base and cfg.get("surface") == "gui_http":
-        from . import discovery
-
-        base = discovery.opencode_server_url()
-    if not base:
-        return False
+def _try_opencode_http(cfg: dict, prompt: str) -> str | None:
     from urllib.parse import quote
 
     import httpx
 
-    payload = {"parts": [{"type": "text", "text": prompt}]}
-    with suppress(OSError, ValueError, httpx.HTTPError):
-        res = httpx.post(
-            f"{base}/session/{quote(str(sid), safe='')}/prompt_async",
-            json=payload,
-            timeout=4.0,
-        )
-        if 200 <= res.status_code < 300:
-            return True
-    return False
+    from . import discovery
+
+    sid = cfg.get("session_id")
+    base = _valid_loopback_url(cfg.get("server_url"))
+    if not base or not sid or str(sid).startswith("live-tty:"):
+        return None
+    try:
+        prefix, rows = discovery.opencode_endpoint(base, 1.5)
+    except (OSError, ValueError, httpx.HTTPError) as exc:
+        raise ValueError("OpenCode GUI 本地服务不可用，请重新连接") from exc
+    if not any(isinstance(row,dict) and row.get("id")==sid and
+               discovery.opencode_directory(row)==cfg["project"] for row in rows):
+        raise ValueError("OpenCode 会话或项目已变化，请重新选择")
+    method = "prompt" if prefix else "prompt_async"
+    try:
+        res = httpx.post(f"{base}{prefix}/session/{quote(str(sid),safe='')}/{method}",
+                         json={"parts":[{"type":"text","text":prompt}]},timeout=4.0,trust_env=False)
+    except httpx.HTTPError:
+        return "uncertain"
+    if 200 <= res.status_code < 300 and "text/html" not in res.headers.get("content-type",""):
+        return "queued"
+    if res.status_code in (400,401,403,404,405,409,422):
+        raise ValueError("OpenCode 未接受消息，请检查会话、服务版本和权限")
+    return "uncertain"
 
 
 def _pi_socket_key(sid: str) -> str:
@@ -600,16 +601,16 @@ def launch_terminal(cfg, prompt):
         raw_sid[9:].partition("#")[0] if isinstance(raw_sid, str) and raw_sid.startswith("live-tty:") else None
     )
 
-    if not preferred_tty and _try_codex_queue(cfg, prompt):
-        record_turn(cfg, session.get("session_id"))
-        return "sent"
-
-    if not preferred_tty and cfg["agent"] == "opencode":
-        if _try_opencode_http(cfg, prompt):
-            record_turn(cfg, session.get("session_id"))
-            return "sent"
-        if cfg.get("surface") == "gui_http":
-            raise ValueError("OpenCode GUI 本地服务未响应，请确认 OpenCode 已打开或重新选择会话")
+    if not preferred_tty:
+        result = _try_codex_queue(cfg, prompt)
+        if cfg["agent"] == "opencode":
+            result = _try_opencode_http(cfg, prompt)
+            if not result and cfg.get("surface") == "gui_http":
+                raise ValueError("OpenCode GUI 会话已失效，请重新选择")
+        if result:
+            if result=="queued":
+                record_turn(cfg, session.get("session_id"))
+            return result
 
     # Try safe exact-match in-place TUI delivery (tmux / Ghostty / WezTerm / Kitty / iTerm2 / Terminal)
     from . import terminal_bridge
@@ -742,6 +743,18 @@ def bind(rid, path, tid):
         )
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         snapshot = folder / ("v1" + original.suffix.lower())
+        from . import revisions
+        meta = s["versions"][-1]
+        if meta.get("local_source") and meta.get("source_path") == str(original) and s["version"] == 1:
+            if revisions.digest(original.read_bytes()) != meta.get("snapshot_digest"):
+                raise ValueError("原稿已变化，请重新打开审阅")
+            try:
+                revisions._identity(original)
+            except (ValueError, OSError):
+                pass
+            else:
+                s["file_policy"] = {"path": str(original), "disk": 1, "auto": False}
+            s["deliverable"]["snapshot_path"] = str(snapshot)
         shutil.copyfile(original, snapshot)
         con.execute(
             "INSERT INTO bindings VALUES(?,?,?,?)",

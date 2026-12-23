@@ -422,6 +422,7 @@ class Session:
             self.msg = (
                 "请检查原对话"
                 if result.get("delivery") in ("blocked", "uncertain")
+                else "已排队，等待处理" if result.get("delivery")=="queued"
                 else "已请求打开终端"
                 if result.get("delivery") == "launched"
                 else "已提交"

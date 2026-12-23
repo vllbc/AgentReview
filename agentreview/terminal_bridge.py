@@ -803,6 +803,23 @@ end run
 # ── Public API ────────────────────────────────────────────────────────────────
 
 
+def _explicit_resume(agent, argv):
+    # Only expose identifiers from an explicit resume flag, never prompt text.
+    flags = {"claude": ("--resume", "-r", "--session-id"), "agy": ("--conversation",),
+             "codex": ("resume",), "opencode": ("--session", "-s"), "gemini": ("--resume", "-r")}
+    for i, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        flag, sep, value = arg.partition("=")
+        if flag not in flags.get(agent, ()):
+            continue
+        sid = value if sep else (argv[i+1] if i+1<len(argv) else "")
+        import re
+        if re.fullmatch(r"(?:[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}|ses_[a-zA-Z0-9_-]+)",sid):
+            return {"resume_id":sid}
+    return {}
+
+
 def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
     """List currently running TUI sessions (~0.7 ms on macOS, zero subprocesses)."""
     if os.environ.get("AGENTREVIEW_NO_LIVE_TERMINAL") == "1":
@@ -829,6 +846,7 @@ def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
         rows.append(
             {
                 "id": _live_id(agent,p),
+                **_explicit_resume(agent, p.get("argv") or []),
                 "title": f"{proj_name} · 终端对话",
                 "project": str(cwd_path),
                 "host": host,

@@ -245,6 +245,8 @@ def _normalize_after_png(after_png_bytes: bytes, max_edge: int = 1600) -> bytes:
 
 
 def _validate_snapshot(s, item, expected=None):
+    if s.get("file_policy",{}).get("restored"):
+        raise ValueError("已恢复原稿，请重新应用修订后再验收")
     if s.get("status")=="transferred":
         raise ValueError("已转交的历史记录为只读，请查看新批次")
     if (
@@ -259,6 +261,8 @@ def _validate_snapshot(s, item, expected=None):
         raise ValueError("任务还在处理中，请等处理者提交结果后验收")
     if item.get("rejecting_until",0)>time.time():
         raise ValueError("本条正在打回，请稍候")
+    if expected and (item.get("verification") or {}).get("to_version",s["version"])!=s["version"]:
+        raise ValueError("修订已经变化，请重新打开验收")
     if expected and (item.get("verification") or {}).get("report_id") != expected:
         raise ValueError("验收报告已更新，请重新打开后再操作")
 
@@ -370,11 +374,53 @@ def _crop_page_box(raw_page: bytes, box: list[float]) -> bytes:
         return buf.getvalue()
 
 
-def auto_verify_document_revision(con, s: dict) -> bool:
-    """Automatically generate v(orig)<->v(new) Before/After crops when doc_box is grounded.
+def _page_candidates(con, rid, version):
+    import re
+    import unicodedata
+    result = {}
+    for page, raw in con.execute("SELECT p,data FROM structures WHERE id=? AND v=?", (rid,version)):
+        parts = server.json.loads(raw)
+        text = "".join(str(e.get("text") or "") for e in parts if isinstance(e,dict))
+        text = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).casefold())[:16000]
+        result[page] = {hash(text[i:i+8]) for i in range(len(text)-7)}
+    return result
 
-    Eliminates manual screen re-alignment on revised PDF/PPTX/DOCX/image deliverables.
-    """
+
+def _match_page(before, after, page, count):
+    # Only distinct anchors vote. A running header repeated on every page is not evidence.
+    source = before.get(page,set()).copy()
+    for p, tokens in before.items():
+        if p != page:
+            source.difference_update(tokens)
+    ranked = sorted(((len(source & tokens), p) for p,tokens in after.items() if 1<=p<=count),reverse=True)
+    if ranked:
+        score, chosen = ranked[0]
+        runner = ranked[1][0] if len(ranked)>1 else 0
+        if score >= 4 and score >= max(runner*2, len(source)*0.20):
+            return chosen, "content"
+    return min(page,count), "candidate"
+
+
+def select_document_page(rid, cid, expected, page, before=None):
+    with server.db(True) as con:
+        s = server.get(con,rid)
+        item = _select(s,cid)
+        _validate_snapshot(s,item,expected)
+        old = item.get("verification") or {}
+        if (not expected or item["status"]!="review" or old.get("comparison_scope")!="page"
+                or old.get("to_version")!=s["version"] or not 1<=page<=s["versions"][-1]["pages"]):
+            raise ValueError("页面或修订已变化，请重新打开验收")
+        before = int(before if before is not None else old["page"])
+        if not 1 <= before <= s["versions"][old["from_version"]-1]["pages"]:
+            raise ValueError("原稿页码超出范围")
+        if not auto_verify_document_revision(con,s,only=cid,chosen=page,before=before):
+            raise ValueError("无法载入该页")
+        server.save(con,s)
+        return {"ok":True,"id":rid,"note":item.get("text",""),"name":s["name"],**item["verification"]}
+
+
+def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, before=None) -> bool:
+    """A screenshot match is a page hint, never a safe clipping boundary after reflow."""
     rid = s.get("id")
     cur_v = int(s.get("version") or 1)
     cur_pages = int((s.get("versions") or [{}])[-1].get("pages") or 0)
@@ -382,10 +428,23 @@ def auto_verify_document_revision(con, s: dict) -> bool:
         return False
 
     generated = False
+    page_reports = {}
+    indices = {}
+    matches = {}
     for c in s.get("comments") or []:
-        if c.get("status") != "review" or c.get("follow_up"):
+        if (only and c["id"] != only) or c.get("status") != "review" or c.get("follow_up"):
             continue
-        box = c.get("doc_box")
+        capture = c.get("desktop_capture")
+        whole_page = isinstance(capture, dict)
+        if whole_page:
+            if capture.get("minimal") or capture.get("masks"):
+                continue
+            match = capture.get("document_match") or {}
+            if not c.get("doc_box") and not (
+                match.get("match_kind") == "exact" and match.get("page") == c.get("page")
+            ):
+                continue
+        box = [0, 0, 1, 1] if whole_page else c.get("doc_box")
         if not (isinstance(box, list) and len(box) == 4):
             raw_box = c.get("box")
             if (
@@ -397,30 +456,66 @@ def auto_verify_document_revision(con, s: dict) -> bool:
                 box = raw_box
         if not box:
             continue
-        p = int(c.get("page") or 0)
+        p = int(before or c.get("page") or 0)
         orig_v = int(c.get("version") or 1)
-        if not (1 <= p <= cur_pages) or orig_v >= cur_v:
+        if p < 1 or not 1 <= orig_v < cur_v or orig_v > len(s["versions"]) or (not whole_page and p > cur_pages):
             continue
-        row_before = con.execute(
-            "SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, orig_v, p)
-        ).fetchone()
-        row_after = con.execute(
-            "SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, cur_v, p)
-        ).fetchone()
-        if not row_before or not row_after:
-            continue
+        target, mode = p, "same"
+        if whole_page:
+            if chosen:
+                target, mode = chosen, "manual"
+            else:
+                if (orig_v,p) not in matches:
+                    for v in (orig_v,cur_v):
+                        if v not in indices:
+                            indices[v] = _page_candidates(con,rid,v)
+                    matches[orig_v,p] = _match_page(indices[orig_v],indices[cur_v],p,cur_pages)
+                target, mode = matches[orig_v,p]
+        key = (orig_v, cur_v, p, target)
+        cached = page_reports.get(key) if whole_page else None
         with suppress(OSError, ValueError):
-            before_bytes = _crop_page_box(bytes(row_before[0]), box)
-            after_bytes = _normalize_after_png(_crop_page_box(bytes(row_after[0]), box))
-            diff_png, metrics = compare_crops(before_bytes, after_bytes)
             vdir = artifacts.folder(rid, "verify", c["id"])
             report_id = uuid.uuid4().hex
             before_path = vdir / f"{report_id}-before.png"
             after_path = vdir / f"{report_id}-after.png"
             diff_path = vdir / f"{report_id}-diff.png"
-            artifacts.write(before_path, before_bytes)
-            artifacts.write(after_path, after_bytes)
-            artifacts.write(diff_path, diff_png)
+            paths = (before_path, after_path, diff_path)
+            if cached:
+                # Separate report IDs and lifetimes, one set of pixels per page.
+                previous_paths, metrics = cached
+                metrics = dict(metrics)
+                vdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                for dest, source in zip(paths, previous_paths):
+                    try:
+                        dest.hardlink_to(source)
+                    except OSError:
+                        artifacts.write(dest, source.read_bytes())
+            else:
+                rows = dict(con.execute(
+                    "SELECT v,data FROM images WHERE id=? AND ((v=? AND p=?) OR (v=? AND p=?))",
+                    (rid, orig_v, p, cur_v, target),
+                ))
+                if orig_v not in rows or cur_v not in rows:
+                    continue
+                if whole_page:
+                    before_bytes, after_bytes = rows[orig_v], rows[cur_v]
+                    # Preserve both pages. Bound only the optional heatmap.
+                    diff_png, metrics = compare_crops(
+                        _normalize_after_png(before_bytes, 960), _normalize_after_png(after_bytes, 960)
+                    )
+                    metrics.update(comparison_scope="page", after_page=target, page_count=cur_pages, page_match=mode,
+                                   before_count=s["versions"][orig_v-1]["pages"],
+                                   summary=f"原第 {p} 页 → 新第 {target} 页 · 请核对内容")
+                else:
+                    before_bytes = _crop_page_box(rows[orig_v], box)
+                    after_bytes = _normalize_after_png(_crop_page_box(rows[cur_v], box))
+                    diff_png, metrics = compare_crops(before_bytes, after_bytes)
+                for dest, data in zip(paths, (before_bytes, after_bytes, diff_png)):
+                    artifacts.write(dest, data)
+                if whole_page:
+                    page_reports[key] = (paths, dict(metrics))
+            if whole_page and artifacts.trusted_file(rid, capture.get("crop_path"), "crops"):
+                metrics["annotation_path"] = capture["crop_path"]
             el = _comment_element(con, rid, c)
             previous = c.get("verification") or {}
             verification = {
@@ -448,6 +543,89 @@ def auto_verify_document_revision(con, s: dict) -> bool:
     return generated
 
 
+def batch_items(s):
+    if (not s.get("pending_verify") or s.get("status") == "transferred"
+            or s.get("file_policy", {}).get("restored")):
+        return []
+    return [c for c in s["comments"] if c["status"]=="review" and not c.get("follow_up")
+            and (s.get("desktop") or isinstance(c.get("desktop_capture"),dict)
+                 or (c.get("verification") or {}).get("auto_document_diff"))]
+
+
+def _anchor(con, s, c):
+    el = _comment_element(con, s["id"], c)
+    rect = el.get("screen_rect")
+    ver = c.get("verification") if isinstance(c.get("verification"), dict) else None
+    has_auto = bool(
+        ver
+        and ver.get("auto_document_diff")
+        and ver.get("to_version") == s.get("version")
+        and (not c.get("desktop_capture") or ver.get("comparison_scope") == "page")
+        and artifacts.trusted_file(s["id"], ver.get("before_path"), "verify", c["id"])
+        and artifacts.trusted_file(s["id"], ver.get("after_path"), "verify", c["id"])
+        and artifacts.trusted_file(s["id"], ver.get("diff_path"), "verify", c["id"])
+    )
+    if has_auto or (isinstance(rect, list) and len(rect) == 4) or c["status"]=="review":
+        out = {
+            "id": s["id"],
+            "comment_id": c["id"],
+            "name": s["name"],
+            "note": c.get("text",""),
+            "agent": s.get("agent") or "",
+            "application": el.get("application") or "",
+            **anchor_info(el,c),
+            "completed_at": s.get("completed_at", 0),
+        }
+        out["page"] = (c.get("page") or 0) if s.get("deliverable") else 0
+        out["version"] = s.get("version", 1)
+        out["manual_only"] = not (isinstance(rect, list) and len(rect)==4)
+        if isinstance(s.get("deliverable"), dict):
+            out["deliverable_kind"] = s["deliverable"].get("kind", "file")
+        if has_auto and ver:
+            out["auto_report"] = {
+                "ok": True,
+                "id": s["id"],
+                "name": s.get("name") or "Deliverable",
+                "note": c.get("text", ""),
+                "agent": s.get("agent") or "",
+                "application": el.get("application") or "",
+                **ver,
+            }
+        return out
+
+
+def verification_list(rid):
+    with server.db() as con:
+        s = server.get(con, rid)
+        items = [_anchor(con, s, c) for c in batch_items(s)]
+        if not items:
+            raise ValueError("没有待验收的批注，请刷新")
+        return {"ok": True, "id": rid, "name": s["name"], "items": items,
+                "version":s["version"], "completed_at":s.get("completed_at",0),
+                "revision": server.row_revision(server.json.dumps(s))}
+
+
+def accept_batch(rid, revision, ids):
+    if not isinstance(ids,list) or not ids or not all(isinstance(i,str) for i in ids) or len(set(ids))!=len(ids):
+        raise ValueError("请选择要通过的批注")
+    with server.db(True) as con:
+        s = server.get(con, rid)
+        available = {c["id"]:c for c in batch_items(s)}
+        if revision != server.row_revision(server.json.dumps(s)) or not set(ids)<=available.keys():
+            raise ValueError("待验收内容已变化，本次未通过任何批注，请重新核对")
+        for cid in ids:
+            c = available[cid]
+            _validate_snapshot(s,c,(c.get("verification") or {}).get("report_id"))
+        for cid in ids:
+            _mark_accepted(s,available[cid])
+        _save_accepted(con,s)
+    if s.get("deliverable") or s.get("native_review"):
+        from . import deliverable
+        deliverable.post_native_notification()
+    return {"ok":True,"status":s["status"],"remaining":len(batch_items(s)),
+            "pending":pending_verification(review_id=rid)}
+
+
 def pending_verification(*, review_id: str | None = None) -> dict | None:
     """Return the most recent completed desktop or deliverable review awaiting verification."""
     db_file = agents.home() / "review.db"
@@ -462,67 +640,45 @@ def pending_verification(*, review_id: str | None = None) -> dict | None:
         rows = con.execute(query, (review_id,) if review_id else ()).fetchall()
         for (raw,) in rows:
             s = server.json.loads(raw)
-            if not s.get("pending_verify"):
+            if not s.get("pending_verify") or s.get("file_policy",{}).get("restored") or s.get("status")=="transferred":
                 continue
             if not (s.get("desktop") or s.get("deliverable") or s.get("native_review")):
                 continue
-            for c in _waiting(s):
-                if "box" not in c or c.get("status") not in ("review", "draft"):
+            items = batch_items(s)
+            for c in items or _waiting(s):
+                if c.get("status") not in ("review", "draft") or "box" not in c:
                     continue
-                el = _comment_element(con, s["id"], c)
-                rect = el.get("screen_rect")
-                ver = c.get("verification") if isinstance(c.get("verification"), dict) else None
-                has_auto = bool(
-                    ver
-                    and ver.get("auto_document_diff")
-                    and artifacts.trusted_file(s["id"], ver.get("before_path"), "verify", c["id"])
-                    and artifacts.trusted_file(s["id"], ver.get("after_path"), "verify", c["id"])
-                    and artifacts.trusted_file(s["id"], ver.get("diff_path"), "verify", c["id"])
-                )
-                if has_auto or (isinstance(rect, list) and len(rect) == 4):
-                    out = {
-                        "id": s["id"],
-                        "comment_id": c["id"],
-                        "name": s["name"],
-                        "note": c["text"],
-                        "agent": s.get("agent") or "",
-                        "application": el.get("application") or "",
-                        **anchor_info(el,c),
-                        "completed_at": s.get("completed_at", 0),
-                    }
-                    if isinstance(s.get("deliverable"), dict):
-                        out["version"] = s.get("version", 1)
-                        out["deliverable_kind"] = s["deliverable"].get("kind", "file")
-                    if has_auto and ver:
-                        out["auto_report"] = {
-                            "ok": True,
-                            "id": s["id"],
-                            "name": s.get("name") or "Deliverable",
-                            "note": c.get("text", ""),
-                            "agent": s.get("agent") or "",
-                            "application": el.get("application") or "",
-                            **ver,
-                        }
+                out = _anchor(con,s,c)
+                if out:
+                    out["count"] = len(items)
                     return out
     return None
 
 
-def accept_verification(rid: str, cid=None, *,expected=None) -> dict:
+def _mark_accepted(s,item):
+    if item.get("status")!="accepted":
+        work.event(s,"accepted",item=item,actor="用户")
+    item["status"] = "accepted"
+    if item.get("verification"):
+        item["verification"]["accepted"] = True
+        s["verification"] = item["verification"]
+
+
+def _save_accepted(con,s):
+    s["pending_verify"] = any(c["status"]=="review" for c in _waiting(s))
+    server.recompute_status(s)
+    server.save(con, s)
+
+
+def accept_verification(rid: str, cid=None, *,expected=None, version=None) -> dict:
     with server.db(True) as con:
         s = server.get(con, rid)
         item = _select(s, cid, recordings=True)
+        if version is not None and (s["version"]!=version or item.get("status")!="review"):
+            raise ValueError("修订已经变化，请重新打开验收")
         _validate_snapshot(s,item,expected)
-        if item.get("status")!="accepted":
-            work.event(s,"accepted",item=item,actor="用户")
-        item["status"] = "accepted"
-        if item.get("verification"):
-            item["verification"]["accepted"] = True
-            s["verification"] = item["verification"]
-        s["pending_verify"] = bool(
-            [c for c in _waiting(s) if c.get("status") != "submitted"]
-        )
-        server.recompute_status(s)
-        server.save(con, s)
+        _mark_accepted(s,item)
+        _save_accepted(con,s)
     if s.get("deliverable") or s.get("native_review"):
         from . import deliverable
 
@@ -552,6 +708,12 @@ def reject_verification(rid: str, reason: str, target: str | None, cid=None,*,ex
     if not artifacts.trusted_file(rid,img_path,"verify",c["id"]):
         raise ValueError("缺少本次验收的干净截图，请重新截取验收")
 
+    # Never expand a selected screenshot into a full page on re-delivery.
+    # The agent already receives the current editable document separately.
+    if v.get("comparison_scope") == "page":
+        img_path = el.get("crop_path")
+        if not artifacts.trusted_file(rid, img_path, "crops"):
+            raise ValueError("原批注图丢失，已停止重发")
     import base64
 
     note = privacy.clean((reason or "").strip())[:2000]
@@ -563,6 +725,8 @@ def reject_verification(rid: str, reason: str, target: str | None, cid=None,*,ex
         combined += f"\n补充说明：{note}"
     # Local file locations travel separately from user-authored text. A paired
     # browser must never inherit the original review's filesystem references.
+    if v.get("comparison_scope") == "page":
+        combined = f"附图是原批注选区，最新内容请查看修订文档第 {v.get('after_page', v['page'])} 页。\n{combined}"
     payload = {
         "text": combined[:4000],
         "masks": el.get("masks"),
@@ -638,7 +802,7 @@ def reject_verification(rid: str, reason: str, target: str | None, cid=None,*,ex
         from . import deliverable
 
         deliverable.post_native_notification()
-    delivered = True if not target else (res.get("delivery") in ("sent", "launched"))
+    delivered = True if not target else (res.get("delivery") in ("sent", "launched", "queued"))
     return {"ok": delivered, **res}
 
 

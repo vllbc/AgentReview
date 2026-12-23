@@ -496,7 +496,9 @@ def add(
     ticket=None,
     source_path=None,
     allow_native_fallback=False,
+    local=False, overwrite=False,
 ):
+    from . import revisions
     data = file.file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "文件上限 50 MB")
@@ -505,7 +507,13 @@ def add(
     # Validate before rendering so bad revisions fail fast without invoking LibreOffice.
     if rid:
         with db() as con:
-            _check_revision(con,get(con, rid, version), batch,ticket)
+            base = get(con, rid, version)
+            _check_revision(con,base, batch,ticket)
+            if local and (overwrite or base.get("file_policy", {}).get("auto")):
+                try:
+                    revisions.preflight(base, source_path, data)
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(409, str(exc)) from exc
 
     # Render outside the SQLite write lock so concurrent desktop/web requests never stall.
     native_only = False
@@ -529,7 +537,7 @@ def add(
     encoded_pages = [png(im) for im in rendered_pages]
 
     original = None
-    with db(True) as con:
+    with revisions.transaction() as (con, undo):
         s = (
             get(con, rid, version)
             if rid
@@ -584,6 +592,8 @@ def add(
         ver_meta = {"version": v, "name": name, "pages": n, "changes": changes}
         if source_path:
             ver_meta["source_path"] = str(source_path)
+            ver_meta["local_source"] = local
+        ver_meta["snapshot_digest"] = revisions.digest(data)
         if native_only:
             ver_meta["native_only"] = True
         s["versions"].append(ver_meta)
@@ -626,7 +636,13 @@ def add(
             "path": str(source_path) if source_path else (str(original) if original else prev_deliv.get("path", "")),
             "snapshot_path": str(original) if original else prev_deliv.get("snapshot_path", ""),
         }
+        revisions.submit(s, source_path, overwrite, undo, local)
         if rid:
+            s.pop("verification", None)
+            s.pop("pending_verify", None)
+            for item in s["comments"]:
+                if item["status"] != "accepted" and not item.get("follow_up"):
+                    item.pop("verification", None)
             s["status"] = "review"
             for c in s["comments"]:
                 if c["status"] == "open" and pending:
@@ -641,7 +657,7 @@ def add(
             has_verify_anchor = any(
                 c["status"] == "review"
                 and not c.get("follow_up")
-                and isinstance((c.get("desktop_capture") or {}).get("screen_rect"), list)
+                and isinstance(c.get("desktop_capture"), dict)
                 for c in s["comments"]
             )
             if has_verify_anchor:
@@ -650,6 +666,7 @@ def add(
             from . import verify as verify_mod
 
             verify_mod.auto_verify_document_revision(con, s)
+        source_path = s["deliverable"]["path"]
         saved = save(con, s)
     if rid:
         deliverable.notify_revision(
@@ -663,6 +680,7 @@ def add(
 
 @app.post(R)
 def create(
+    request: Request,
     file: UploadFile,
     managed: bool = Form(False),
     use_default: bool = Form(False),
@@ -681,28 +699,35 @@ def create(
         file,
         managed=managed and not target,
         target=target,
-        source_path=source_path,
+        source_path=None if getattr(request.state,"browser_channel",None) else source_path,
+        local=not getattr(request.state,"browser_channel",None),
         allow_native_fallback=allow_native_fallback,
     )
 
 
 @app.post(S + "/revision")
 def revision(
+    request: Request,
     rid: str,
     file: UploadFile,
+    overwrite: bool = Form(False),
     version: int = Form(...),
     batch: str | None = Form(None),
     ticket: str | None = Form(None),
     source_path: str | None = Form(None),
     allow_native_fallback: bool = Form(False),
 ):
+    if overwrite and getattr(request.state,"browser_channel",None):
+        raise HTTPException(403, "只能在本机覆盖原稿")
     return add(
         file,
         rid,
         version,
         batch,
+        overwrite=overwrite,
         ticket=ticket,
-        source_path=source_path,
+        source_path=None if getattr(request.state,"browser_channel",None) else source_path,
+        local=not getattr(request.state,"browser_channel",None),
         allow_native_fallback=allow_native_fallback,
     )
 
@@ -1122,6 +1147,8 @@ def feedback(rid: str, include_accepted: bool = False):
         out["previous_comparison"]=previous
     if editable_path:
         out["editable_path"] = editable_path
+        if policy := s.get("file_policy"):
+            out["revision_mode"] = "auto_replace" if policy.get("auto") else "keep_original"
     if isinstance(s.get("deliverable"), dict):
         deliv = s["deliverable"]
         if deliv.get("path"):

@@ -231,6 +231,6 @@ def resend(rid,target,revision=None):
             if error:
                 state["delivery_error"]=privacy.clean(error)
             server.save(con,state)
-    return {"ok":delivery in ("sent","launched"),"id":new_id,"batch":batch,
+    return {"ok":delivery in ("sent","launched","queued"),"id":new_id,"batch":batch,
             "delivery":delivery,"agent":agents.label(target),"delivery_error":privacy.clean(error or ""),
             "transferred":transfer}

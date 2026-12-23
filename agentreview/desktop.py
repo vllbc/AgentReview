@@ -281,6 +281,10 @@ def _bound_deliverable_review(entries, tid):
         s = json.loads(row[0])
         if s.get("desktop") or s.get("status") == "transferred":
             return None
+        if s.get("file_policy", {}).get("restored"):
+            raise ValueError("已撤销覆盖，请重新应用修订或重新打开原稿审阅")
+        if any(c["version"] != s["version"] for c in ctxs):
+            raise ValueError("交付物已更新，请核对新版后重新批注，旧批注仍在队列中")
         binding = con.execute(
             "SELECT thread FROM bindings WHERE id=?", (parent_rid,)
         ).fetchone()
@@ -486,7 +490,9 @@ def _prepare_bound_batch(
                             not vis_hit or fallback_hit["score"] > vis_hit["score"]
                         ):
                             vis_hit = fallback_hit
-                if vis_hit:
+                if (vis_hit and vis_hit["score"] >= 0.80 and
+                        not (doc_match and doc_match.get("match_kind") == "exact"
+                             and doc_match.get("page") != vis_hit["page"])):
                         doc_box = vis_hit["doc_box"]
                         vpage = int(vis_hit["page"])
                         with db() as con:
@@ -522,6 +528,8 @@ def _prepare_bound_batch(
             matched_page = int(doc_match["page"]) if doc_match and doc_match.get("page") else 1
             with db(True) as con:
                 s = get(con, rid, current_version)
+                if s.get("file_policy", {}).get("restored"):
+                    raise ValueError("已撤销覆盖，请重新应用修订或重新打开原稿审阅")
                 pages_n = int(s["versions"][-1].get("pages") or 0)
                 page_num = matched_page if (pages_n == 0 or 1 <= matched_page <= pages_n) else 1
                 comment_rec = {
@@ -1149,6 +1157,10 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         "CFBundleVersion": "9",
         "CFBundlePackageType": "APPL",
         "CFBundleIconFile": "AppIcon",
+        "CFBundleURLTypes": [{
+            "CFBundleURLName": "AgentReview review resume",
+            "CFBundleURLSchemes": ["agentreview"],
+        }],
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
     }

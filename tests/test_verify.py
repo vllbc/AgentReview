@@ -199,3 +199,35 @@ def test_return_one_item_does_not_block_the_remaining_items(capture):
     live.report_progress(rid,res["batch"],second["id"],"ready",ticket=ticket)
     live.complete(rid,res["batch"],"desktop",ticket=ticket)
     assert verify.accept_verification(rid,second["id"])["remaining"]==0
+
+
+def test_batch_accept_is_atomic_and_scoped(capture):
+    from agentreview import live
+
+    sent = desktop.send({"items": [
+        {"png": base64.b64encode(frame()).decode(), "text": note,
+         "screen_rect": [1, 2, 200, 100]} for note in ("one", "two", "three")
+    ]}, None)
+    rid = sent["id"]
+    live.complete(rid, sent["batch"], "desktop")
+    pending = verify.pending_verification(review_id=rid)
+    assert pending["count"] == 3
+    rows = client.request({"client":"verify_list", "id":rid})
+    assert all(row["page"] == 0 for row in rows["items"])
+    ids = [row["comment_id"] for row in rows["items"]]
+    def approve(items):
+        return client.request({"client":"accept_batch","id":rid,
+                               "revision":rows["revision"],"items":items})
+    for invalid in ([], [ids[0],ids[0]], [ids[0],"other"]):
+        with pytest.raises(ValueError):
+            approve(invalid)
+    verify.verify_desktop_capture(rid, frame(), cid=ids[1])
+    with pytest.raises(ValueError):
+        approve(ids)
+    rows = client.request({"client":"verify_list", "id":rid})
+    assert len(rows["items"]) == 3
+    result = approve(ids[::2])
+    assert result["remaining"] == 1 and result["pending"]["comment_id"] == ids[1]
+    rows = client.request({"client":"verify_list", "id":rid})
+    assert approve([ids[1]])["status"] == "approved"
+    assert verify.pending_verification(review_id=rid) is None

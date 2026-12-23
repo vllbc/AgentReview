@@ -161,3 +161,56 @@ def enrich_session_row(row: dict, agent_id: str) -> dict:
     else:
         out.setdefault("needs_project_pick", False)
     return out
+
+
+def unify_sessions(agent, rows):
+    """Coalesce exact identities within a provider and workspace, never by title."""
+    from collections import Counter
+
+    def key(row):
+        return (
+            row.get("route_agent", agent),
+            row.get("project"),
+            row.get("resume_id") or row.get("id"),
+        )
+
+    hosted = Counter(
+        (row.get("project"), row["provider_session_id"])
+        for row in rows
+        if row.get("source") == "t3" and row.get("provider_session_id")
+    )
+    live = Counter(key(row) for row in rows if row.get("live_tty"))
+    history = {
+        key(row): row
+        for row in rows
+        if not row.get("live_tty") and row.get("surface") != "gui_http"
+    }
+    result = []
+    seen = set()
+    for row in rows:
+        identity = key(row)
+        route, project, sid = identity
+        if (
+            route == agent
+            and agent != "t3"
+            and project
+            and hosted[project, sid] == 1
+            and not row.get("live_tty")
+        ):
+            continue
+        # Preserve independent running windows if their association is ambiguous.
+        if row.get("live_tty") and (live[identity] > 1 or identity not in history):
+            identity = (*identity, row["id"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        previous = history.get(identity)
+        if previous and row.get("live_tty"):
+            row = {
+                **row,
+                "title": previous["title"],
+                "branch": previous.get("branch", ""),
+                "history_id": previous["id"],
+            }
+        result.append(row)
+    return result

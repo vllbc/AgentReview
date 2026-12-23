@@ -146,11 +146,11 @@ def diagnostic(value):
 _LOCAL_ONLY = frozenset({
     "project","source_project","abs_path","source_candidates","snippet",
     "path","editable_path","file_path","keyframe_paths","crop_path","raw_before_path",
-    "previous_report","previous_comparison","before_path","after_path","diff_path",
+    "previous_report","previous_comparison","before_path","after_path","diff_path","annotation_path","auto_report",
     "verification","window_id","window_rect","screen_rect","relative_box","document",
     "request_id","submission_digest","preparing_until","rejecting_until","receipt","ticket",
     "baseline_safe","masks","owned_recording","video_path","prepared_digest",
-    "source_path","snapshot_path","deliverable_path","request_receipts","desktop_capture",
+    "file_policy","local_source","snapshot_digest","source_path","snapshot_path","deliverable_path","request_receipts","desktop_capture",
 })
 
 

@@ -471,7 +471,6 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.selectedAgent = agent;
     self.folder = nil;
     self.chosen = nil;
-    self.sessionSurfaceFilter = 0;
     self.sessions = @[];
     self.filteredSessions = @[];
     self.search = nil;
@@ -768,46 +767,15 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     arHaptic(NSHapticFeedbackPatternAlignment);
     [self drawSessions];
 }
-static BOOL arSessionIsGuiSurface(NSDictionary *item) {
-    NSString *sf = item[@"surface"] ?: @"";
-    if ([sf hasPrefix:@"gui_"]) return YES;
-    return [item[@"host_badge"] length] > 0 || [item[@"source"] isEqual:@"t3"];
-}
-
 static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     if (!item) return @"";
-    NSString *sf = item[@"surface"] ?: @"";
-    NSString *dm = item[@"delivery_mode"] ?: @"";
-    if ([item[@"settled"] boolValue])
-        return L(@"发送后将继续这条已结束的对话", @"Sending will resume this settled thread");
-    if ([sf isEqual:@"tui_live"] || [item[@"live_tty"] length]) {
-        NSString *host = item[@"host"] ?: item[@"surface_label"] ?: L(@"终端", @"Terminal");
-        return [NSString stringWithFormat:
-            L(@"终端直投 · 直接注入当前 %@ 窗口（不新开窗口）", @"Live TUI · Injects directly into %@"), host];
-    }
-    if ([sf isEqual:@"gui_http"])
-        return L(@"GUI 直投 · 通过本地 HTTP 接口直达原窗口", @"Live GUI · Delivers via local HTTP API");
-    if ([sf isEqual:@"gui_t3"] || [item[@"source"] isEqual:@"t3"])
-        return L(@"原对话直投 · 通过本地宿主协议直达原对话", @"Direct IPC · Delivers straight to this host thread");
-    if ([sf isEqual:@"gui_desktop"]) {
-        if ([dm isEqual:@"queue_or_resume"])
-            return L(@"桌面端对话 · 优先队列直投，队列未开启时将新开终端续接",
-                     @"Desktop thread · Queues directly or falls back to terminal resume");
-        return L(@"桌面端无直投接口 · 将新开终端续接（原窗口直收请用 MCP）",
-                 @"Desktop has no inject API · Resumes in terminal (use MCP for in-app)");
-    }
-    if ([sf isEqual:@"gui_ide"])
-        return L(@"IDE 对话 · 优先队列或新开终端续接（原窗口直收请用 MCP）",
-                 @"IDE thread · Queues or resumes in terminal (use MCP for in-app)");
-    if ([sf isEqual:@"tui_history"])
-        return L(@"离线终端历史 · 发送后将在终端自动续接该对话",
-                 @"Offline CLI · Resumes this conversation in terminal");
-    return item[@"title"] ?: @"";
-}
-
-- (void)selectSessionSurfaceFilter:(NSButton *)sender {
-    self.sessionSurfaceFilter = sender.tag;
-    [self drawSessions];
+    if ([item[@"settled"] boolValue]) return L(@"发送后继续已结束的对话",@"Continue this settled chat");
+    if ([item[@"live_tty"] length]) return L(@"发送至当前运行的会话，关闭后需重新选择",@"Send to this running session. Reselect if closed.");
+    if ([item[@"surface"] isEqual:@"gui_http"]) return L(@"通过本地服务排队，等待处理",@"Queue on the local service");
+    if ([item[@"source"] isEqual:@"t3"]) return L(@"通过原应用发送到此对话",@"Send through the original host");
+    if ([item[@"delivery_mode"] isEqual:@"queue_or_resume"] || [item[@"route_agent"] isEqual:@"codex"])
+        return L(@"优先加入对话队列，不支持时可能打开终端续接",@"Queue first. May open a terminal if unsupported.");
+    return L(@"续接指定对话，可能打开终端",@"Resume this chat. A terminal may open.");
 }
 
 - (void)drawSessions {
@@ -821,56 +789,10 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSFont *monoChipFont = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
     NSFont *tagChipFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
 
-    NSUInteger tuiCount = 0, guiCount = 0;
-    for (NSDictionary *item in self.sessions) {
-        if (arSessionIsGuiSurface(item)) guiCount++;
-        else tuiCount++;
-    }
-    BOOL hasBothSurfaces = (tuiCount > 0 && guiCount > 0);
-    if (!hasBothSurfaces) self.sessionSurfaceFilter = 0;
-
-    // Place GUI/TUI filter strip sticky above the scroll view so it never scrolls away
-    // and keeps documentView.subviews strictly pure ARRow cards.
-    NSView *detail = self.detail;
-    for (NSView *sv in [detail.subviews copy]) {
-        if ([sv.identifier isEqual:@"surfaceFilterBar"])
-            [sv removeFromSuperview];
-    }
     NSRect convF = self.conversations.frame;
     CGFloat baseTop = NSMaxY(self.searchBar.frame) + 12.0;
-    CGFloat footY = detail.bounds.size.height - 64.0;
-    if (hasBothSurfaces) {
-        CGFloat segW = 246.0;
-        ARDynamicBox *segTrack = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(convF.origin.x, baseTop, segW, 28)];
-        segTrack.identifier = @"surfaceFilterBar";
-        segTrack.flippedCoords = YES;
-        segTrack.cornerRadius = 8.0;
-        segTrack.bgColor = arSubtleSurface();
-        segTrack.borderColor = arCardBorder();
-        segTrack.borderWidth = 0.85;
-        [detail addSubview:segTrack];
-        NSArray<NSString *> *labels = @[
-            [NSString stringWithFormat:L(@"全部 %lu", @"All %lu"), (unsigned long)(tuiCount + guiCount)],
-            [NSString stringWithFormat:L(@"终端 %lu", @"TUI %lu"), (unsigned long)tuiCount],
-            [NSString stringWithFormat:L(@"GUI %lu", @"GUI %lu"), (unsigned long)guiCount],
-        ];
-        CGFloat eachW = floor((segW - 6.0) / 3.0);
-        for (NSInteger si = 0; si < 3; si++) {
-            BOOL sel = (self.sessionSurfaceFilter == si);
-            ARActionButton *sb = actionBtn(segTrack, labels[si],
-                                           NSMakeRect(3 + si * eachW, 3, eachW, 22), self,
-                                           @selector(selectSessionSurfaceFilter:),
-                                           sel ? ARBtnSubtle : ARBtnGhost, nil);
-            sb.tag = si;
-            sb.activeState = sel;
-            sb.cornerRadius = 5.5;
-            sb.font = [NSFont systemFontOfSize:11.0 weight:sel ? NSFontWeightSemibold : NSFontWeightMedium];
-        }
-        CGFloat newTop = baseTop + 36.0;
-        self.conversations.frame = NSMakeRect(convF.origin.x, newTop, convF.size.width, MAX(120, footY - newTop - 12.0));
-    } else {
-        self.conversations.frame = NSMakeRect(convF.origin.x, baseTop, convF.size.width, MAX(140, footY - baseTop - 12.0));
-    }
+    CGFloat footY = self.detail.bounds.size.height - 64.0;
+    self.conversations.frame = NSMakeRect(convF.origin.x, baseTop, convF.size.width, MAX(140, footY - baseTop - 12.0));
     CGFloat topY = 0;
 
     // Partition into pinned first, then unpinned (preserving recency within each bucket)
@@ -879,9 +801,6 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSInteger rawIdx = 0;
     for (NSDictionary *item in self.sessions) {
         NSInteger origTag = rawIdx++;
-        BOOL isGui = arSessionIsGuiSurface(item);
-        if (self.sessionSurfaceFilter == 1 && isGui) continue;
-        if (self.sessionSurfaceFilter == 2 && !isGui) continue;
         NSString *route = [item[@"route_agent"] length]
                               ? item[@"route_agent"]
                               : ([item[@"source"] isEqual:@"t3"] ? @"t3" : self.selectedAgent[@"id"]);
@@ -893,9 +812,12 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@ %@ %@ %@", item[@"title"] ?: @"",
                                                     item[@"project"] ?: @"", item[@"id"] ?: @"",
                                                     route, provider, branch, host, surfLbl, hostBadge];
-        if (q.length && ![text localizedCaseInsensitiveContainsString:q])
+        if (q.length && ![text localizedCaseInsensitiveContainsString:q] && ![item[@"history_id"] localizedCaseInsensitiveContainsString:q])
             continue;
-        NSString *pinKey = [NSString stringWithFormat:@"%@::%@", route ?: @"", item[@"id"] ?: @""];
+        NSString *pinID=item[@"history_id"] ?: item[@"id"] ?: @"";
+        NSString *pinKey=[NSString stringWithFormat:@"%@::%@", route ?: @"", pinID];
+        NSString *liveKey=[NSString stringWithFormat:@"%@::%@", route ?: @"", item[@"id"] ?: @""];
+        if (item[@"history_id"] && arIsSessionPinned(liveKey)) pinKey=liveKey;
         NSDictionary *entry = @{@"item" : item, @"tag" : @(origTag), @"pinKey" : pinKey, @"text" : text};
         if (arIsSessionPinned(pinKey))
             [pinnedList addObject:entry];
@@ -924,11 +846,10 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         NSString *branch = item[@"branch"] ?: @"";
         NSString *host = item[@"host"] ?: @"";
         NSString *surface = item[@"surface"] ?: @"";
-        NSString *surfLbl = item[@"surface_label"] ?: @"";
         BOOL isLiveTui = [item[@"live_tty"] length] > 0 || [surface isEqual:@"tui_live"];
         BOOL isLiveGui = [surface isEqual:@"gui_http"];
         BOOL isLive = isLiveTui || isLiveGui;
-        BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
+        BOOL active = [self.activeAgent isEqual:route] && ([self.activeSession isEqual:item[@"id"]] || [self.activeSession isEqual:item[@"history_id"]]);
         BOOL chosenRow = [self.chosen isEqual:item];
         BOOL isPinned = arIsSessionPinned(pinKey);
         ARRow *r = choiceRow(doc, NSMakeRect(0, topY + n * 74, rowW, 66), self, @selector(selectSession:),
@@ -969,14 +890,9 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             pillBadge(r, L(@"● 使用中", @"● Active"), NSMakeRect(rx - 64, 11, 64, 20),
                       aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
         } else {
-            if (isLiveGui) {
+            if (isLive) {
                 ARPillView *livePill =
-                    pillBadge(r, L(@"● GUI 在线", @"● GUI Live"), NSMakeRect(rx - 76, 11, 76, 20),
-                              aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
-                livePill.identifier = @"rightMeta";
-            } else if (isLiveTui) {
-                ARPillView *livePill =
-                    pillBadge(r, L(@"● 终端直投", @"● TUI Live"), NSMakeRect(rx - 76, 11, 76, 20),
+                    pillBadge(r, L(@"● 在线", @"● Online"), NSMakeRect(rx - 76, 11, 76, 20),
                               aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
                 livePill.identifier = @"rightMeta";
             } else if (timeStr.length) {
@@ -1002,34 +918,10 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             projLbl.textColor = NSColor.secondaryLabelColor;
             mx += maxProjW + 8;
         }
-        if (host.length && mx < rowW - 120) {
-            CGFloat hw = MIN(140, ceil([host sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 34);
-            ARPillView *hChip = pillBadge(r, host, NSMakeRect(mx, chipY, hw, 18), aaGreen,
-                                          [aaGreen colorWithAlphaComponent:0.11]);
-            hChip.symbolName = @"terminal.fill";
-            hChip.font = tagChipFont;
-            hChip.radius = 5.5;
-            mx += hw + 6;
-        } else if (([surface isEqual:@"gui_desktop"] || [surface isEqual:@"gui_http"] || [surface isEqual:@"gui_ide"]) && surfLbl.length && mx < rowW - 120) {
-            NSColor *sTint = [surface isEqual:@"gui_http"] ? arAccentBlue()
-                           : ([surface isEqual:@"gui_desktop"] ? arBranchIndigo() : NSColor.secondaryLabelColor);
-            NSString *sSym = [surface isEqual:@"gui_ide"] ? @"chevron.left.forwardslash.chevron.right" : @"macwindow";
-            CGFloat sw = MIN(148, ceil([surfLbl sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 32);
-            ARPillView *sChip = pillBadge(r, surfLbl, NSMakeRect(mx, chipY, sw, 18), sTint,
-                                          [sTint colorWithAlphaComponent:0.11]);
-            sChip.symbolName = sSym;
-            sChip.font = tagChipFont;
-            sChip.radius = 5.5;
-            mx += sw + 6;
-        } else if (hasBothSurfaces && [surface isEqual:@"tui_history"] && mx < rowW - 120) {
-            NSString *cliLbl = L(@"CLI 历史", @"CLI");
-            CGFloat cw = ceil([cliLbl sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 30;
-            ARPillView *cChip = pillBadge(r, cliLbl, NSMakeRect(mx, chipY, cw, 18),
-                                          NSColor.secondaryLabelColor, arSubtleSurface());
-            cChip.symbolName = @"terminal";
-            cChip.font = tagChipFont;
-            cChip.radius = 5.5;
-            mx += cw + 6;
+        if (!isLive && !hosted && mx < rowW-100) {
+            NSString *status = [item[@"needs_project_pick"] boolValue] ? L(@"选目录续接",@"Pick folder") : L(@"可续接",@"Resume");
+            pillBadge(r,status,NSMakeRect(mx,chipY,78,18),NSColor.secondaryLabelColor,arSubtleSurface());
+            mx+=84;
         }
         if (branch.length && !host.length && mx < rowW - 110) {
             CGFloat bw = MIN(140, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 28);
@@ -1067,7 +959,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             idLbl.font = monoChipFont;
             idLbl.textColor = NSColor.tertiaryLabelColor;
         }
-        r.toolTip = text;
+        r.toolTip = [NSString stringWithFormat:@"%@\n%@",arDeliveryNoticeForSession(item),text];
         n++;
     }
     self.filteredSessions = visibleItems;
@@ -1351,12 +1243,12 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     CGFloat btnRight = W - pad;
     if (canVerify) {
         ARActionButton *verBtn =
-            actionBtn(v, L(@"验收对比", @"Verify"),
+            actionBtn(v, [item[@"verify_count"] integerValue]>1 ? L(@"批量验收",@"Review all") : L(@"验收对比", @"Verify"),
                       NSMakeRect(btnRight - 96, 28, 96, 28), self, @selector(verifyHistoryRow:),
                       ARBtnPrimary, @"slider.horizontal.below.rectangle");
         verBtn.tag = idx;
-        verBtn.toolTip = L(@"重拍原区域并与修改前做 Before/After 像素对比",
-                           @"Recapture region and run Before/After pixel-diff verification");
+        verBtn.toolTip = L(@"查看待验收意见，可多选通过或单独核对",
+                           @"Check individual comments or approve selected items");
         btnRight -= 104;
     }
 
@@ -1682,7 +1574,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             @"failed":L(@"处理失败",@"Failed"), @"ready":L(@"已处理",@"Ready"), @"verified":L(@"已对比",@"Compared"),
             @"completed":L(@"处理完成",@"Completed"), @"revision":L(@"已交付修订",@"Revised"),
             @"accepted":L(@"已通过",@"Accepted"), @"rejected":L(@"已打回",@"Rejected"), @"reopened":L(@"重新打开",@"Reopened"),
-            @"delivery_sent":L(@"已投递",@"Sent"), @"delivery_launched":L(@"已启动接收程序",@"Launched"),
+            @"delivery_queued":L(@"已排队",@"Queued"), @"delivery_sent":L(@"已投递",@"Sent"), @"delivery_launched":L(@"已启动接收程序",@"Launched"),
             @"delivery_blocked":L(@"未发出",@"Blocked"), @"delivery_uncertain":L(@"待确认投递",@"Check delivery")
         };
         for (NSDictionary *event in activities.reverseObjectEnumerator) {
@@ -1885,6 +1777,9 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         } else if ([item[@"tracked"] boolValue]) {
             statusLabel = L(@"待领取", @"Open");
             statusColor = aaAmber;
+        } else if ([item[@"delivery"] isEqual:@"queued"]) {
+            statusLabel=L(@"已排队",@"Queued");
+            statusColor=arAccentBlue();
         } else if ([item[@"delivery"] isEqual:@"launched"]) {
             statusLabel = L(@"已启动", @"Started");
         } else if ([item[@"delivery"] isEqual:@"sent"]) {
@@ -2079,6 +1974,8 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             } else if (![reply[@"ok"] boolValue]) {
                 alert(L(@"投递未确认",@"Check delivery"),reply[@"delivery_error"] ?:
                     L(@"请在最近发送中查看结果。",@"See History for the result."));
+            } else if ([reply[@"delivery"] isEqual:@"queued"]) {
+                [self flashDockToast:L(@"已排队 · 等待处理",@"Queued · Awaiting processing")];
             } else if ([reply[@"delivery"] isEqual:@"launched"]) {
                 [self flashDockToast:L(@"已启动终端，等待接收",@"Terminal opened. Awaiting receipt.")];
             } else {
@@ -2600,7 +2497,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.1";
+            ?: @"0.7.2";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
@@ -2981,6 +2878,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         return;
     NSDictionary *item = self.historyItems[sender.tag];
     NSString *rid = item[@"id"] ?: @"";
+    if ([item[@"verify_count"] integerValue]>0) { [self loadBatchReview:rid]; return; }
     NSArray *rect = [item[@"screen_rect"] isKindOfClass:NSArray.class] ? item[@"screen_rect"] : nil;
     if (!rid.length || rect.count != 4)
         return;

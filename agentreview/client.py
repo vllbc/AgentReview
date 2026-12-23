@@ -106,8 +106,7 @@ def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
                 if str(r.get("provider") or "").lower().startswith(prefixes)
             ]
             local_rows = f_local.result()
-            seen = {r.get("id") for r in hosted if r.get("id")}
-            rows = [*hosted, *(r for r in local_rows if r.get("id") not in seen)]
+            rows = [*hosted, *local_rows]
         if len(rows) > 1 and any(r.get("updated_at") for r in rows):
             rows.sort(key=lambda r: float(r.get("updated_at") or 0), reverse=True)
     else:
@@ -137,10 +136,7 @@ def _merge_live_sessions(name: str, folder: str | None, rows: list[dict]) -> lis
     if name == "opencode":
         extra_live = discovery.opencode_live_http_sessions(folder)
     combined_live = [providers.enrich_session_row(r, name) for r in (*live_rows, *extra_live)]
-    if not combined_live:
-        return rows
-    seen_ids = {r.get("id") for r in combined_live if r.get("id")}
-    return [*combined_live, *(r for r in rows if r.get("id") not in seen_ids)]
+    return providers.unify_sessions(name, [*combined_live, *rows])
 
 
 def _sessions_swr(name: str, folder: str | None, *, force: bool = False) -> list[dict]:
@@ -634,6 +630,12 @@ def history(limit: int = 30, *, review_id=None):
                     safe_recs=[{"note":entry["text"],"path":entry["video_path"],"keyframe_paths":entry["keyframe_paths"]} for entry in detail_entries if entry["type"]=="recording"]
                     md=messages.web_markdown(rid,batch,web_entries,safe_recs)
             for entry,record in zip(detail_entries, comments + recs):
+                report = record.get("verification") or {}
+                if (not s.get("file_policy", {}).get("restored") and report.get("comparison_scope") == "page" and report.get("to_version") == s["version"]
+                        and record.get("status") == "review"
+                        and all(artifacts.trusted_file(rid, report.get(k), "verify", record["id"])
+                                for k in ("before_path", "after_path", "diff_path"))):
+                    entry["auto_report"] = {**report, "id": rid, "ok": True, "note": record.get("text", "")}
                 entry.update(comment_id=record["id"],progress=record.get("progress",""),reply=record.get("reply",""),
                              status=record.get("status",""),thread=record.get("thread",[]))
             thumb_path = ""
@@ -678,7 +680,8 @@ def history(limit: int = 30, *, review_id=None):
                     "revision":server.row_revision(raw),
                     "comment_id": first_cid or "",
                     "remaining": len(verify._waiting(s)),
-                    "can_verify": bool(first_screen_rect),
+                    "can_verify": bool(first_screen_rect or verify.batch_items(s)),
+                    "verify_count": len(verify.batch_items(s)),
                     "screen_rect": first_screen_rect,
                     "created": max(times) if times else 0,
                     "preview": " ".join(first_text.split())[:100],
@@ -780,6 +783,12 @@ def request(data):
         return {"candidates": privacy.clean(cands), "project": proj or ""}
     if op == "set_vision_mode":
         return vision_opt.set_vision_mode(str(data.get("mode") or "balanced"))
+    if op == "verify_list":
+        return verify.verification_list(data["id"])
+    if op == "accept_batch":
+        result = verify.accept_batch(data["id"], data["revision"], data["items"])
+        invalidate_caches(storage=True)
+        return result
     if op == "pending_verify":
         return {"pending": verify.pending_verification(review_id=data.get("review_id") or None)}
     if op == "active_review":
@@ -790,9 +799,17 @@ def request(data):
         from . import deliverable
 
         return deliverable.clear_active_review(data.get("id") or None)
+    if op == "register_file":
+        from . import revisions
+        return revisions.register(data["id"],data["version"],data["path"])
+    if op == "file_policy":
+        from . import revisions
+        return revisions.change(data["id"], data["version"], data["action"], data["expected"])
     if op == "reopen_review":
         from . import deliverable
 
+        if data.get("version"):
+            return deliverable.open_review_file(data["id"],data["version"])
         return deliverable.reopen_active_review(data.get("id") or None)
     if op == "open_review_web":
         from . import access, deliverable
@@ -805,6 +822,10 @@ def request(data):
         pair_url = f"http://127.0.0.1:{port}/#{rid}&pair={access.issue_pairing(rid)}"
         res = deliverable.open_deliverable(pair_url, kind="web", viewer="native")
         return {"ok": True, "id": rid, "url": f"http://127.0.0.1:{port}/#{rid}", **res}
+    if op == "resume_link":
+        from . import deliverable
+
+        return deliverable.resume_link(str(data.get("id") or "").strip())
     if op in ("verify_capture","verify_ignore"):
         import base64
 
@@ -817,9 +838,11 @@ def request(data):
     if op == "answer_question":
         rid = str(data.get("id") or "")
         return work.answer(rid,data.get("comment_id"),data.get("answer"),data.get("expected"))
+    if op == "verify_page":
+        return verify.select_document_page(data["id"],data["comment_id"],data["report_id"],int(data["page"]),data.get("before"))
     if op == "accept_verify":
         res = verify.accept_verification(
-            str(data.get("id") or ""), data.get("comment_id"),expected=data.get("report_id")
+            str(data.get("id") or ""), data.get("comment_id"),expected=data.get("report_id"),version=data.get("version")
         )
         invalidate_caches(storage=True)
         return res

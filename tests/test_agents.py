@@ -157,7 +157,7 @@ def test_codex_queue_explicit_session(project, monkeypatch):
     result = desktop.send(
         {"png": base64.b64encode(img()[1]).decode(), "text": "private-note-74293"}, target
     )
-    assert result["delivery"] == "sent"
+    assert result["delivery"] == "queued"
     lines = (project.parent / "received").read_text().splitlines()
     assert Path(lines[0]) == project.resolve()
     assert lines[1:5] == ["queue", "--thread", "thr_demo_99", "--message"]

@@ -83,15 +83,15 @@ def scan():
             mode = (
                 {
                     "t3": "原对话",
-                    "codex": "原终端直投 / 桌面队列",
-                    "claude": "原终端直投 / 续接",
-                    "opencode": "原终端直投 / GUI 接口",
-                    "gemini": "原终端直投 / 启动",
-                    "pi": "原终端直投 / 续接",
-                    "agy": "原终端直投 / 续接",
+                    "codex": "对话队列 / 续接",
+                    "claude": "在线发送 / 续接",
+                    "opencode": "在线发送 / 续接",
+                    "gemini": "在线发送 / 启动",
+                    "pi": "在线发送 / 续接",
+                    "agy": "在线发送 / 续接",
                 }.get(key)
                 if binary
-                else ("GUI 接口" if key == "opencode" and app else None)
+                else ("本地服务" if key == "opencode" and app else None)
             )
             rows.append(
                 {
@@ -269,6 +269,29 @@ def opencode_server_url() -> str | None:
     return raw
 
 
+def opencode_directory(row):
+    location = row.get("location")
+    directory = location.get("directory") if isinstance(location,dict) else None
+    raw = directory or row.get("directory") or row.get("cwd")
+    return str(Path(raw).resolve()) if isinstance(raw,str) and Path(raw).is_absolute() else ""
+
+
+def opencode_endpoint(base, timeout):
+    """Negotiate via read-only requests. Never retry a POST on another API."""
+    import httpx
+
+    for prefix in ("/api", ""):
+        res = httpx.get(f"{base}{prefix}/session", timeout=timeout, trust_env=False)
+        if res.status_code in (404,405) or (res.status_code==200 and "text/html" in res.headers.get("content-type","")):
+            continue
+        res.raise_for_status()
+        payload = res.json()
+        items = payload if isinstance(payload,list) else payload.get("data",payload.get("items",payload.get("sessions"))) if isinstance(payload,dict) else None
+        if isinstance(items,list):
+            return prefix,items
+    raise ValueError("OpenCode GUI 服务未提供可用的会话接口")
+
+
 def opencode_live_http_sessions(project=None) -> list[dict]:
     """Probe running OpenCode Desktop / local HTTP server (`opencode serve`) in <150ms."""
     base = opencode_server_url()
@@ -279,16 +302,12 @@ def opencode_live_http_sessions(project=None) -> list[dict]:
     folder = str(Path(project).resolve()) if project else None
     rows: list[dict] = []
     with suppress(OSError, ValueError, httpx.HTTPError):
-        res = httpx.get(f"{base}/session", timeout=0.15)
-        if res.status_code != 200:
-            return []
-        payload = res.json()
-        items = payload if isinstance(payload, list) else payload.get("sessions", []) if isinstance(payload, dict) else []
+        _, items = opencode_endpoint(base, 0.15)
         for s in items[:40]:
             if not isinstance(s, dict):
                 continue
             sid = str(s.get("id") or "").strip()
-            cwd = str(s.get("directory") or s.get("cwd") or "").strip()
+            cwd = opencode_directory(s)
             if not sid or sid.startswith("-") or not cwd or not Path(cwd).is_dir():
                 continue
             resolved = str(Path(cwd).resolve())
@@ -581,6 +600,7 @@ def t3_sessions(project=None, *, history=False):
                 row.update(
                     source="t3",
                     provider=str(t.get("providerInstanceId") or ""),
+                    **({"provider_session_id":t["providerSessionId"]} if isinstance(t.get("providerSessionId"),str) and t["providerSessionId"] else {}),
                     settled=bool(t.get("settled")),
                     updated_at=_parse_iso_ts(t.get("updatedAt") or t.get("createdAt")),
                     surface="gui_t3",

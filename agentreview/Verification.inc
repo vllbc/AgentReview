@@ -1,6 +1,115 @@
+- (void)toggleBatchCheck:(NSButton *)sender {
+    if (sender==self.batchAll)
+        for (NSButton *box in self.batchChecks) box.state=sender.state==NSControlStateValueOff ? NSControlStateValueOff : NSControlStateValueOn;
+    NSInteger n=0;
+    for (NSButton *box in self.batchChecks) if (box.state==NSControlStateValueOn) n++;
+    self.batchAll.state=n==0 ? NSControlStateValueOff : (n==self.batchChecks.count ? NSControlStateValueOn : NSControlStateValueMixed);
+    self.batchApprove.enabled=n>0;
+    self.batchApprove.title=[NSString stringWithFormat:L(@"通过所选（%ld）",@"Approve selected (%ld)"),(long)n];
+}
+- (void)inspectBatchRow:(NSButton *)sender {
+    [NSApp stopModalWithCode:2000+sender.tag];
+}
+- (void)showBatchReview:(NSDictionary *)list {
+    NSArray *rows=list[@"items"];
+    NSString *rid=list[@"id"];
+    if (!rows.count || self.batchChecks) return;
+    NSAlert *dialog=[NSAlert new];
+    dialog.messageText=[NSString stringWithFormat:L(@"验收 %lu 条批注",@"Review %lu comments"),(unsigned long)rows.count];
+    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"默认全选。取消勾选可留待处理，点「查看」可单独核对。",@"All selected. Uncheck to defer or inspect a single item.")];
+    [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
+    self.batchApprove=[dialog addButtonWithTitle:L(@"通过所选",@"Approve selected")];
+    CGFloat width=490, height=MIN(330,rows.count*56);
+    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height+34)];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
+    scroll.hasVerticalScroller=YES;
+    scroll.drawsBackground=NO;
+    NSView *doc=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width-18,rows.count*56)];
+    scroll.documentView=doc;
+    [body addSubview:scroll];
+    self.batchAll=[NSButton checkboxWithTitle:L(@"全选",@"Select all") target:self action:@selector(toggleBatchCheck:)];
+    self.batchAll.frame=NSMakeRect(0,height+5,160,24);
+    self.batchAll.allowsMixedState=YES;
+    [body addSubview:self.batchAll];
+    NSString *key=[NSString stringWithFormat:@"%@/%@/%@",rid,list[@"version"],list[@"completed_at"]];
+    if (![self.batchSelectionKey isEqual:key]) self.batchUnchecked=nil;
+    self.batchSelectionKey=key;
+    NSMutableArray *boxes=[NSMutableArray array];
+    for (NSInteger i=0;i<rows.count;i++) {
+        NSDictionary *row=rows[i];
+        CGFloat y=(rows.count-1-i)*56;
+        NSString *note=row[@"note"] ?: @"";
+        NSString *page=[row[@"page"] integerValue]>0 ? [NSString stringWithFormat:L(@"第 %@ 页 · ",@"Page %@ · "),row[@"page"]] : @"";
+        NSString *title=[NSString stringWithFormat:@"%ld. %@%@",(long)i+1,page,[note stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+        NSButton *box=[NSButton checkboxWithTitle:title target:self action:@selector(toggleBatchCheck:)];
+        box.frame=NSMakeRect(0,y+5,381,46);
+        box.cell.wraps=YES;
+        box.cell.lineBreakMode=NSLineBreakByTruncatingTail;
+        box.toolTip=note;
+        box.state=[self.batchUnchecked containsObject:row[@"comment_id"]] ? NSControlStateValueOff : NSControlStateValueOn;
+        [doc addSubview:box];
+        [boxes addObject:box];
+        NSButton *view=[NSButton buttonWithTitle:L(@"查看",@"Inspect") target:self action:@selector(inspectBatchRow:)];
+        view.tag=i;
+        view.frame=NSMakeRect(384,y+12,86,32);
+        [doc addSubview:view];
+        hairline(doc,0,y,470);
+    }
+    self.batchChecks=boxes;
+    [self toggleBatchCheck:nil];
+    dialog.accessoryView=body;
+    [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0,doc.frame.size.height-height))];
+    [NSApp activateIgnoringOtherApps:YES];
+    NSInteger code=[dialog runModal];
+    NSMutableSet *unchecked=[NSMutableSet set];
+    for (NSUInteger i=0;i<boxes.count;i++)
+        if ([boxes[i] state]!=NSControlStateValueOn) [unchecked addObject:rows[i][@"comment_id"]];
+    self.batchUnchecked=unchecked;
+    self.batchChecks=nil; self.batchAll=nil; self.batchApprove=nil;
+    if (code>=2000 && code-2000<rows.count) {
+        [self inspectPendingItem:rows[code-2000]];
+        return;
+    }
+    if (code!=NSAlertSecondButtonReturn) return;
+    NSMutableArray *ids=[NSMutableArray array];
+    for (NSUInteger i=0;i<boxes.count;i++)
+        if ([boxes[i] state]==NSControlStateValueOn) [ids addObject:rows[i][@"comment_id"]];
+    if (!ids.count) return;
+    self.verifying=YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:@{@"client":@"accept_batch",@"id":rid,@"revision":list[@"revision"],@"items":ids}];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self.verifying=NO;
+            if ([self.pendingVerifyInfo[@"id"] isEqual:rid] && [reply[@"ok"] boolValue]) {
+                self.pendingVerifyInfo=[reply[@"pending"] isKindOfClass:NSDictionary.class] ? reply[@"pending"] : nil;
+                self.verifyUnavailable=NO;
+                self.lastNotifiedVerifyId=nil;
+                [self layoutFloatingDock];
+                [self syncFloatingDock];
+            }
+            if (self.activeReview) [self refreshActiveReview:nil];
+            if (self.showingHistory) [self showHistory:nil];
+            if (![reply[@"ok"] boolValue]) { alert(L(@"验收未保存",@"Decision not saved"),reply[@"error"] ?: @""); return; }
+            [self flashDockToast:[NSString stringWithFormat:L(@"已通过 %lu 条 · 剩余 %@ 条",@"Approved %lu · %@ left"),(unsigned long)ids.count,reply[@"remaining"]]];
+        });
+    });
+}
+- (void)loadBatchReview:(NSString *)rid {
+    if (self.verifying || self.batchChecks || !rid.length) return;
+    self.verifying=YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *list=[self bridge:@{@"client":@"verify_list",@"id":rid}];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self.verifying=NO;
+            if (![list[@"ok"] boolValue]) { alert(L(@"无法载入批注",@"Cannot load comments"),list[@"error"] ?: @""); return; }
+            if ([list[@"items"] count]==1) [self inspectPendingItem:[list[@"items"] firstObject]];
+            else [self showBatchReview:list];
+        });
+    });
+}
 // Keep the app, window, comment and report together across asynchronous capture.
 - (void)finishVerification:(NSString *)error {
-    if (error.length && self.pendingVerifyInfo) self.verifyUnavailable = YES;
+    if (error.length && self.pendingVerifyInfo && [self.pendingVerifyInfo[@"count"] integerValue]<=1) self.verifyUnavailable = YES;
     if (self.verifyUnavailable) [self layoutFloatingDock];
     self.verifying = NO;
     self.busy = NO;
@@ -13,12 +122,45 @@
 - (void)triggerPendingVerify:(id)sender {
     if (self.continuousAnnotating) [self stopContinuousAnnotation:nil];
     if (self.recPrepActive) [self cancelRecordingPrep:nil];
-    NSDictionary *autoRep = self.pendingVerifyInfo[@"auto_report"];
+    if ([self.pendingVerifyInfo[@"count"] integerValue]>1) {
+        [self loadBatchReview:self.pendingVerifyInfo[@"id"]];
+        return;
+    }
+    [self inspectPendingItem:self.pendingVerifyInfo];
+}
+- (void)inspectPendingItem:(NSDictionary *)item {
+    NSDictionary *autoRep = item[@"auto_report"];
     if ([autoRep isKindOfClass:NSDictionary.class] && [autoRep[@"ok"] boolValue]) {
         [self showVerifyModalForReport:autoRep];
         return;
     }
-    [self beginVerification:self.pendingVerifyInfo reframe:NO];
+    if ([item[@"deliverable_kind"] isEqual:@"file"] || [item[@"manual_only"] boolValue]) {
+        NSAlert *a=[NSAlert new];
+        a.messageText=L(@"请直接核对交付物",@"Review the delivery directly");
+        a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",item[@"note"] ?: @"",L(@"无法可靠匹配页面。可打开文件核对，确认后无需重新框选。",@"Page matching is uncertain. Open the file to check it, then approve without recapturing.")];
+        [a addButtonWithTitle:L(@"稍后",@"Later")];
+        [a addButtonWithTitle:L(@"打开文件",@"Open file")];
+        [a addButtonWithTitle:L(@"已核对，通过",@"Approve")];
+        NSModalResponse result=[a runModal];
+        if (result==NSAlertSecondButtonReturn) {
+            if ([item[@"deliverable_kind"] isEqual:@"file"]) [self openReviewFile:item[@"id"] version:item[@"version"]];
+            else [self showHistory:nil];
+        } else if (result==NSAlertThirdButtonReturn) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                NSDictionary *reply=[self bridge:@{@"client":@"accept_verify",@"id":item[@"id"],@"comment_id":item[@"comment_id"],@"version":item[@"version"]}];
+                dispatch_async(dispatch_get_main_queue(),^{
+                    if ([reply[@"ok"] boolValue]) {
+                        if (self.pendingVerifyInfo==item) self.pendingVerifyInfo=nil;
+                        [self flashDockToast:L(@"已验收",@"Approved")];
+                    } else alert(L(@"验收未保存",@"Decision not saved"),reply[@"error"] ?: @"");
+                    [self refreshActiveReview:nil];
+                    [self layoutFloatingDock];
+                });
+            });
+        } else if ([self.pendingVerifyInfo[@"count"] integerValue]<=1) { self.verifyUnavailable=YES; [self layoutFloatingDock]; }
+        return;
+    }
+    [self beginVerification:item reframe:NO];
 }
 - (void)recaptureVerify:(id)sender {
     [self beginVerification:self.verifyReport reframe:NO];
@@ -88,7 +230,7 @@
             [self finishVerification:L(@"请确保选区位于同一显示器上的一个窗口内，且没有被其他窗口遮住。", @"Select one visible window on a single display without overlaps.")];
             return;
         }
-        if ([anchor[@"comment_id"] isEqual:self.pendingVerifyInfo[@"comment_id"]])
+        if ([self.pendingVerifyInfo[@"count"] integerValue]<=1 && [anchor[@"comment_id"] isEqual:self.pendingVerifyInfo[@"comment_id"]])
             self.verifyUnavailable = YES;
         NSAlert *pause=[NSAlert new];
         pause.messageText=L(@"请重新定位原来的选区", @"Locate the original area again");
@@ -166,7 +308,7 @@
         }
         self.verifying=NO;
         self.busy=NO;
-        if ([self.pendingVerifyInfo[@"comment_id"] isEqual:anchor[@"comment_id"]]) {
+        if ([self.pendingVerifyInfo[@"count"] integerValue]<=1 && [self.pendingVerifyInfo[@"comment_id"] isEqual:anchor[@"comment_id"]]) {
             self.pendingVerifyInfo=nil;
             [self layoutFloatingDock];
         }
@@ -234,7 +376,28 @@
     }];
 }
 
+- (void)zoomDocumentProof:(NSButton *)sender {
+    for (NSScrollView *page in self.verifyPages) {
+        CGFloat m = sender.tag == 0 ? 1 : MIN(6, MAX(1, page.magnification * (sender.tag > 0 ? 1.5 : 1/1.5)));
+        NSRect visible = page.documentVisibleRect;
+        [page setMagnification:m centeredAtPoint:NSMakePoint(NSMidX(visible), NSMidY(visible))];
+    }
+}
+
+- (void)openProofAnnotation:(id)sender {
+    NSString *path=self.verifyReport[@"annotation_path"];
+    if (path.length && [path.pathExtension.lowercaseString isEqual:@"png"])
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]];
+}
+
 - (void)toggleVerifyDiff:(ARActionButton *)sender {
+    if (self.verifyPages.count==2) {
+        NSImageView *right=(NSImageView *)self.verifyPages.lastObject.documentView;
+        sender.activeState=!sender.activeState;
+        right.image=sender.activeState ? self.verifyCompareView.diffImage : self.verifyCompareView.afterImage;
+        [sender setNeedsDisplay:YES];
+        return;
+    }
     if (!self.verifyCompareView)
         return;
     self.verifyCompareView.showDiff = !self.verifyCompareView.showDiff;
@@ -245,12 +408,37 @@
     arHaptic(NSHapticFeedbackPatternAlignment);
 }
 
+- (void)selectProofPage:(NSPopUpButton *)sender {
+    NSDictionary *rep=self.verifyReport;
+    NSInteger selected=sender.indexOfSelectedItem+1;
+    NSInteger current=[rep[sender.tag ? @"after_page" : @"page"] integerValue];
+    [sender selectItemAtIndex:current-1];
+    if (selected==current || self.verifying) return;
+    NSInteger page=sender.tag ? selected : [rep[@"after_page"] integerValue];
+    NSInteger before=sender.tag ? [rep[@"page"] integerValue] : selected;
+    self.verifying=YES;
+    sender.enabled=NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:@{@"client":@"verify_page",@"id":rep[@"id"],@"comment_id":rep[@"comment_id"],@"report_id":rep[@"report_id"],@"page":@(page),@"before":@(before)}];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self.verifying=NO;
+            sender.enabled=YES;
+            [self refreshActiveReview:nil];
+            if (self.verifyReport!=rep || !self.verifyPanel.isVisible) return;
+            if (![reply[@"ok"] boolValue]) { alert(L(@"无法切换页面",@"Cannot change page"),reply[@"error"] ?: @""); return; }
+            NSString *draft=self.verifyRejectField.stringValue;
+            [self showVerifyModalForReport:reply];
+            self.verifyRejectField.stringValue=draft;
+        });
+    });
+}
 - (void)acceptVerifyNow:(id)sender {
     if (self.verifying) return;
     NSDictionary *report=self.verifyReport;
     NSString *version=report[@"report_id"] ?: @"";
     NSString *cid = self.verifyReport[@"comment_id"] ?: @"";
     NSString *rid = self.verifyReport[@"id"] ?: @"";
+    NSDictionary *pendingBefore = self.pendingVerifyInfo;
     [self.verifyPanel orderOut:nil];
     if (!rid.length)
         return;
@@ -263,6 +451,12 @@
       NSDictionary *result = [self bridge:@{@"client" : @"accept_verify", @"id" : rid, @"comment_id":cid, @"report_id":version}];
       dispatch_async(dispatch_get_main_queue(), ^{
         if (![result[@"ok"] boolValue]) {
+            if (!self.pendingVerifyInfo && [pendingBefore[@"id"] isEqualToString:rid]) {
+                self.pendingVerifyInfo = pendingBefore;
+                self.verifyUnavailable = NO;
+                [self layoutFloatingDock];
+                [self syncFloatingDock];
+            }
             if (version.length && self.verifyReport==report) [self.verifyPanel makeKeyAndOrderFront:nil];
             alert(L(@"验收未保存", @"Decision not saved"),result[@"error"] ?: @""); return;
         }
@@ -303,7 +497,7 @@
       }];
       dispatch_async(dispatch_get_main_queue(), ^{
         NSString *delivery = rep[@"delivery"] ?: @"";
-        BOOL sentToAgent = [delivery isEqual:@"sent"] || [delivery isEqual:@"launched"];
+        BOOL sentToAgent = [delivery isEqual:@"sent"] || [delivery isEqual:@"queued"] || [delivery isEqual:@"launched"];
         if (rep[@"markdown"] || rep[@"message"]) {
             self.lastSentMarkdown = rep[@"markdown"] ?: rep[@"message"];
             [self updateLabel];
@@ -312,7 +506,7 @@
             self.lastNotifiedVerifyId = nil;
             self.hasUnverifiedDesktopBatch = YES;
             [self ensureVerifyPollTimer];
-            [self flashDockToast:L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
+            [self flashDockToast:[delivery isEqual:@"queued"] ? L(@"打回意见已排队",@"Revision request queued") : L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
         } else if ([rep[@"ok"] boolValue]) {
             NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
             if (clip.length) {
@@ -333,7 +527,12 @@
 
 - (void)showVerifyModalForReport:(NSDictionary *)rep {
     self.verifyReport = rep;
-    CGFloat W = 660, H = 580;
+    BOOL pages=[rep[@"comparison_scope"] isEqual:@"page"];
+    self.verifyPages=nil;
+    NSSize available=(NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame.size;
+    CGFloat W = pages ? MIN(1080,MAX(660,available.width-64)) : 660;
+    CGFloat H = pages ? MIN(945,MAX(580,available.height-54)) : 580;
+    CGFloat stageH=H-260;
     if (!self.verifyPanel) {
         VerifyPanel *p = [[VerifyPanel alloc]
             initWithContentRect:NSMakeRect(0, 0, W, H)
@@ -348,6 +547,7 @@
         p.hasShadow = YES;
         self.verifyPanel = p;
     }
+    [self.verifyPanel setContentSize:NSMakeSize(W,H)];
     ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
     bg.bgColor = arCanvasBg();
     self.verifyPanel.contentView = bg;
@@ -372,6 +572,12 @@
                                              [rep[@"changed_pct"] doubleValue],
                                              sv <= 1.0 ? sv * 100.0 : sv];
     }
+    if (pages) sumText=[NSString stringWithFormat:L(@"第 %@ 页整页对照 · 排版变化时请核对页码", @"Page %@ · Check page numbering after reflow"),rep[@"page"]];
+    if (pages && rep[@"after_page"]) {
+        NSString *mode=[rep[@"page_match"] isEqual:@"manual"] ? L(@"手动选择",@"Selected") :
+            [rep[@"page_match"] isEqual:@"content"] ? L(@"内容推测",@"Suggested") : L(@"请核对页码",@"Check page");
+        sumText=[NSString stringWithFormat:L(@"原第 %@ 页 → 新第 %@ 页 · %@",@"Page %@ → %@ · %@"),rep[@"page"],rep[@"after_page"],mode];
+    }
     NSTextField *sLbl = [NSTextField labelWithString:sumText];
     sLbl.toolTip = sLbl.stringValue;
     sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
@@ -390,6 +596,10 @@
         L(@"忽略动态区域", @"Ignore areas");
     ARActionButton *ignore=actionBtn(bg,ignoreTitle,NSMakeRect(W-262,H-63,136,28),self,
         @selector(ignoreVerificationRegions:),ARBtnSecondary,@"rectangle.dashed");
+    ignore.hidden=pages;
+    if (pages && [rep[@"annotation_path"] length])
+        actionBtn(bg,L(@"原批注截图",@"Original crop"),NSMakeRect(W-262,H-63,136,28),self,
+                  @selector(openProofAnnotation:),ARBtnSecondary,@"photo");
     ignore.enabled=[rep[@"report_id"] length]>0;
     ignore.toolTip=L(@"只影响差异计算，截图内容仍可见", @"Only affects the comparison. The screenshot remains visible.");
     sLbl.frame=NSMakeRect(58,H-72,W-325,16);
@@ -425,7 +635,7 @@
         note.maximumNumberOfLines = 1;
         [quoteBar addSubview:note];
     }
-    ARDynamicBox *stageFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 134, W - 40, 320)];
+    ARDynamicBox *stageFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 134, W - 40, stageH)];
     stageFrame.cornerRadius = 10;
     stageFrame.bgColor = NSColor.clearColor;
     stageFrame.wantsLayer = YES;
@@ -438,7 +648,44 @@
         cmp.afterImage = [[NSImage alloc] initWithContentsOfFile:rep[@"after_path"]];
     if ([rep[@"diff_path"] length])
         cmp.diffImage = [[NSImage alloc] initWithContentsOfFile:rep[@"diff_path"]];
-    [stageFrame addSubview:cmp];
+    if (pages) {
+        if (!cmp.beforeImage || !cmp.afterImage) {
+            alert(@"AgentReview",L(@"页面已失效，请重新打开历史。",@"Page unavailable. Reopen history."));
+            return;
+        }
+        NSMutableArray *views=[NSMutableArray array];
+        CGFloat width=floor((W-52)/2);
+        for (int i=0;i<2;i++) {
+            CGFloat x=i*(width+12);
+            NSTextField *title=[NSTextField labelWithString:i ? L(@"修改后",@"After") : L(@"修改前",@"Before")];
+            title.frame=NSMakeRect(x,stageH-24,width,20);
+            title.alignment=NSTextAlignmentCenter;
+            title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+            NSInteger total=[rep[i ? @"page_count" : @"before_count"] integerValue];
+            if (total>1) {
+                NSPopUpButton *pick=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(x+width/2-90,stageH-27,180,26) pullsDown:NO];
+                for (NSInteger n=1;n<=total;n++)
+                    [pick addItemWithTitle:[NSString stringWithFormat:L(@"%@ · 第 %ld 页",@"%@ · Page %ld"),title.stringValue,(long)n]];
+                [pick selectItemAtIndex:[rep[i ? @"after_page" : @"page"] integerValue]-1];
+                pick.tag=i;
+                pick.target=self; pick.action=@selector(selectProofPage:);
+                [stageFrame addSubview:pick];
+            } else [stageFrame addSubview:title];
+            NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(x,0,width,stageH-28)];
+            scroll.drawsBackground=NO;
+            NSImageView *image=[[NSImageView alloc] initWithFrame:scroll.bounds];
+            image.image=i ? cmp.afterImage : cmp.beforeImage;
+            image.imageScaling=NSImageScaleProportionallyUpOrDown;
+            image.accessibilityLabel=title.stringValue;
+            scroll.documentView=image;
+            scroll.allowsMagnification=YES;
+            scroll.minMagnification=1;
+            scroll.maxMagnification=6;
+            [views addObject:scroll];
+            [stageFrame addSubview:scroll];
+        }
+        self.verifyPages=views;
+    } else [stageFrame addSubview:cmp];
     [bg addSubview:stageFrame];
     self.verifyCompareView = cmp;
 
@@ -465,12 +712,22 @@
     [bg addSubview:vFoot];
     hairline(vFoot, 0, 61, W);
 
+    if (pages) {
+        for (NSInteger i=0;i<3;i++) {
+            NSArray *titles=@[L(@"缩小",@"Out"),L(@"整页",@"Fit"),L(@"放大",@"In")];
+            NSArray *symbols=@[@"minus.magnifyingglass",@"arrow.down.right.and.arrow.up.left",@"plus.magnifyingglass"];
+            ARActionButton *zoom=actionBtn(vFoot,titles[i],NSMakeRect(20+i*86,15,80,32),self,
+                @selector(zoomDocumentProof:),ARBtnSecondary,symbols[i]);
+            zoom.tag=i-1;
+        }
+    } else {
     actionBtn(vFoot, L(@"重新截取", @"Recapture"), NSMakeRect(20, 15, 98, 32), self,
               @selector(recaptureVerify:), ARBtnSecondary, @"camera.viewfinder")
         .cornerRadius = 8.5;
 
     actionBtn(vFoot, L(@"重新框选", @"Reselect"), NSMakeRect(126, 15, 104, 32), self,
               @selector(reframeVerify:), ARBtnSecondary, @"crop").cornerRadius=8.5;
+    }
     ARActionButton *okBtn =
         actionBtn(vFoot, L(@"验收通过", @"Accept Fix"), NSMakeRect(W - 134, 15, 114, 32), self,
                   @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
@@ -484,6 +741,6 @@
     [NSApp activateIgnoringOtherApps:YES];
     [self centerPanelOnActiveScreen:self.verifyPanel];
     [self.verifyPanel makeKeyAndOrderFront:nil];
-    [self.verifyPanel makeFirstResponder:cmp];
+    if (!pages) [self.verifyPanel makeFirstResponder:cmp];
     arHaptic(NSHapticFeedbackPatternGeneric);
 }

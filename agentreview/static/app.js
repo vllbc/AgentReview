@@ -915,7 +915,7 @@
           ? '已保存。请先确认原对话没有待回答问题，再点击重试。'
           : '送达状态未知，请检查原对话后决定是否重试。');
       } else {
-        showToast(updated.delivery === 'launched' ? '已请求打开终端，请在那里确认' : updated.linked ? '已发给 AI，完成后会自动刷新' : '意见已保存。若 AI 未在等待，点击「复制给 AI」回到对话继续。');
+        showToast(updated.delivery === 'queued' ? '已排队，等待处理' : updated.delivery === 'launched' ? '已请求打开终端，请在那里确认' : updated.linked ? '已发给 AI，完成后会自动刷新' : '意见已保存。若 AI 未在等待，点击「复制给 AI」回到对话继续。');
       }
     } catch (err) {
       showError(err.message);
@@ -1438,7 +1438,7 @@
       el.reviewStatusBadge.textContent = pending.some((c) => c.progress === 'question') ? '等你回复'
         : state.lease?.worker ? state.lease.worker + ' 已领取'
         : state.tracked_batch ? '等待重新领取'
-        : state.delivery === 'launched' ? '请查看终端' : state.linked ? '已发出' : '等待 AI 更新';
+        : state.delivery === 'queued' ? '已排队' : state.delivery === 'launched' ? '请查看终端' : state.linked ? '已发出' : '等待 AI 更新';
       el.reviewStatusBadge.hidden = false;
     } else {
       el.reviewStatusBadge.hidden = true;
@@ -2283,6 +2283,32 @@
     document.body.replaceChildren(notice);
   }
 
+  function tryNativeResumeLink() {
+    const match = location.hash.match(/^#([0-9a-f]{32})$/);
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+    const explicitWeb = new URLSearchParams(location.search).get('viewer') === 'web';
+    let hasPairedChannel = false;
+    try { hasPairedChannel = Boolean(sessionStorage.getItem(viewKey)); } catch {}
+    if (!match || !isMac || explicitWeb || hasPairedChannel) return false;
+    const rid = match[1];
+    const scheme = `agentreview://resume/${rid}`;
+    const notice = document.createElement('main');
+    notice.className = 'connection-notice';
+    notice.innerHTML = '<h1>正在打开 AgentReview</h1><p role="status">正在恢复原来的交付物和审阅会话。</p><div><a class="btn btn-primary" rel="external" target="_blank">在 AgentReview 中继续</a><button class="btn btn-subtle">继续使用网页</button></div><p class="resume-hint">如果系统没有自动打开，请点击上面的按钮。网页模式仍可用。</p>';
+    const open = notice.querySelector('a');
+    open.href = scheme;
+    notice.querySelector('button').onclick = () => {
+      const next = new URL(location.href);
+      next.searchParams.set('viewer', 'web');
+      location.href = next.toString();
+    };
+    document.body.replaceChildren(notice);
+    // Browsers permit this handoff from a user-opened local link. The visible
+    // button remains available when the browser blocks automatic custom schemes.
+    window.setTimeout(() => { try { location.href = scheme; } catch {} }, 80);
+    return true;
+  }
+
   async function checkSession() {
     if (checkingSession || !channel || disconnected || document.hidden) return;
     checkingSession = true;
@@ -2297,6 +2323,7 @@
   }
 
   async function init() {
+    if (tryNativeResumeLink()) return;
     const match = location.hash.match(/^#([0-9a-f]{32}&)?pair=([0-9a-f]{48})$/);
     try {
       if (match) {

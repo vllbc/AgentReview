@@ -1200,18 +1200,22 @@ static NSImage *statusIcon(void) {
 @property(copy) NSString *composeSourcePath;
 @property(strong) NSPanel *verifyPanel;
 @property(strong) ARCompareView *verifyCompareView;
+@property(copy) NSArray<NSScrollView *> *verifyPages;
 @property(strong) ARActionButton *verifyDiffBtn;
 @property(strong) NSTextField *verifyRejectField;
 @property(strong) NSDictionary *verifyReport;
 @property(strong) NSDictionary *pendingVerifyInfo;
 @property BOOL verifyUnavailable;
+@property(strong) NSArray<NSButton *> *batchChecks;
+@property(copy) NSString *batchSelectionKey;
+@property(copy) NSSet *batchUnchecked;
+@property(strong) NSButton *batchAll, *batchApprove;
 @property(strong) NSTimer *verifyTimer;
 @property(strong) NSTimer *liveSessionsTimer;
 @property(copy) NSString *lastNotifiedVerifyId;
 @property BOOL hasUnverifiedDesktopBatch;
 @property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
 @property NSUInteger sessionPageLimit;
-@property NSInteger sessionSurfaceFilter;
 @property(strong) dispatch_queue_t axQueue;
 @property(strong) dispatch_queue_t hoverAxQueue;
 @property BOOL axFetchInFlight;
@@ -1244,6 +1248,7 @@ static NSImage *statusIcon(void) {
 @property BOOL showingSettings, showingHistory, binding, hasFfmpeg;
 @property NSUInteger loadID, receiverGeneration;
 - (NSDictionary *)bridge:(NSDictionary *)payload;
+- (void)resumeReviewFromLink:(NSString *)rid;
 @property(strong) NSMutableArray<NSMutableDictionary *> *queue;
 @property(copy) NSSet<NSString *> *persistedQueueFiles;
 @property(copy) NSString *recoveryDirectory;
@@ -1269,6 +1274,7 @@ static NSImage *statusIcon(void) {
 @property(strong) DockPillButton *dockPermWebBtn;
 @property(strong) NSDictionary *activeReview;
 @property(copy) NSString *lastSeenReviewId;
+@property(copy) NSString *pendingResumeReviewId;
 @property NSInteger lastSeenReviewVersion;
 @property double lastSeenRevisionAt;
 @property BOOL reviewHasNewRevision;
@@ -1998,6 +2004,64 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
     }
     [self syncFloatingDock];
     [self performSelector:@selector(checkUpdateSilent) withObject:nil afterDelay:3.0];
+    if (self.pendingResumeReviewId.length) {
+        NSString *rid = self.pendingResumeReviewId;
+        self.pendingResumeReviewId = nil;
+        [self resumeReviewFromLink:rid];
+    }
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    for (NSURL *url in urls) {
+        if (![[url.scheme lowercaseString] isEqualToString:@"agentreview"] ||
+            ![[url.host lowercaseString] isEqualToString:@"resume"] || url.query.length ||
+            url.fragment.length)
+            continue;
+        NSArray<NSString *> *parts = url.pathComponents;
+        if (parts.count != 2)
+            continue;
+        NSString *rid = parts[1].lowercaseString;
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^[0-9a-f]{32}$"
+                                                                                options:0
+                                                                                  error:nil];
+        NSRange all = NSMakeRange(0, rid.length);
+        if (![re firstMatchInString:rid options:0 range:all])
+            continue;
+        self.pendingResumeReviewId = rid;
+        if (self.pythonPath.length) {
+            self.pendingResumeReviewId = nil;
+            [self resumeReviewFromLink:rid];
+        } else {
+            // LaunchServices can deliver openURLs before didFinishLaunching on
+            // a cold start. Retry after initialization instead of dropping it.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (self.pendingResumeReviewId.length && self.pythonPath.length) {
+                    NSString *pending = self.pendingResumeReviewId;
+                    self.pendingResumeReviewId = nil;
+                    [self resumeReviewFromLink:pending];
+                }
+            });
+        }
+        break;
+    }
+}
+
+- (void)resumeReviewFromLink:(NSString *)rid {
+    if (!rid.length)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *reply = [self bridge:@{@"client" : @"resume_link", @"id" : rid}];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([reply[@"error"] length]) {
+                [self showFloatingHudToast:reply[@"error"]];
+                return;
+            }
+            self.dockDismissed = NO;
+            [NSApp activateIgnoringOtherApps:YES];
+            [self refreshActiveReview:nil];
+        });
+    });
 }
 
 - (void)setupFloatingDock {
@@ -2105,7 +2169,7 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
     self.dockReviewAgentBtn.hidden = YES;
 
     self.dockRevisionBtn = makeDockButton(
-        L(@"重开新版", @"Reopen"), self, @selector(reopenActiveDeliverable:),
+        L(@"重开新版", @"Reopen"), self, @selector(reviewFileMenu:),
         [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:0.18],
         [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:0.30],
         [NSColor colorWithRed:0.431 green:0.906 blue:0.718 alpha:1.0]);
@@ -2243,8 +2307,7 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
             ![self.pendingVerifyInfo[@"completed_at"] ?: @0 isEqual:pend[@"completed_at"] ?: @0])
             self.verifyUnavailable = NO;
         self.pendingVerifyInfo = pend;
-    } else if (self.pendingVerifyInfo && [self.pendingVerifyInfo[@"id"] isEqualToString:rid] &&
-               ![active[@"pending_verify"] boolValue]) {
+    } else if (self.pendingVerifyInfo) {
         self.pendingVerifyInfo = nil;
     }
     [self ensureReviewPollTimer];
@@ -2272,21 +2335,106 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
     }
 }
 
+- (void)reviewFileMenu:(id)sender {
+    NSDictionary *state=self.activeReview, *policy=state[@"file_policy"];
+    if (![state[@"kind"] isEqual:@"file"]) { [self reopenActiveDeliverable:nil]; return; }
+    NSMenu *menu=[NSMenu new];
+    BOOL restored=[policy[@"restored"] boolValue];
+    NSMenuItem *open=[menu addItemWithTitle:restored ? L(@"打开已恢复的原稿",@"Open restored original") : L(@"打开最新交付物",@"Open latest delivery") action:@selector(reopenActiveDeliverable:) keyEquivalent:@""];
+    open.target=self;
+    if (self.pendingVerifyInfo && self.verifyUnavailable && [self.pendingVerifyInfo[@"id"] isEqual:state[@"review_id"]]) {
+        NSMenuItem *resume=[menu addItemWithTitle:L(@"继续验收",@"Resume review") action:@selector(triggerPendingVerify:) keyEquivalent:@""];
+        resume.target=self;
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    if (!policy) {
+        NSMenuItem *choose=[menu addItemWithTitle:L(@"指定原稿…",@"Choose original…") action:@selector(registerOriginalFile:) keyEquivalent:@""];
+        choose.target=self;
+        choose.representedObject=state;
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+        return;
+    }
+    NSMutableArray *options=[NSMutableArray arrayWithObjects:
+        @[@"keep",L(@"保留原稿",@"Keep original")],@[@"auto",L(@"后续修订自动覆盖…",@"Replace on future revisions…")],nil];
+    if (![policy[@"disk"] isEqual:state[@"version"]])
+        [options addObject:@[@"apply",L(@"用本次修订覆盖原稿…",@"Apply this revision…")]];
+    if ([policy[@"previous"] integerValue] && !restored)
+        [options addObject:@[@"restore",L(@"撤销上次覆盖…",@"Undo last replacement…")]];
+    for (NSArray *pair in options) {
+        NSMenuItem *it=[menu addItemWithTitle:pair[1] action:@selector(changeReviewFile:) keyEquivalent:@""];
+        it.target=self;
+        it.toolTip=policy[@"path"];
+        it.representedObject=@{@"id":state[@"review_id"],@"version":state[@"version"],@"client":@"file_policy",@"action":pair[0],@"expected":policy};
+        if ([pair[0] isEqual:([policy[@"auto"] boolValue] ? @"auto" : @"keep")]) it.state=NSControlStateValueOn;
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+}
+- (void)registerOriginalFile:(NSMenuItem *)sender {
+    NSDictionary *state=sender.representedObject;
+    NSOpenPanel *panel=NSOpenPanel.openPanel;
+    panel.canChooseDirectories=NO;
+    panel.allowsMultipleSelection=NO;
+    panel.message=L(@"选择与审阅记录内容相同的文件。此操作只登记原稿，不会覆盖。",@"Choose a file matching a reviewed version. This step does not replace it.");
+    if ([panel runModal]!=NSModalResponseOK || !panel.URL.path.length) return;
+    NSDictionary *req=@{@"client":@"register_file",@"id":state[@"review_id"],@"version":state[@"version"],@"path":panel.URL.path};
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:req];
+        dispatch_async(dispatch_get_main_queue(),^{
+            [self refreshActiveReview:nil];
+            if (![reply[@"ok"] boolValue]) alert(L(@"无法登记原稿",@"Cannot set original"),reply[@"error"] ?: @"");
+            else [self flashDockToast:L(@"已登记原稿 · 默认保留",@"Original selected · Keep original")];
+        });
+    });
+}
+- (void)changeReviewFile:(NSMenuItem *)sender {
+    NSDictionary *req=sender.representedObject;
+    if (![req[@"id"] isEqual:self.activeReview[@"review_id"]] || sender.state==NSControlStateValueOn) return;
+    NSString *action=req[@"action"];
+    if (![action isEqual:@"keep"]) {
+        NSAlert *a=[NSAlert new];
+        a.messageText=sender.title;
+        a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",req[@"expected"][@"path"],
+            [action isEqual:@"restore"] ? L(@"恢复到上次覆盖之前的内容，并关闭自动覆盖。",@"Restore the previous contents and switch off automatic replacement.") :
+            L(@"仅影响此文件。请先保存编辑。发现磁盘内容变化时会停止覆盖。清理审阅历史前可撤销上次覆盖。",@"Only this file is affected. Save edits first. Changes on disk block replacement. Undo is available until history is deleted.")];
+        [a addButtonWithTitle:L(@"取消",@"Cancel")];
+        [a addButtonWithTitle:L(@"确认",@"Confirm")];
+        if ([a runModal]!=NSAlertSecondButtonReturn) return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:req];
+        dispatch_async(dispatch_get_main_queue(),^{
+            [self refreshActiveReview:nil];
+            if (![reply[@"ok"] boolValue]) { alert(L(@"文件操作未完成",@"File action failed"),reply[@"error"] ?: @""); return; }
+            if (![req[@"id"] isEqual:self.activeReview[@"review_id"]]) return;
+            [self flashDockToast:[action isEqual:@"restore"] ? L(@"已恢复 · 自动覆盖已关闭",@"Restored · Auto replace off") :
+                [action isEqual:@"apply"] ? L(@"已覆盖原稿",@"Revision applied") : L(@"已保存文件设置",@"File preference saved")];
+        });
+    });
+}
 - (void)reopenActiveDeliverable:(id)sender {
     NSString *rid = [self currentReviewId];
     if (!rid.length)
         return;
-    self.reviewHasNewRevision = NO;
-    [self layoutFloatingDock];
+    [self openReviewFile:rid version:nil];
+}
+- (void)openReviewFile:(NSString *)rid version:(NSNumber *)version {
+    NSMutableDictionary *request=[@{@"client":@"reopen_review", @"id":rid} mutableCopy];
+    if (version) request[@"version"]=version;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"reopen_review", @"id" : rid}];
+      NSDictionary *reply = [self bridge:request];
       dispatch_async(dispatch_get_main_queue(), ^{
         if (!reply || reply[@"error"]) {
             alert(L(@"无法重新打开交付物", @"Could not reopen deliverable"),
                   reply[@"error"] ?: L(@"请检查文件是否仍存在。", @"Check that the file still exists."));
             return;
         }
-        [self flashDockToast:L(@"✓ 已重新打开", @"✓ Reopened")];
+        if ([[self currentReviewId] isEqual:rid] && [reply[@"version"] isEqual:self.activeReview[@"version"]]) {
+            self.reviewHasNewRevision=NO;
+            [self layoutFloatingDock];
+        }
+        [self flashDockToast:[reply[@"snapshot_only"] boolValue] ?
+            L(@"仅打开修订快照 · 可在文件菜单应用修订", @"Snapshot only · Apply revision in File") :
+            L(@"✓ 已重新打开", @"✓ Reopened")];
       });
     });
 }
@@ -2446,11 +2594,12 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
 
     if (self.pendingVerifyInfo && !self.verifyUnavailable && !recording) {
         self.dockVerifyBtn.hidden = NO;
-        self.dockVerifyBtn.pillTitle = L(@"待验收", @"Verify");
-        CGFloat vw = arUseEnglish() ? 72 : 76;
+        NSInteger count=[self.pendingVerifyInfo[@"count"] integerValue];
+        self.dockVerifyBtn.pillTitle = count>1 ? [NSString stringWithFormat:L(@"待验收 %ld",@"Verify %ld"),(long)count] : L(@"待验收", @"Verify");
+        CGFloat vw = MAX(arUseEnglish() ? 72 : 76,[self.dockVerifyBtn fittingWidth]);
         self.dockVerifyBtn.frame = NSMakeRect(x, 6, vw, 26);
-        self.dockVerifyBtn.toolTip = L(@"AI 已改完 · 点击重拍并打开 Before/After 滑动对比",
-                                       @"AI finished · Click to capture Before/After diff");
+        self.dockVerifyBtn.toolTip = L(@"查看待验收意见，可多选通过或单独核对",
+                                       @"Review comments individually or approve a selection");
         [self.dockVerifyBtn setNeedsDisplay:YES];
         x += vw + 4;
     } else {
@@ -2509,13 +2658,20 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
                                        agentLabel];
         CGFloat agentW = MIN(176.0, MAX(74.0, [self.dockReviewAgentBtn fittingWidth]));
 
-        BOOL showRevBtn = self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
+        BOOL showRevBtn = [self.activeReview[@"kind"] isEqual:@"file"] || self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
         CGFloat revW = 0.0;
         if (showRevBtn) {
             NSString *revTitle =
                 self.reviewHasNewRevision
                     ? L(@"已更新 · 重开", @"Updated · Reopen")
                     : L(@"重开最新版", @"Reopen latest");
+            NSDictionary *fp=self.activeReview[@"file_policy"];
+            if ([self.activeReview[@"kind"] isEqual:@"file"]) {
+                revTitle=[fp[@"restored"] boolValue] ? L(@"已恢复 ▾",@"Restored ▾") :
+                         [fp[@"auto"] boolValue] ? L(@"自动覆盖 ▾",@"Auto replace ▾") :
+                         self.reviewHasNewRevision ? L(@"已更新 ▾",@"Updated ▾") : L(@"文件 ▾",@"File ▾");
+            }
+            self.dockRevisionBtn.toolTip=fp[@"path"];
             self.dockRevisionBtn.pillTitle = revTitle;
             revW = [self.dockRevisionBtn fittingWidth];
         }
@@ -2565,7 +2721,7 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
     if (inReview) {
         CGFloat headerY = actionH + permH;
         NSInteger rVer = MAX(1, [self.activeReview[@"version"] integerValue]);
-        BOOL showRevBtn = self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
+        BOOL showRevBtn = [self.activeReview[@"kind"] isEqual:@"file"] || self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
         CGFloat exitW = [self.dockExitReviewBtn fittingWidth];
         CGFloat agentW = MIN(176.0, MAX(74.0, [self.dockReviewAgentBtn fittingWidth]));
         CGFloat rx = finalW - 10.0;
@@ -4624,7 +4780,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
             } else {
                 [self flashDockToast:L(@"✓ 已复制 MD", @"✓ Copied MD")];
             }
-        } else if (![reply[@"delivery"] isEqual:@"sent"] && ![reply[@"delivery"] isEqual:@"launched"]) {
+        } else if (![reply[@"delivery"] isEqual:@"sent"] && ![reply[@"delivery"] isEqual:@"queued"] && ![reply[@"delivery"] isEqual:@"launched"]) {
             alert(L(@"投递未确认 · 已存入历史", @"Delivery unconfirmed · Saved in history"),
                   reply[@"delivery_error"] ?: L(@"请先核对原对话，再从历史复制或重试。", @"Check the conversation before retrying from history."));
         } else {
@@ -4637,6 +4793,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
                                                               destLabel]
                                  : L(@"✓ 已发送", @"✓ Sent");
             if ([reply[@"delivery"] isEqual:@"launched"]) sentToast = L(@"已启动终端 · 等待接收", @"Terminal opened · Awaiting receipt");
+            if ([reply[@"delivery"] isEqual:@"queued"]) sentToast=L(@"已排队 · 等待处理",@"Queued · Awaiting processing");
             NSInteger tokSaved = [reply[@"tokens_saved"] integerValue];
             if (tokSaved >= 200) {
                 NSString *tokStr = tokSaved >= 1000
@@ -4967,6 +5124,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
           return;
       dispatch_async(dispatch_get_main_queue(), ^{
         NSString *key = pend[@"comment_id"] ?: rid;
+        if (self.activeReview && ![self.activeReview[@"review_id"] isEqual:rid]) return;
         if ([self.lastNotifiedVerifyId isEqualToString:key]) return;
         self.lastNotifiedVerifyId = key;
         self.verifyUnavailable = NO;
@@ -5716,7 +5874,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         NSString *receiver = [entry[@"receiver_label"] length] ? entry[@"receiver_label"] : L(@"手动复制", @"Copy MD");
         NSString *status=entry[@"request_id"] ? self.queueReceipts[entry[@"request_id"]][@"delivery"] : nil;
         NSDictionary *labels=@{@"local":L(@"可重新复制",@"Ready to copy"),
-               @"launched":L(@"终端已启动",@"Terminal opened"),@"uncertain":L(@"请核对会话",@"Check delivery"),
+               @"queued":L(@"已排队",@"Queued"),@"launched":L(@"终端已启动",@"Terminal opened"),@"uncertain":L(@"请核对会话",@"Check delivery"),
                @"blocked":L(@"未发出",@"Blocked"),@"sending":L(@"正在投递",@"Sending"),
                @"reassigned":L(@"已重新分派",@"Reassigned"),@"changed":L(@"内容已变化",@"Changed")};
         NSString *state=status && labels[status] ? [labels[status] stringByAppendingString:@" · "] :

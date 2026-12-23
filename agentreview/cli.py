@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -133,31 +134,6 @@ def ensure_server():
     raise ValueError("AgentReview 启动失败，请运行 agentreview serve 查看详情")
 
 
-def _source_identity(path):
-    info = path.lstat()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
-
-
-def _overwrite_target(rid, version, file):
-    """Only the local CLI may opt in. Never write to paths from HTTP forms."""
-    from . import server
-
-    with server.db() as con:
-        state = server.get(con, valid(rid), version)
-        dest = Path(state["versions"][-1].get("source_path") or "")
-        snapshot = state.get("deliverable", {}).get("snapshot_path")
-    if (not dest.is_absolute() or dest.resolve() != dest or not dest.is_file()
-            or dest.stat().st_nlink != 1 or dest == file
-            or dest.is_relative_to(agents.home().resolve())
-            or file.suffix.lower() != dest.suffix.lower()
-            or not artifacts.trusted_file(rid, snapshot)):
-        raise ValueError("无法确认原稿。请使用同格式的独立修订稿，并保留原稿。")
-    identity = _source_identity(dest)
-    if dest.stat().st_size != Path(snapshot).stat().st_size or dest.read_bytes() != Path(snapshot).read_bytes():
-        raise ValueError("原稿已变化，已停止覆盖。请重新审阅最新文件。")
-    return dest, identity
-
-
 def upload(
     path,
     rid=None,
@@ -172,11 +148,13 @@ def upload(
     file = Path(path).resolve(strict=True)
     ensure_server()
     url = API + ("/" + valid(rid) + "/revision" if rid else "")
-    dest, expected = _overwrite_target(rid, version, file) if overwrite else (file, None)
+    if overwrite and not rid:
+        raise ValueError("覆盖需要已有审阅")
     form = (
         {
             "version": str(version),
-            "source_path": str(dest),
+            "source_path": str(file),
+            "overwrite": str(overwrite),
             **({"allow_native_fallback": "true"} if allow_native_fallback else {}),
             **({"batch": batch} if batch else {}),
             **({"ticket": ticket} if ticket else {}),
@@ -194,28 +172,15 @@ def upload(
         raise ValueError(res.json()["detail"])
     res.raise_for_status()
     s = res.json()
-    if overwrite:
-        from . import server
-        with server.db(True) as con:
-            state = server.get(con, rid, s["version"])
-            snap = state["deliverable"]["snapshot_path"]
-            if not artifacts.trusted_file(rid, snap) or _source_identity(dest) != expected or dest.resolve() != dest:
-                raise ValueError("修订已提交，但原稿变化，未覆盖。请从历史打开修订稿。")
-            import tempfile
-            with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-                staged = Path(tmp) / dest.name
-                staged.write_bytes(Path(snap).read_bytes())
-                staged.chmod(expected[-1] & 0o777)
-                if _source_identity(dest) != expected:
-                    raise ValueError("修订已提交，但原稿变化，未覆盖。")
-                os.replace(staged, dest)
     return {
         "id": s["id"],
         "url": BASE + "/#" + s["id"],
+        "resume_url": "agentreview://resume/" + s["id"],
         "browser_command": "agentreview browser "+s["id"],
         "version": s["version"],
         "pages": s["versions"][-1]["pages"],
         "changes": s["versions"][-1]["changes"],
+        "applied_to_source": bool(rid and s.get("file_policy", {}).get("disk") == s["version"]),
     }
 
 
@@ -229,17 +194,18 @@ def resume_review(rid, *, viewer="auto"):
             raise ValueError("未找到审阅，请确认 ID 或查看历史")
         res.raise_for_status()
         s = res.json()
-    tid = agents.resolve_caller()
+    # A resume link must keep the original binding. Only very old, unbound
+    # records fall back to the current caller for backwards compatibility.
+    tid = deliverable.binding_target(rid) or agents.resolve_caller()
     deliv = s.get("deliverable") if isinstance(s.get("deliverable"), dict) else {}
     kind = "web" if s.get("web") else "file"
     target_ref = ""
     if kind == "web":
         target_ref = deliv.get("url") or ""
+        if urlsplit(target_ref).scheme not in ("http", "https"):
+            target_ref = ""
     else:
-        for cand in (deliv.get("path"), deliv.get("snapshot_path")):
-            if cand and Path(cand).is_file():
-                target_ref = cand
-                break
+        target_ref = deliverable.resolve_review_file(s)
         if not target_ref:
             with access.client(PORT) as native:
                 fb = native.get(API + "/" + rid + "/feedback").raise_for_status().json()
@@ -254,6 +220,7 @@ def resume_review(rid, *, viewer="auto"):
         return {
             "id": rid,
             "url": url,
+            "resume_url": "agentreview://resume/" + rid,
             "version": s.get("version", 1),
             "viewer_mode": "web",
             "opened_with": "web",
@@ -286,6 +253,7 @@ def resume_review(rid, *, viewer="auto"):
     return {
         "id": rid,
         "url": url,
+        "resume_url": "agentreview://resume/" + rid,
         "version": int(s.get("version") or 1),
         "viewer_mode": opened["viewer_mode"],
         "opened_with": opened["opened_with"],
@@ -496,6 +464,7 @@ def launch_web(
         return {
             "id": rid,
             "url": url,
+            "resume_url": "agentreview://resume/" + rid,
             "review_url": review_url,
             "browser_command": "agentreview browser " + rid,
             "linked": bool(tid),
@@ -581,10 +550,10 @@ def mcp_server():
 
     @m.tool()
     def review_submit_revision(
-        id: str, version: int, path: str, batch: str | None = None, ticket: str | None = None
+        id: str, version: int, path: str, batch: str | None = None, ticket: str | None = None, overwrite: bool = False
     ) -> dict[str, Any]:
-        """Submit a new file for human review. Pass the batch from review_get_feedback when present and current base version."""
-        return upload(path, id, version, batch, ticket=ticket, allow_native_fallback=(sys.platform == "darwin"))
+        """Only set overwrite with explicit user approval. Submit a new file for human review. Pass the batch from review_get_feedback when present and current base version."""
+        return upload(path, id, version, batch, ticket=ticket, overwrite=overwrite, allow_native_fallback=(sys.platform == "darwin"))
 
     @m.tool()
     def review_web_open(url: str, project: str | None = None, viewer: str = "auto") -> dict[str, Any]:

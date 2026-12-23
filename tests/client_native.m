@@ -465,6 +465,23 @@ int main(void) {
                                    snapshot(desk.verifyPanel.contentView, @"verify");
                                    if (![desk.verifyCompareView accessibilityPerformIncrement] || desk.verifyCompareView.splitPos<=0.5) exit(74);
                                    if (![desk.verifyCompareView accessibilityPerformDecrement]) exit(75);
+                                   NSArray *batchRows=@[
+                                       @{@"comment_id":@"a",@"note":@"放大实验对比图，保留图例和单位。",@"page":@3},
+                                       @{@"comment_id":@"b",@"note":@"这一段先保留，等第二轮实验完成再复核。",@"page":@6},
+                                       @{@"comment_id":@"c",@"note":@"补充附录里的参数来源。",@"page":@8}];
+                                   NSTimer *batchTimer=[NSTimer timerWithTimeInterval:.15 repeats:NO block:^(NSTimer *timer) {
+                                       if (desk.batchChecks.count!=3 || !desk.batchApprove.enabled) exit(101);
+                                       [desk.batchAll performClick:nil];
+                                       if (desk.batchApprove.enabled) exit(102);
+                                       [desk.batchAll performClick:nil];
+                                       [desk.batchChecks[1] performClick:nil];
+                                       if (desk.batchAll.state!=NSControlStateValueMixed || !desk.batchApprove.enabled) exit(103);
+                                       snapshot(NSApp.modalWindow.contentView,@"batch_verify");
+                                       [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+                                   }];
+                                   [NSRunLoop.mainRunLoop addTimer:batchTimer forMode:NSModalPanelRunLoopMode];
+                                   [desk showBatchReview:@{@"id":@"test",@"name":@"论文初稿.pdf",@"items":batchRows}];
+                                   if (![desk.batchUnchecked containsObject:@"b"]) exit(104);
                                    NSTimer *editorTimer=[NSTimer timerWithTimeInterval:.14 repeats:NO block:^(NSTimer *timer) {
                                        NSWindow *modal=NSApp.modalWindow;
                                        ARRegions *regions=(ARRegions *)modal.initialFirstResponder;
@@ -483,6 +500,22 @@ int main(void) {
                                    }];
                                    [NSRunLoop.mainRunLoop addTimer:editorTimer forMode:NSModalPanelRunLoopMode];
                                    [desk ignoreVerificationRegions:nil];
+                                   NSMutableDictionary *pageReport=[desk.verifyReport mutableCopy];
+                                   pageReport[@"comparison_scope"]=@"page";
+                                   pageReport[@"page"]=@3;
+                                   pageReport[@"after_page"]=@4;
+                                   pageReport[@"page_count"]=@9;
+                                   pageReport[@"before_count"]=@8;
+                                   pageReport[@"page_match"]=@"content";
+                                   pageReport[@"annotation_path"]=bPath;
+                                   [desk showVerifyModalForReport:pageReport];
+                                   if (desk.verifyPages.count!=2) exit(79);
+                                   snapshot(desk.verifyPanel.contentView,@"verify_pages");
+                                   NSButton *zoom=[NSButton new]; zoom.tag=1;
+                                   [desk zoomDocumentProof:zoom];
+                                   if (desk.verifyPages.lastObject.magnification<=1) exit(80);
+                                   zoom.tag=0; [desk zoomDocumentProof:zoom];
+                                   if (desk.verifyPages.firstObject.magnification!=1) exit(81);
                                    [desk.verifyPanel orderOut:nil];
                                    [NSFileManager.defaultManager removeItemAtPath:bPath error:nil];
                                    [NSFileManager.defaultManager removeItemAtPath:aPath error:nil];

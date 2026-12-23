@@ -2,6 +2,14 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.2] - 2026-12-23
+
+- Resume old review links in the native macOS app with the original conversation binding.
+- Keep paired Web tabs stable while adding an explicit Web fallback.
+- Make Codex queue failures fall back safely to the live terminal path.
+- Restore the pending verification prompt when saving a decision fails.
+- Validate review URLs and retry cold-start deep links safely.
+
 ## [0.7.1] - 2026-12-23
 
 Includes the 0.7.0 changes below. Corrects Universal2 verification in CI and distinguishes private test notes from macOS temporary paths.
