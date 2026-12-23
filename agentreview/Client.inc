@@ -2142,7 +2142,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     y += dockH + 14;
 
     // Card 2: Permissions & Signing (unified Apple Settings Title + inline status pill + Subtitle)
-    caption(body, L(@"系统权限与签名", @"PERMISSIONS & SIGNING"), NSMakeRect(pad + 4, y, 280, 15),
+    caption(body, L(@"系统权限与更新", @"PERMISSIONS & UPDATES"), NSMakeRect(pad + 4, y, 280, 15),
             11, YES)
         .textColor = NSColor.tertiaryLabelColor;
     y += 20;
@@ -2182,7 +2182,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         }
         hairline(permCard, ip, ry + 52, bw - ip * 2);
     }
-    NSString *sigTitle = L(@"本地签名", @"Local Signing");
+    NSString *sigTitle = L(@"更新后保留权限", @"Keep permissions after updates");
     caption(permCard, sigTitle, NSMakeRect(ip, 112, 140, 18), 13, YES)
         .textColor = NSColor.labelColor;
     if (!self.signingStable && !self.signingNeedsRestart) {
@@ -2203,7 +2203,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         ARActionButton *sigBtn =
             actionBtn(permCard,
                       self.settingUpSigning ? L(@"配置中…", @"Setting up…")
-                                            : L(@"开启持久化签名", @"Enable Signing"),
+                                            : L(@"保留系统授权", @"Keep system access"),
                       NSMakeRect(bw - ip - 136, 116, 136, 28), self, @selector(setupSigningNow:),
                       ARBtnPrimary, @"checkmark.seal.fill");
         sigBtn.enabled = !self.settingUpSigning;
@@ -2497,7 +2497,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.4";
+            ?: @"0.7.5";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
@@ -2738,9 +2738,9 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     }
     if (sender) {
         NSAlert *a = [NSAlert new];
-        a.messageText = L(@"设置本地签名并重启？", @"Set up signing and restart?");
-        a.informativeText = L(@"将在登录钥匙串创建或复用本地证书。重启后请检查已有授权。若开关已打开却未生效，可点相应权限旁的「修复」。",
-                              @"Creates or reuses a login keychain certificate. After restarting, use Fix if a permission is enabled but unavailable.");
+        a.messageText = L(@"让更新后继续保留系统授权？", @"Keep system access after updates?");
+        a.informativeText = L(@"AgentReview 会在本机创建或复用一个受保护的证书，然后重启应用。这样更新后通常不必重新授权。若开关已打开却未生效，可点相应权限旁的「修复」。",
+                              @"AgentReview creates or reuses a protected certificate on this Mac, then restarts the app. This usually keeps access across updates. If a permission is enabled but unavailable, use Fix beside it.");
         [a addButtonWithTitle:L(@"取消", @"Cancel")].keyEquivalent = @"\e";
         [a addButtonWithTitle:L(@"继续并重启", @"Continue & Restart")];
         if ([a runModal] != NSAlertSecondButtonReturn) return;

@@ -2,6 +2,10 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.5] - 2026-12-23
+
+- Simplify permission settings language so first-time users see the outcome instead of signing terminology.
+
 ## [0.7.4] - 2026-12-23
 
 - Lower first-run friction with a direct practice instruction and clearer local-only wording.

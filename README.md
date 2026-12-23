@@ -44,10 +44,10 @@ curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh |
 
 The installer sets up `~/.local/bin/agentreview` and the shared Skill, installs and starts the menu bar app on macOS, then runs `agentreview doctor`. Local macOS builds need Xcode Command Line Tools (`xcode-select --install`). If your shell cannot find the command, check that `~/.local/bin` is on `PATH`.
 
-The default tracks `main`. To pin [v0.7.4](https://github.com/vllbc/AgentReview/releases/tag/v0.7.4), use this command instead.
+The default tracks `main`. To pin [v0.7.5](https://github.com/vllbc/AgentReview/releases/tag/v0.7.5), use this command instead.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.7.4/install.sh | sh -s -- --ref v0.7.4
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.7.5/install.sh | sh -s -- --ref v0.7.5
 ```
 
 Combine installer flags by replacing the first command’s `| sh` with `| sh -s -- --target claude --extras docs`, for example. Use `--cli-only` to skip the desktop app. On an existing install, preview integration changes with `agentreview install --dry-run`.
