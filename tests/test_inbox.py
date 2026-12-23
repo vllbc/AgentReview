@@ -49,14 +49,14 @@ def test_cli_current_chat(tmp_path, monkeypatch):
         cfg = json.loads(target)
         assert cfg["session_id"] == row["session_id"]
         result = desktop.send(
-            {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+            {"png": base64.b64encode(img()[1]).decode(), "text": "private-note-74293"}, target
         )
         assert result["delivery"] == "sent"
         reply = json.loads(proc.communicate(timeout=4)[0])
         assert (
             reply["receiver"] == row["session_id"] and result["id"] in reply["message"]
         )
-        assert "private" not in reply["message"]
+        assert "private-note-74293" not in reply["message"]
         assert not inbox.available()
         assert agents.launch_terminal(cfg, "note") == "blocked"
         with ThreadPoolExecutor() as pool:

@@ -78,7 +78,7 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
     api = "/api/reviews/" + doc["id"]
     client.post(
         api + "/comments",
-        json={"version": 1, "page": 1, "box": [0, 0, 1, 1], "text": "private"},
+        json={"version": 1, "page": 1, "box": [0, 0, 1, 1], "text": "private-note-74293"},
     ).raise_for_status()
     s = client.post(api + "/submit", json={"version": 1, "notify": True}).json()
     assert s["delivery"] == "launched"
@@ -109,7 +109,7 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
         else:
             assert flags == ["--prompt-interactive"] and turn == 1
             returned_sid = None
-        assert rid in lines[-1] and cmd in lines[-1] and "private" not in lines[-1]
+        assert rid in lines[-1] and cmd in lines[-1] and "private-note-74293" not in lines[-1]
         assert not list(project.parent.glob("*.command"))
         return returned_sid
 
@@ -123,14 +123,14 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
     assert rev["version"] == 2 and rev["agent"] == agents.CLIENTS[name]
     unpinned = name in ("codex", "opencode", "gemini", "agy")
     result = desktop.send(
-        {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+        {"png": base64.b64encode(img()[1]).decode(), "text": "private-note-74293"}, target
     )
     if unpinned:
         assert result["delivery"] == "blocked"
     else:
         verify(result["id"], "desktop-done", turn=2, claude_sid=sid)
-    rid = live.create("https://example.com/private", target)
-    live.annotate(rid, {"box": [0, 0, 1, 1]}, "private", img()[1])
+    rid = live.create("https://example.com/private-note-74293", target)
+    live.annotate(rid, {"box": [0, 0, 1, 1]}, "private-note-74293", img()[1])
     state = live.submit(rid, live.Submission(version=1, notify=True))
     if unpinned:
         assert state["delivery"] == "blocked"
@@ -142,7 +142,7 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
     fresh = agents.reset_session(cfg_obj)
     assert fresh["turns"] == 0 and (name != "claude" or fresh["session_id"] != sid)
     result2 = desktop.send(
-        {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+        {"png": base64.b64encode(img()[1]).decode(), "text": "private-note-74293"}, target
     )
     new_sid = verify(result2["id"], "desktop-done", turn=1)
     if name == "claude":
@@ -155,13 +155,13 @@ def test_codex_queue_explicit_session(project, monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     target = agents.resolve(cfg=cfg)
     result = desktop.send(
-        {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
+        {"png": base64.b64encode(img()[1]).decode(), "text": "private-note-74293"}, target
     )
     assert result["delivery"] == "sent"
     lines = (project.parent / "received").read_text().splitlines()
     assert Path(lines[0]) == project.resolve()
     assert lines[1:5] == ["queue", "--thread", "thr_demo_99", "--message"]
-    assert result["id"] in lines[5] and "private" not in lines[5]
+    assert result["id"] in lines[5] and "private-note-74293" not in lines[5]
     assert agents.get_session(cfg)["turns"] == 1
 
 

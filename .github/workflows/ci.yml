@@ -54,4 +54,4 @@ jobs:
         run: |
           .venv/bin/python -c 'from pathlib import Path; from agentreview.desktop import build; build(app_dir=Path("dist/AgentReview.app").resolve(),force=True,universal=True)'
           codesign --verify --deep --strict dist/AgentReview.app
-          lipo -verify_arch arm64 x86_64 dist/AgentReview.app/Contents/MacOS/AgentReview
+          lipo dist/AgentReview.app/Contents/MacOS/AgentReview -verify_arch arm64 x86_64

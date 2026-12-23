@@ -2,7 +2,11 @@
 
 All notable changes to AgentReview are documented in this file.
 
-## [0.7.0] - 2026-12-23
+## [0.7.1] - 2026-12-23
+
+Includes the 0.7.0 changes below. Corrects Universal2 verification in CI and distinguishes private test notes from macOS temporary paths.
+
+## [0.7.0] - 2026-12-23 (tag only)
 
 - Open deliverables in native macOS apps with a review dock bound to the source session. Keep the local reader as an optional fallback.
 - Select text, controls and chart elements, scroll during annotation, preview context, mask recordings and recover queued notes after restart.
