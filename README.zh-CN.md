@@ -44,10 +44,10 @@ curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh |
 
 脚本配置 `~/.local/bin/agentreview` 和共享 Skill，在 macOS 上安装并启动菜单栏应用，最后运行 `agentreview doctor`。本机构建需要 Xcode 命令行工具，可用 `xcode-select --install` 安装。若终端找不到命令，先确认 `~/.local/bin` 已加入 `PATH`。
 
-默认跟随 `main`。要固定到 [v0.7.3](https://github.com/vllbc/AgentReview/releases/tag/v0.7.3)，用下面的命令替代上面的安装命令。
+默认跟随 `main`。要固定到 [v0.7.4](https://github.com/vllbc/AgentReview/releases/tag/v0.7.4)，用下面的命令替代上面的安装命令。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.7.3/install.sh | sh -s -- --ref v0.7.3
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.7.4/install.sh | sh -s -- --ref v0.7.4
 ```
 
 安装参数可组合使用，例如把第一条命令末尾的 `| sh` 换成 `| sh -s -- --target claude --extras docs`。只装命令行和集成用 `--cli-only`。已有安装可运行 `agentreview install --dry-run` 预览配置变更。

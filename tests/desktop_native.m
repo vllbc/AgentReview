@@ -210,6 +210,13 @@ static void testReviewDock(Desk *desk, NSData *pngBytes) {
     if (fabs(desk.dockPanel.frame.size.height - 68.0) > 0.5) exit(108);
     assertDockNoOverlap(desk, allDockViews, 103);
     saveDockShot(desk, @"dock_review_v2.png");
+    // Empty verification placeholders must not make the dock look actionable.
+    NSDictionary *reviewWithPending=[desk.activeReview copy];
+    NSMutableDictionary *emptyPending=[reviewWithPending mutableCopy];
+    emptyPending[@"pending_verify_info"]=@{};
+    [desk applyActiveReviewState:emptyPending];
+    if (!desk.dockVerifyBtn.hidden) exit(144);
+    [desk applyActiveReviewState:reviewWithPending];
     desk.verifyUnavailable=YES;
     [desk applyActiveReviewState:desk.activeReview];
     if (!desk.dockVerifyBtn.hidden) exit(142);

@@ -2,6 +2,11 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.4] - 2026-12-23
+
+- Lower first-run friction with a direct practice instruction and clearer local-only wording.
+- Hide empty verification placeholders from the dock and menu while preserving compatibility with older single-item responses.
+
 ## [0.7.3] - 2026-12-23
 
 - Documentation release. Updated the English and Chinese quick starts for native review, resuming conversations, batch approval, file replacement and undo.

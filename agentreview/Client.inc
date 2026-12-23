@@ -492,11 +492,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     [view addSubview:card];
     caption(card,L(@"先试一次批注",@"Try your first annotation"),
         NSMakeRect(16,10,w-80,20),14.5,YES).textColor=NSColor.labelColor;
-    NSString *hint=L(@"练习只在本机进行。截图时再授权，识别控件才需要辅助功能。",
-                     @"Practice stays local. Capture needs screen access. Element snapping is optional.");
+    NSString *hint=L(@"先选接收对话，再按 ⌥⇧A 试一次。练习只在本机进行，截图时才授权。",
+                     @"Choose a conversation, then press ⌥⇧A. Practice stays local and asks for screen access only when needed.");
     NSTextField *help=caption(card,hint,NSMakeRect(16,32,w-52,17),11.5,NO);
     help.toolTip=hint;
-    actionBtn(card,L(@"本地练习",@"Practice"),NSMakeRect(16,56,112,28),self,
+    actionBtn(card,L(@"开始练习",@"Start practice"),NSMakeRect(16,56,112,28),self,
         @selector(practiceCapture:),ARBtnTint,@"play.fill");
     actionBtn(card,L(@"从剪贴板开始",@"Use clipboard"),NSMakeRect(136,56,144,28),self,
         @selector(pasteShot:),ARBtnSecondary,@"doc.on.clipboard");
@@ -2497,7 +2497,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.3";
+            ?: @"0.7.4";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";

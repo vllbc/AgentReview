@@ -2592,9 +2592,14 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
         self.dockSendBtn.hidden = YES;
     }
 
-    if (self.pendingVerifyInfo && !self.verifyUnavailable && !recording) {
+    NSInteger pendingCount = [self.pendingVerifyInfo[@"count"] integerValue];
+    // Older servers return one pending item without a count. An empty
+    // placeholder must still stay hidden, while a real comment remains visible.
+    if (pendingCount <= 0 && [self.pendingVerifyInfo[@"comment_id"] length])
+        pendingCount = 1;
+    if (self.pendingVerifyInfo && pendingCount > 0 && !self.verifyUnavailable && !recording) {
         self.dockVerifyBtn.hidden = NO;
-        NSInteger count=[self.pendingVerifyInfo[@"count"] integerValue];
+        NSInteger count=pendingCount;
         self.dockVerifyBtn.pillTitle = count>1 ? [NSString stringWithFormat:L(@"待验收 %ld",@"Verify %ld"),(long)count] : L(@"待验收", @"Verify");
         CGFloat vw = MAX(arUseEnglish() ? 72 : 76,[self.dockVerifyBtn fittingWidth]);
         self.dockVerifyBtn.frame = NSMakeRect(x, 6, vw, 26);
@@ -2606,7 +2611,7 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
         self.dockVerifyBtn.hidden = YES;
     }
     if (self.verifyMenuItem)
-        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil);
+        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil || pendingCount <= 0);
 
     self.dockCloseBtn.hidden = recording;
     if (!recording) {
@@ -2839,7 +2844,10 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
 
     BOOL recording = self.recSession != nil;
     BOOL hasQueue = self.queue.count > 0;
-    BOOL hasVerify = self.pendingVerifyInfo != nil && !self.verifyUnavailable;
+    NSInteger dockPendingCount = [self.pendingVerifyInfo[@"count"] integerValue];
+    if (dockPendingCount <= 0 && [self.pendingVerifyInfo[@"comment_id"] length])
+        dockPendingCount = 1;
+    BOOL hasVerify = dockPendingCount > 0 && !self.verifyUnavailable;
     BOOL inReview = self.activeReview != nil || self.continuousAnnotating || self.recPrepActive;
     BOOL autoShow = self.dockEnabled && !self.dockDismissed && isDockAllowedApp(target);
     if (!recording && !hasQueue && !hasVerify && !inReview && !self.dockToast.length && !autoShow) {
@@ -3118,7 +3126,10 @@ static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
     }
     if (self.verifyMenuItem) {
         self.verifyMenuItem.title = L(@"验收对比…", @"Visual Verify…");
-        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil);
+        NSInteger menuPendingCount = [self.pendingVerifyInfo[@"count"] integerValue];
+        if (menuPendingCount <= 0 && [self.pendingVerifyInfo[@"comment_id"] length])
+            menuPendingCount = 1;
+        self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil || menuPendingCount <= 0);
     }
     if (self.capMenuItem)
         self.capMenuItem.title = L(@"点选 / 框选批注", @"Annotate Screen");
