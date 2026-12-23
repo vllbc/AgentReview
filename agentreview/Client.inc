@@ -2497,7 +2497,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.2";
+            ?: @"0.7.3";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";

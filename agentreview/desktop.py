@@ -1154,7 +1154,7 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         "CFBundleName": "AgentReview",
         "CFBundleDisplayName": "AgentReview",
         "CFBundleShortVersionString": updater.current_version(),
-        "CFBundleVersion": "9",
+        "CFBundleVersion": "10",
         "CFBundlePackageType": "APPL",
         "CFBundleIconFile": "AppIcon",
         "CFBundleURLTypes": [{

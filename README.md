@@ -2,7 +2,7 @@
   <img src="docs/hero.svg" width="100%" alt="AgentReview — Visual feedback for your coding agent">
 </p>
 
-<p align="center"><strong>Press <code>⌥⇧A</code> anywhere on macOS. Mark up, review and redact detected secrets, and route visual feedback straight into your active coding agent.</strong></p>
+<p align="center"><strong>Press <code>⌥⇧A</code> on macOS to point at a change. Send the screenshot and your notes to a coding conversation, then check the result in the app you use.</strong></p>
 
 <p align="center">
   <a href="#install"><img src="docs/badges/install.svg" height="28" alt="INSTALL · ONE PROMPT"></a>
@@ -15,189 +15,121 @@
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="840" alt="AgentReview 18-second workflow: ⌥⇧A snap element, draw markup, <25 ms local file:line, 1-click secret redact, Ghostty Claude Code direct TUI delivery, and Before/After split slider verification"></a>
+  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="840" alt="Capture, redact, send and verify a change"></a>
 </p>
 
-## Why AgentReview?
+## Where to start
 
-| | `⌘⇧4` → `⌘V` | Browser-only toolbars (Agentation / Stagewise) | **AgentReview** |
-| :--- | :--- | :--- | :--- |
-| **Works in any app** (logged-in Chrome/Brave, Figma, Keynote, PDF, Xcode, native apps) | Screenshot only | Local dev web apps only | **Yes — OS-level macOS Accessibility + AVFoundation** |
-| **Structured AI context** (element breadcrumbs, pixel size `pt @2x`, Light/Dark, `#HEX`, OCR) | Manual typing | DOM only | **Automatic on every capture** |
-| **Pixel → Source Code & Verification** | None | Browser DOM only | **`<25 ms` local `file:line` source locator + automatic Before/After slider & Diff Heatmap verification loop** |
-| **Multimodal Token Efficiency** | Full Retina (~2,100+ tok/img) | Heavy JSON + raw images | **Estimated image token savings (28px/512px grid-aligned) + video keyframe dedup + compact feedback JSON** |
-| **Secret protection** (`sk-`, `ghp_`, JWT, DB URLs, private keys) | Easy to leak | Manual | **Vision auto-redact mosaic + automatic text `[REDACTED]`** |
-| **Delivery & footprint** | 1 image per paste | Dev script or heavy IDE | **1–2 ms warm RPC · ~600 KB native Objective-C AppKit · routes straight into T3 / Codex / Claude / Antigravity / Pi / MCP** |
+| Goal | First step |
+| --- | --- |
+| Comment on an open window | Choose a conversation from the menu bar and press `⌥⇧A` in the target window. Copy-only mode works too. |
+| Review an agent’s deliverable | Ask in the original conversation, “Open this file for review with AgentReview.” |
+| Return to a review | Click **Continue review** in the conversation or run `agentreview resume ID`. |
+
+Both workflows share the macOS floating bar. Files open in system apps and URLs in your default browser. Linux users can use the CLI, MCP and local web viewer. T3 Code is optional.
 
 <a id="install"></a>
 
-## Quick Install
+## Install
 
-### Option 1: One-line terminal install (macOS & Linux, recommended)
-
-Automatically installs `uv` (and Python 3.11+ if needed), sets up `agentreview` globally in `~/.local/bin`, registers the shared Skill, builds & launches `/Applications/AgentReview.app` on macOS, and runs `agentreview doctor`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
-```
-
-To also configure a specific MCP client (`claude`, `codex`, `cursor`, `gemini`, `windsurf`, `opencode`, or `auto`):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
-```
-
-> **Ultra-lightweight core install (~42 MB venv, −85% smaller)**: Default installs only 6 lightweight core packages for macOS desktop annotations, live TUI delivery, local `file:line` lookup, vision token saving, and Before/After verification. Optional document (`pypdfium2`, `python-pptx`) and live-web (`playwright`) extras are split out—pass `--extras docs`, `--extras web`, or `--extras all` only if you need them.
-
-### Option 2: `uv tool install`
-
-```sh
-uv tool install git+https://github.com/vllbc/AgentReview.git
-# Optional PDF/PPTX & Live Web extras:
-# uv tool install "agentreview-local[all] @ git+https://github.com/vllbc/AgentReview.git"
-agentreview install --target skill
-agentreview desktop   # macOS menu bar client (requires Xcode CLT or prebuilt DMG)
-agentreview doctor    # verify environment & permissions
-```
-
-### Option 3: Install with one message in your coding agent
-
-Paste this message into Claude Code, Codex, Cursor, or T3 Code. It will follow [INSTALL.md](INSTALL.md) and verify the installation.
+Give your coding agent this prompt to follow [INSTALL.md](INSTALL.md), or run the terminal command below.
 
 ```text
 Install AgentReview from https://github.com/vllbc/AgentReview for this coding agent. Follow INSTALL.md at the repository root and run agentreview doctor to verify it.
 ```
 
-> **macOS-first desktop app** (CLI & MCP also work on Linux). Grant Screen Recording when capturing. Accessibility is optional for snapping and URL inspection. For local builds, you can set up persistent signing before granting access. Restart after signing. If an enabled permission still fails after restarting, use **Fix** beside that permission in General and grant it again. If Gatekeeper blocks a download, build from trusted source locally. Optional extras: `brew install ffmpeg` (MP4 region recordings & keyframes) and `brew install --cask libreoffice` (PPTX/DOCX rendering).
-
-### Update & Clean Uninstall
-
-- **In-app or CLI update**: Click **Check Updates → Update Now** in General Settings, or run `agentreview update`.
-- **Clean uninstall**: Surgically removes only `agentreview` entries from Claude Code / Codex / Cursor / Gemini / Windsurf / OpenCode configs, plus the app bundle and CLI symlink (preserving `~/.agentreview` unless `--purge` is passed):
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-<details>
-<summary>Manual install from a local checkout</summary>
+The installer sets up `~/.local/bin/agentreview` and the shared Skill, installs and starts the menu bar app on macOS, then runs `agentreview doctor`. Local macOS builds need Xcode Command Line Tools (`xcode-select --install`). If your shell cannot find the command, check that `~/.local/bin` is on `PATH`.
 
-With [uv](https://docs.astral.sh/uv/), run these commands from the project root.
+The default tracks `main`. To pin [v0.7.3](https://github.com/vllbc/AgentReview/releases/tag/v0.7.3), use this command instead.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.7.3/install.sh | sh -s -- --ref v0.7.3
+```
+
+Combine installer flags by replacing the first command’s `| sh` with `| sh -s -- --target claude --extras docs`, for example. Use `--cli-only` to skip the desktop app. On an existing install, preview integration changes with `agentreview install --dry-run`.
+
+**First launch.** Opening a file and copying text require no Screen Recording access. Grant it when capturing screenshots or video. Optional Accessibility access helps identify controls and windows. For local builds, set up persistent signing and restart before granting permissions. If an enabled permission still fails after restart, use **Fix** beside that permission in General and grant it again.
+
+<details>
+<summary>Install with uv or from a local checkout</summary>
+
+```sh
+uv tool install git+https://github.com/vllbc/AgentReview.git
+agentreview install --target skill
+agentreview desktop  # macOS
+agentreview doctor
+```
+
+For a fresh checkout, run these commands at the repository root. Preserve installed extras in existing environments and add more with `agentreview install-extras docs` or `agentreview install-extras web`.
 
 ```sh
 uv sync --frozen --no-dev
-uv run --frozen --no-dev agentreview install --target skill
-uv run --frozen --no-dev agentreview desktop
+.venv/bin/agentreview install --target skill
+.venv/bin/agentreview desktop  # macOS
+.venv/bin/agentreview doctor
 ```
-
-See the [installation guide](INSTALL.md) for single-client setup and additional formats.
 
 </details>
 
 <a id="first-review"></a>
 
-## macOS desktop annotations
+## Your first review
 
-Press **Option+Shift+A** in any app (or click the floating toolbar) to capture, mark up, and send visual feedback straight into your active coding agent conversation.
+### Comment on an open window
+
+1. Open AgentReview from the menu bar and select a project and conversation. Choose copy-only mode for a trial run.
+2. Press `⌥⇧A` in the target window. Click the blue highlight or drag a custom rectangle. Use `Tab` for the parent and `⇧Tab` to step back. Scroll to another page, press `F` to freeze moving content or `Esc` to exit.
+3. Type your request in the bubble. Press `Return` to queue and continue, `⌘E` to draw or redact, or `⌘Return` to send. Check the recipient, queued items for that conversation and attached context before sending.
+4. To show a sequence, press `⌥⇧R` to record a region. Trim, mute or mask fixed areas and watch the exported clip before sending.
 
 <p align="center">
-  <img src="docs/compose.png" width="49%" alt="macOS annotation composer with arrow, mosaic redaction, <25 ms local file:line locator, and vision token savings">
+  <img src="docs/compose.png" width="49%" alt="Screenshot markup and redaction">
   <img src="docs/client.png" width="49%" alt="Native macOS client with authentic coding-agent icons and live terminal TUI discovery">
 </p>
 
-- **Continuous annotation**. Press **⌥⇧A** and hover to preview the selection. Click the blue outline, cycle layers with **Tab / Shift+Tab**, or drag a custom region. Scroll and page keys stay with the reader. **⌘-click** interacts with the app, **F** freezes transient menus, and **Esc** exits. On-device recognition can miss scanned text or unusual graphics. Drag to select these manually.
-- **Smart Multimodal Token Saver (size-based estimates)**: Automatically downscales Retina captures onto Claude's `28×28` patch grid (`Eco 756px` / `Balanced 1008px` / `Original` in Settings), deduplicates redundant recording keyframes, strips bloat from desktop feedback JSON, and tracks cumulative saved tokens live (`Est. −X.XK tokens`).
-- **Before / After Visual Verification Loop (`ARCompareView`)**: Once your agent finishes a fix (`review_desktop_done`), AgentReview pops a 1-click **Verify** trigger — recapture the exact screen rect, drag the native **Before / After split slider**, toggle the **Pixel Diff Heatmap** (`changed %` + local SSIM), then **Accept** or **Reject & Fix** to send the Diff image straight back to your agent.
-- **Pro visual markup, `⌘⇧C` image copy & credential detection**: Draw **arrows**, **highlight boxes**, **numbered step pins (`① ② ③`)**, **freehand strokes**, **inline text labels (`T`)**, or **irreversible security mosaic redactions** (`⌘1`–`⌘7`). Click **Copy Annotated Image (`⌘⇧C`)** anytime to paste directly into Slack, Linear, Cursor, or ChatGPT. On-device Vision scans for leaked API keys, JWTs, DB URLs, and private keys for **1-click Auto-Redact**, while text/OCR redaction masks secrets to `[REDACTED]` automatically.
-- **1-second receiver switching, live TUI direct delivery & 1-click MCP setup**: Automatically discovers local **T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor, Windsurf, and OpenCode**. Delivers feedback straight into running **Claude Code / Codex / OpenCode / Gemini / Pi TUIs** across **Ghostty (1.3+), tmux, WezTerm, Kitty, iTerm2, and Terminal.app** using exact `(agent, cwd, tty)` matching and two-stage TUI submission (no duplicate windows). Switch target chats right inside the Compose modal (`● T3 ⌄`) or Menu Bar without losing your capture, pin favorite chats, navigate with **Raycast-style keyboard shortcuts (`⌘F`, `↑`/`↓`, `↩`, `Esc`)**, and toggle **1-click MCP integrations for 6 hosts** directly in Settings.
-- **Native speed (~1.5 ms RPC), History & auto-cleanup**: Pure Objective-C AppKit (~1 MB DMG) talking over warm loopback HTTP Keep-Alive (~1.5 ms clicks vs 240 ms cold spawns) with hardware `ImageIO` thumbnails, searchable **History** (view all crops/recordings, **Confirm and resend** to another agent, or delete single items), configurable **auto-cleanup retention** (`7/14/30/90d/Never` + `agentreview prune`), bilingual **EN / 中文** Light & Dark UI, persistent local signing (`agentreview setup-signing`), and in-app auto-updates (`agentreview update`).
-- **Region recording (`Option+Shift+R`) & crash-safe queue**: Live red recording frame with 10-second countdown warning, **in-modal video playback preview**, even-dimension H.264 MP4 + evenly spaced keyframes, `0600` queue persistence, and Queue Manager with inline receiver switching.
+### Ask an agent to open a deliverable
 
-**Receive a batch in an open conversation** on macOS or Linux. Ask the agent in that chat to run `agentreview listen --name MyProject --wait 120` or call `review_listen(name="MyProject")`. While it waits, select **MyProject** in the Mac sidebar, click **Set Receiver** and send a batch. The tool returns instructions in the calling chat. Pass its returned `receiver` on subsequent calls (`--receiver` in the CLI) to reuse the selection. Each wait accepts one batch for up to 300 seconds. Online targets are temporary. An expired listener never reroutes feedback elsewhere.
-
-1. Run `agentreview desktop` (or double-click `Start AgentReview.command`) and choose **Open AgentReview…** in the menu bar. Pick an agent in the sidebar, click **Connect MCP** if needed, search by title, project, branch or ID, and double-click (or click **Set Receiver**) to bind.
-2. Press **Option+Shift+A** (customizable) to pick an element or drag a region, or **Option+Shift+R** to record. Mark up or review and redact detected secrets, then send immediately, queue, or click **Copy MD**.
-3. Check the selected chat or terminal for the result. Screen Recording enables capture and Accessibility enables element lookup. For clipboard annotations use **Control+Shift+Command+4**, then **Annotate from Clipboard**.
-
-## Unified Deliverable Review (PPTX, DOCX, PDF, HTML, Images & Live Web)
-
-[Watch the 18-second HD demo](docs/agentreview.mp4) · [Installation guide](INSTALL.md) · [Sample files](examples)
-
-On macOS, **user-initiated desktop feedback** and **agent-delivered reviews** (`review_present`, `review_open`, `review_web_open`) share one unified floating-dock experience:
-- **Native opening by default**: URLs/HTML open in your default browser, PDF/images in Preview, and PPTX/DOCX in Keynote/PowerPoint/Pages/Word/LibreOffice (falling back automatically to macOS QuickLook or the local Web preview when no Office app is installed). Pass `viewer="web"` / `--viewer web` anytime to use the standalone Web reader fallback (also used on Linux).
-- **Review Context Floating Dock**: Automatically surfaces with the deliverable name, version, and bound source agent session. Annotate (`⌥⇧A`), record (`⌥⇧R`), manage the queue, or exit review mode with the exact same controls as daily capture. If Screen Recording permission is not enabled, the dock shows a gentle prompt plus a 1-click **Web Preview** switch without blocking the file.
-- **Background OCR → Document Structure Lookup**: Captures on PPTX/DOCX/PDF automatically match redacted OCR against slide shapes / Word paragraphs / PDF text blocks (`Exact match` vs `Inferred` page & elements), while respecting all redaction/minimal privacy rules.
-- **Choose a conversation.** One list combines verified matches across clients. Names alone never merge conversations. Hover for delivery details. Queued means the service accepted the message, not that work has started. After replacement, Open File opens the working file directly.
-- **File and review controls.** Use the dock's File menu to apply one revision or enable automatic replacement for this review. The default keeps the original. For older reviews, choose a local file matching a saved snapshot. Save open edits first. Undo restores the last replaced file and disables auto replacement. It requires retained review history and does not undo project-wide code changes. Reapply the revision to continue checking it.
-- **Page comparisons.** Both pages can be changed independently after layout changes. Check suggested page numbers. When pages are unavailable, open the delivery and approve manually without screen capture.
-
-> Optional `[docs]` (`--extras docs`) and `[web]` (`--extras web`) extras are only needed for the fallback Web document/DOM reader or PDF text extraction.
-
-### Change one bar in a slide
-
-1. **Open the sample.** With LibreOffice installed, send this prompt to your coding agent.
-
-   ```text
-   Open examples/demo-v1.pptx from the AgentReview checkout in AgentReview. After I submit my notes, edit a copy, send the revision back to the same review and link the edited PPTX in chat.
-   ```
-
-2. **Point and comment.** Open the returned link or T3 preview. On slide 1, hover over the green middle bar and click when it highlights. Type “Make this bar orange. Keep its height and position.” Click **添加** (Add). Drag to select a region instead. You can collect notes across slides before sending.
-3. **Send.** Click **发给 AI 修改** to notify a connected T3 thread. If you see **提交意见** (Submit), click it to make the notes available to your agent. If it has stopped waiting, click **复制给 AI** (Copy for AI) and paste the message into the original chat.
-4. **Check the result.** The viewer refreshes when the agent returns the revised file. Only the middle bar should change. Continue annotating the new slide or open the editable PPTX from the chat.
-
-For a walkthrough, choose **录制** (Record), point or draw, then click **完成录制** (Finish). Review the clip, add a note, and click **加入待发列表** (Add to queue) before sending.
-
-The Antigravity tab shows T3 main threads across detected projects (including settled threads) followed by the 60 most recent standalone `agy` conversations. T3 rows route back to the original T3 thread. Other local sources include Codex (with git branch and timestamps), Claude Code, Pi, and Gemini CLI session metadata. Run `agentreview agents` to inspect detected tools or `agentreview agents --sessions codex` to list local conversations. To build a local `.dmg` bundle on macOS, run `agentreview build-dmg`.
-
-## Live web apps (experimental)
-
-Ask your agent to open a trusted HTTP(S) app with AgentReview, or run `agentreview web --detach http://localhost:3000`. A separate Chrome window opens with a temporary session. Sign in there and navigate normally.
-
-- Click **批注** or press Alt+A to select an element (press **Tab / ↑ / ↓** to walk parent/child elements) or drag a region. Click **⏸ 动画** to freeze CSS animations, Web Animations, and `<video>` elements mid-transition. Add a note with **添加**. Esc cancels. **↔** moves the toolbar.
-- **录制** and **停止** capture a short silent walkthrough (FFmpeg required, low frame rate, up to 60 seconds). **撤回** removes the last draft.
-- **发给 AI** notifies the original T3 thread. Otherwise use **提交意见** and click **复制给 AI** to copy a structured Markdown report (selector, React component, styles, console errors, and failed requests). Use `--local` to disable thread binding.
-
-MCP clients use `review_web_open(url)`, `review_get_feedback` and `review_web_done(id,batch)`. After verifying code changes, CLI clients run `agentreview web-done ID BATCH`. Live updates depend on the target dev server. AgentReview does not deploy code.
-
-Only the original tab and origin are instrumented. Cross-origin frame contents and individual canvas objects cannot be picked. Captures include visible page content and paths. Form fields are masked but sensitive information elsewhere may remain visible. Use only on trusted sites and avoid sensitive screens. Close the window to end the session.
-
-## What the agent sees
-
-Click a highlighted object, drag across several, or record a walkthrough with a pointer. Submitted notes include a crop, page context and candidate source objects. Check the crop for ambiguous matches. AgentReview supplies the context. Your agent edits a separate file.
-
-| Input | Context | Local dependency |
-| --- | --- | --- |
-| PowerPoint | Shape ID, group path, chart series and table previews | LibreOffice |
-| Word | Rendered text, paragraph or table hints for DOCX | LibreOffice |
-| PDF | Text blocks | Included |
-| Static HTML | DOM selectors and text, scripts disabled | Chrome or Playwright Chromium |
-| PNG, JPEG, WebP | Crop and page image | Included |
-
-The native macOS desktop app is fully bilingual (**English / 简体中文**); the optional document web viewer is currently in Chinese. Font substitution, grouped or rotated shapes, repeated text and rasterized charts can affect matching. A chart is selectable as an object, individual data points may require interpretation.
-
-## Choose your default agent
-
-AgentReview is not tied to T3 Code. Bind your preferred agent once with `agentreview init` (interactive CLI or `--agent` flags), or switch anytime from the macOS menu bar **AR → 打开 AgentReview…**:
+In a conversation with access to this checkout, ask the agent to open the [sample slides](examples/demo-v1.pptx) for review with AgentReview. It can run this command from the repository root.
 
 ```sh
-agentreview init                                           # interactive picker
-agentreview init --agent claude --project /path/to/project # bind Claude Code
-agentreview init --agent codex --project /path/to/project  # bind Codex CLI
-agentreview init --agent gemini --project /path/to/project # bind Gemini CLI
-agentreview init --agent auto                              # T3 thread if present, else copy
-agentreview init --show                                    # inspect current binding
+agentreview present examples/demo-v1.pptx
 ```
 
-- **T3 Code** can target the original thread or a selected project thread.
-- **Codex** tries to queue into the selected thread. **Claude Code, Pi and Antigravity CLI** resume the chosen conversation in a terminal. Gemini CLI accepts an explicit session ID. Pi sessions started by AgentReview can receive follow-ups in process. For Codex, Gemini and Antigravity with only a folder selected, choose an explicit conversation or online receiver after the first batch.
-- **Manual (`manual`)** copies a ready-to-paste prompt for any local agent.
-- Each review remembers the agent bound when it was created, so changing the default later never reroutes an older review.
+Select the middle bar and type “Make this bar orange.” Check the filename and recipient on the floating bar, then press `⌘Return`. When the agent returns a revision, choose **File → Open latest delivery**. Try the [sample paper](examples/sample-paper.pdf) for a multi-page review.
 
-## One protocol, flexible delivery
+- `present` prefers a verified calling conversation. Add `--use-default` to select the saved receiver explicitly. If no reliable link exists, follow the wait prompt or copy the feedback manually.
+- `agentreview open FILE` starts an unbound review. Office documents open in an available local app, with Quick Look or a web preview as possible fallbacks.
+- To return later, ask the agent to share the returned `resume_url`. Clients that support `agentreview://` can restore the original local review and binding. Older local HTTP links may open a browser first and ask for confirmation. If the link isn’t clickable, run `agentreview resume ID` with the original review ID.
 
-- **T3 Code** uses `agentreview present FILE` in the originating shell. A valid thread binding lets the viewer notify that conversation. Never guess a thread ID.
-- **Claude Code, Codex, Cursor and Gemini CLI** have installer targets (`agentreview install --dry-run`) with Cursor using MCP or manual copy. For other local stdio MCP hosts, use the printed command and args.
-- **Manual / unlinked sessions** show the URL before waiting. If the agent stops waiting, click **复制给 AI** after submission and paste into the conversation. No background access to another host's chat is required.
+## Verify changes and choose where to save them
+
+**Check the result.** For multiple comments, open the pending review from the floating bar or choose **Review all** in History. All items start selected. Uncheck any to defer, inspect individual items, then choose **Approve selected**.
+
+- Compare full document pages side by side and navigate each side independently. When page matching is uncertain, open the latest file and confirm manually without reselecting a region. Choose **Later** and return via **File → Resume review**.
+- For desktop feedback, recapture the same area and inspect pixel changes with the slider or heatmap. You decide whether the fix works. Explain what remains when requesting changes. The next round uses a clean screenshot to keep heatmap colors out of the comparison.
+
+**Choose the destination.** The default keeps the original. Save pending edits in your editor and check the target path in the floating bar’s **File** menu.
+
+| Option | Effect |
+| --- | --- |
+| Apply this revision | Write this revision to the confirmed local file. |
+| Replace on future revisions | Write future submissions back to that file. Replacement stops if the file has been changed independently. |
+| Undo last replacement | Attempt to restore the previous contents and turn off automatic replacement. Clearing review history removes the corresponding recovery copy. |
+
+If an older review has no registered original, select a file that matches the saved snapshot when prompted. Replacement and undo cover one deliverable. Keep project source history in version control or backups.
+
+## Conversations and delivery status
+
+Choose a default receiver in the menu bar or with `agentreview init`. Existing reviews keep their original binding. GUI and CLI entries in the same project can appear together when their identities match. Names alone are insufficient. Hover to check the available delivery route.
+
+- `queued` means the receiver accepted the request for processing. For `uncertain`, check the original conversation before retrying to avoid duplicate messages.
+- If a bound terminal tab closes, select a receiver again. Use `agentreview listen --name MyProject --wait 120` for temporary reception or copy the request to any agent.
+
+### Agent integration
 
 | MCP | CLI |
 | --- | --- |
@@ -210,20 +142,55 @@ agentreview init --show                                    # inspect current bin
 | `review_desktop_done` | `agentreview desktop-done ID BATCH` |
 | `review_web_open` / `review_web_done` | `agentreview web --detach URL` / `agentreview web-done ID BATCH` |
 
-Only edit submitted items. Use the returned editable_path as a read-only snapshot. Save to a new path, then submit with the same ID, version and batch. Old batches are rejected. The viewer reloads the result.
+Work only on submitted comments. Treat `editable_path` as a read-only snapshot. Edit authorized sources in place, build a single temporary deliverable and submit it with the returned review ID, version and batch. Avoid duplicating the project. Use `--overwrite` only with explicit permission to replace the previous submitted file. See the [Skill guide](skills/agentreview/SKILL.md).
 
-## Privacy and operation
+## Optional components
 
-Use trusted documents on a private computer. Restart older services after upgrades. Keep `127.0.0.1:7823` private. Run `agentreview browser [ID]` to pair a trusted browser with the local review library. Single-use codes expire in two minutes. Browser sessions last up to eight hours or until server restart. Native RPC requires a separate local key. Processes running as the same OS user may still read private files.
+The core has six direct dependencies. Viewing a local file in its system app requires no document converter.
 
-See [selection and complex-document localization](docs/selection.zh-CN.md) for the native hit-test layers and offline PDF, Word, PPTX, SVG, editor, spreadsheet, and diagram checks.
+| Need | Install |
+| --- | --- |
+| PDF rendering and text extraction, PPTX structure | `agentreview install-extras docs` |
+| Full-page PPTX / DOCX rendering | Add LibreOffice to docs, using `brew install --cask libreoffice` on macOS |
+| HTML snapshots, live DOM and React hints | `agentreview install-extras web` plus Chrome or Playwright Chromium |
+| MP4 encoding, recording edits and keyframes | Install FFmpeg, using `brew install ffmpeg` on macOS |
 
-History under `~/.agentreview` defaults to 30 days. Cleanup runs on launch or submission at most once every six hours and skips pending verification and active delivery. Unsent items and optional draft recovery live separately under `~/Library/Application Support/AgentReview`. A custom `AGENTREVIEW_HOME` overrides both locations. Keep the directory and `AGENTREVIEW_PORT` consistent across processes. Deleting local history cannot recall clipboard or external copies.
+On macOS the first command uses your browser and the floating bar. The second explicitly selects the experimental web viewer. For a local file, use `agentreview open FILE --viewer web` to select the web viewer. In experimental web mode, add `--diagnostics` only when you want to include redacted console errors and failed request paths.
 
-Check screenshots manually before sharing. Detection can miss secrets and does not cover video frames. New masked items omit the unmasked baseline. Delete sensitive older records explicitly. Use Review to disable context, or copy only the annotated image without creating a review.
+```sh
+agentreview web --detach http://localhost:3000
+agentreview web --viewer web --detach http://localhost:3000
+```
 
-AgentReview requires no model key. Your agent may send document data to its provider. Optional browser speech recognition may use an online service. Leave it off for sensitive material. HTML is a static snapshot. Do not treat the renderer as a security boundary.
+## Privacy and cleanup
+
+- Preview images, text and location hints before sending. Reduce context or copy just the marked image. Detection can miss secrets. Video masks stay at fixed positions as content moves. Your agent may forward data to its model provider. Disable browser speech recognition for sensitive work as it may use an online service.
+- Open only trusted files and keep `127.0.0.1:7823` private. Pair a single review with `agentreview browser ID`. Omitting the ID grants access to the local library. Keep single-use pairing codes private. They expire in two minutes. Sessions last up to eight hours or until server restart. Inspect with `agentreview browser --list`, disconnect one with `agentreview browser --revoke CHANNEL` or disconnect all with `agentreview browser --revoke-all`.
+- History defaults to `~/.agentreview` with 30-day retention. Automatic cleanup skips active tasks and pending verification. Preview with `agentreview prune --dry-run`. The unsent queue and optional drafts live separately in `~/Library/Application Support/AgentReview`. Local deletion cannot recall messages or clipboard copies.
+
+## Update and uninstall
+
+Check with `agentreview update --check` and apply with `agentreview update`. For script installs, uninstall with the command below. Review data is kept by default.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
+```
+
+Append `--purge` only if you intend to delete local review data. For uv tool installs, remove integrations with `agentreview uninstall`, then run `uv tool uninstall agentreview-local`.
 
 ## Development
 
-Run `uv sync --frozen`, then `uv run python -m pytest -q`, `uv run python tests/browser.py`, `uv run python tests/t3_browser.py` and `uv build`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for contributor workflows and release notes.
+Run in a dedicated development checkout. Native UI tests require macOS.
+
+```sh
+export AGENTREVIEW_HOME="$(mktemp -d)" AGENTREVIEW_CONFIG_HOME="$(mktemp -d)"
+unset T3CODE_THREAD_ID
+uv sync --frozen --extra docs --extra web
+.venv/bin/python -m pytest -q
+.venv/bin/python tests/desktop_native.py  # macOS
+.venv/bin/python tests/browser.py
+.venv/bin/python tests/t3_browser.py
+uv build
+```
+
+[Selection tests and limitations (Chinese)](docs/selection.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

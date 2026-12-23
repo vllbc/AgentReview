@@ -2,6 +2,11 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.3] - 2026-12-23
+
+- Documentation release. Updated the English and Chinese quick starts for native review, resuming conversations, batch approval, file replacement and undo.
+- Clarified optional dependencies, delivery status, browser pairing and cleanup. No changes to application behavior.
+
 ## [0.7.2] - 2026-12-23
 
 - Resume old review links in the native macOS app with the original conversation binding.
