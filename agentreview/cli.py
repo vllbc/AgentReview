@@ -133,6 +133,11 @@ def ensure_server():
     raise ValueError("AgentReview 启动失败，请运行 agentreview serve 查看详情")
 
 
+def _source_identity(path):
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
 def _overwrite_target(rid, version, file):
     """Only the local CLI may opt in. Never write to paths from HTTP forms."""
     from . import server
@@ -147,9 +152,10 @@ def _overwrite_target(rid, version, file):
             or file.suffix.lower() != dest.suffix.lower()
             or not artifacts.trusted_file(rid, snapshot)):
         raise ValueError("无法确认原稿。请使用同格式的独立修订稿，并保留原稿。")
+    identity = _source_identity(dest)
     if dest.stat().st_size != Path(snapshot).stat().st_size or dest.read_bytes() != Path(snapshot).read_bytes():
         raise ValueError("原稿已变化，已停止覆盖。请重新审阅最新文件。")
-    return dest, dest.stat()
+    return dest, identity
 
 
 def upload(
@@ -193,14 +199,14 @@ def upload(
         with server.db(True) as con:
             state = server.get(con, rid, s["version"])
             snap = state["deliverable"]["snapshot_path"]
-            if not artifacts.trusted_file(rid, snap) or dest.lstat() != expected or dest.resolve() != dest:
+            if not artifacts.trusted_file(rid, snap) or _source_identity(dest) != expected or dest.resolve() != dest:
                 raise ValueError("修订已提交，但原稿变化，未覆盖。请从历史打开修订稿。")
             import tempfile
             with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
                 staged = Path(tmp) / dest.name
                 staged.write_bytes(Path(snap).read_bytes())
-                staged.chmod(expected.st_mode & 0o777)
-                if dest.lstat() != expected:
+                staged.chmod(expected[-1] & 0o777)
+                if _source_identity(dest) != expected:
                     raise ValueError("修订已提交，但原稿变化，未覆盖。")
                 os.replace(staged, dest)
     return {

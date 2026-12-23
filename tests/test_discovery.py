@@ -40,6 +40,7 @@ def test_local_metadata(tmp_path, monkeypatch):
 def test_t3_picker_without_inherited_thread(tmp_path, monkeypatch):
     from agentreview import client as client_api
 
+    monkeypatch.setenv("AGENTREVIEW_T3", "mock-t3")
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
 

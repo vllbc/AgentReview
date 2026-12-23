@@ -421,4 +421,3 @@
     [self.queueWindow orderOut:nil];
     [self dispatchItems:batch];
 }
-

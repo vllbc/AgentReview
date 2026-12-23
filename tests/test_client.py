@@ -38,6 +38,7 @@ def test_client_binding(tmp_path, monkeypatch):
 
 
 def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_T3", "mock-t3")
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     monkeypatch.setenv("AGENTREVIEW_NO_LIVE_TERMINAL", "1")
     rows = [
@@ -263,6 +264,7 @@ def test_claude_sessions_incremental_cache(monkeypatch, tmp_path):
 
 
 def test_sessions_swr_cache_and_force_refresh(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_T3", "mock-t3")
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
     monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
     client.invalidate_caches(sessions=True)

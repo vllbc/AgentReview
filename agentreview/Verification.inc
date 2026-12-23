@@ -487,4 +487,3 @@
     [self.verifyPanel makeFirstResponder:cmp];
     arHaptic(NSHapticFeedbackPatternGeneric);
 }
-

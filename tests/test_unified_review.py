@@ -1134,6 +1134,7 @@ def test_plan_a_unified_t3_visibility_across_codex_claude_and_agy(isolated, monk
     """
     from agentreview import client, discovery
 
+    monkeypatch.setenv("AGENTREVIEW_T3", "mock-t3")
     monkeypatch.setenv("AGENTREVIEW_NO_LIVE_TERMINAL", "1")
     client.invalidate_caches(sessions=True)
     t3_calls = 0
