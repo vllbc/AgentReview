@@ -28,8 +28,9 @@ _SAFE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[a-zA-Z0-9.-]{1,24})?$")
 
 def current_version() -> str:
     """Return the installed AgentReview version string."""
-    with suppress(importlib.metadata.PackageNotFoundError):
-        return importlib.metadata.version("agentreview-local")
+    # Editable checkouts can still expose metadata from an older wheel. Prefer
+    # the adjacent project manifest when it exists so a rebuilt app cannot
+    # silently carry the previous bundle version.
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
     if pyproject.is_file():
         with suppress(OSError):
@@ -40,7 +41,9 @@ def current_version() -> str:
             )
             if m:
                 return m.group(1)
-    return "0.7.5"
+    with suppress(importlib.metadata.PackageNotFoundError):
+        return importlib.metadata.version("agentreview-local")
+    return "0.7.6"
 
 
 def parse_version(raw: str) -> tuple[int, int, int, int, int]:

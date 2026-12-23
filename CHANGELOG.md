@@ -2,6 +2,10 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.6] - 2026-12-23
+
+- Fix editable-development builds using stale wheel metadata for the app version.
+
 ## [0.7.5] - 2026-12-23
 
 - Simplify permission settings language so first-time users see the outcome instead of signing terminology.
