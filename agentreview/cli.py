@@ -715,6 +715,8 @@ def main():
     cmd.add_parser("status")
     doc = cmd.add_parser("doctor", help="Diagnose local AgentReview environment")
     doc.add_argument("--json", action="store_true", dest="as_json")
+    doc.add_argument("--fix", action="store_true",
+                     help="Start or restart this installation's local service before checking")
     inst = cmd.add_parser("install")
     inst.add_argument(
         "--target",
@@ -864,6 +866,15 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             return
         if a.cmd == "doctor":
+            if a.fix:
+                try:
+                    ensure_server()
+                except (OSError, RuntimeError) as exc:
+                    if a.as_json:
+                        print(json.dumps({"ok": False, "fix_error": str(exc)}, ensure_ascii=False))
+                        raise SystemExit(1)
+                    print(f"AgentReview · 自动修复失败：{exc}")
+                    raise SystemExit(1)
             report = installer.doctor(PORT)
             if a.as_json:
                 print(json.dumps(report, ensure_ascii=False, indent=2))

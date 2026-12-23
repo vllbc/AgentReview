@@ -2,6 +2,10 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.8] - 2026-12-23
+
+- Add `agentreview doctor --fix` to start the local service before diagnostics.
+
 ## [0.7.7] - 2026-12-23
 
 - Make uncertain delivery recovery explicit with a check-before-retry action.
