@@ -1265,14 +1265,19 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     BOOL claimed = [lease[@"worker"] length] && [lease[@"expires"] doubleValue] > NSDate.date.timeIntervalSince1970;
     BOOL hasTarget = self.target.length > 0;
     ARActionButton *resendBtn =
-        actionBtn(v, L(@"重发", @"Resend"),
+        actionBtn(v, [item[@"delivery"] isEqual:@"uncertain"]
+                         ? L(@"检查后重试", @"Check & retry")
+                         : L(@"重发", @"Resend"),
                   NSMakeRect(btnRight - 76, 28, 76, 28), self, @selector(resendHistoryRow:),
                   ARBtnTint, @"paperplane.fill");
     resendBtn.tag = idx;
     resendBtn.enabled = hasTarget && ![item[@"status"] isEqual:@"transferred"] && ![item[@"status"] isEqual:@"returned"];
     resendBtn.toolTip = hasTarget
-                            ? [NSString stringWithFormat:L(@"重新发给 %@", @"Resend to %@"),
-                                                         self.label ?: @""]
+                            ? ([item[@"delivery"] isEqual:@"uncertain"]
+                                   ? L(@"先检查原对话是否收到，再重新投递",
+                                       @"Check the original conversation before retrying")
+                                   : [NSString stringWithFormat:L(@"重新发给 %@", @"Resend to %@"),
+                                                                self.label ?: @""])
                             : L(@"先绑定接收者后再重发", @"Select an active receiver first");
     if (claimed) {
         resendBtn.title = L(@"收回", @"Recall");
@@ -2497,7 +2502,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.6";
+            ?: @"0.7.7";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
