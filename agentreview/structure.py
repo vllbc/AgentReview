@@ -259,22 +259,27 @@ def extract_docx_paragraphs(data: bytes) -> list[dict]:
                 )
             elif tag == "tbl":
                 t_idx += 1
-                txt = _clean_text(
-                    " | ".join(
-                        _clean_text(
-                            "".join(t.text or "" for t in cell.findall(".//w:t", ns)),
-                            80,
-                        )
-                        for cell in child.findall(".//w:tc", ns)
-                    )
-                )
+                rows = child.findall("./w:tr", ns)
+                preview = []
+                for row_idx, row in enumerate(rows[:100], 1):
+                    cells = row.findall("./w:tc", ns)
+                    row_text = []
+                    for col_idx, cell in enumerate(cells[:40], 1):
+                        cell_text = _clean_text("".join(t.text or "" for t in cell.findall(".//w:t", ns)), 120)
+                        if cell_text:
+                            row_text.append(cell_text)
+                            blocks.append({
+                                "table_index": t_idx,
+                                "table_row": row_idx,
+                                "table_col": col_idx,
+                                "text": cell_text,
+                            })
+                    if row_text:
+                        preview.append(" / ".join(row_text))
+                txt = _clean_text(" | ".join(preview), 300)
                 if txt:
-                    blocks.append(
-                        {
-                            "table_index": t_idx,
-                            "text": txt,
-                        }
-                    )
+                    blocks.append({"table_index": t_idx, "table_rows": len(rows),
+                                   "text": txt, "table_preview": preview[:12]})
     except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError, ValueError):
         return []
     return blocks
@@ -359,3 +364,589 @@ def match_elements(elements: list[dict], box: list[float] | tuple[float, ...], l
 
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
     return [item for _, _, item in scored[:limit]]
+
+
+def extract_pptx_stdlib(data: bytes) -> dict[int, list[dict]]:
+    """Zero-dependency stdlib fallback for PPTX slide text/shape extraction."""
+    pages: dict[int, list[dict]] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            slide_names = []
+            for info in zf.infolist():
+                m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", info.filename)
+                if m:
+                    slide_names.append((int(m.group(1)), info.filename))
+            slide_names.sort()
+            for slide_idx, fname in slide_names:
+                root = ET.fromstring(zf.read(fname))
+                items: list[dict] = []
+                idx = 0
+                for node in root.iter():
+                    tag = node.tag.rsplit("}", 1)[-1]
+                    if tag not in ("sp", "graphicFrame"):
+                        continue
+                    texts = [
+                        (t.text or "")
+                        for t in node.iter(f"{A_NS}t")
+                        if (t.text or "").strip()
+                    ]
+                    text = _clean_text(" ".join(texts))
+                    if not text:
+                        continue
+                    c_nv = next(
+                        (n for n in node.iter() if n.tag.rsplit("}", 1)[-1] == "cNvPr"),
+                        None,
+                    )
+                    name = c_nv.attrib.get("name", "") if c_nv is not None else ""
+                    shape_id = None
+                    if c_nv is not None and c_nv.attrib.get("id", "").isdigit():
+                        shape_id = int(c_nv.attrib["id"])
+                    entry: dict = {
+                        "kind": "pptx_shape",
+                        "slide": slide_idx,
+                        "shape_index": idx,
+                        "name": name,
+                        "text": text,
+                    }
+                    if shape_id is not None:
+                        entry["shape_id"] = shape_id
+                    items.append(entry)
+                    idx += 1
+                pages[slide_idx] = items
+    except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError, ValueError):
+        return {}
+    return pages
+
+
+
+_SVG_TAGS = {"rect", "circle", "ellipse", "line", "polygon", "polyline", "path", "text", "image", "g"}
+_SVG_NUM = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _svg_transform(raw: str) -> tuple[float, float, float, float, float, float]:
+    # Affine matrix a,b,c,d,e,f. Unsupported transforms are ignored safely.
+    a, b, c, d, e, f = 1.0, 0.0, 0.0, 1.0, 0.0, 0.0
+    for kind, args in re.findall(r"(matrix|translate|scale)\s*\(([^)]*)\)", raw or ""):
+        vals = [float(x) for x in _SVG_NUM.findall(args)[:6]]
+        if kind == "matrix" and len(vals) >= 6:
+            q = tuple(vals[:6])
+        elif kind == "translate" and vals:
+            q = (1, 0, 0, 1, vals[0], vals[1] if len(vals) > 1 else 0)
+        elif kind == "scale" and vals:
+            q = (vals[0], 0, 0, vals[1] if len(vals) > 1 else vals[0], 0, 0)
+        else:
+            continue
+        qa, qb, qc, qd, qe, qf = q
+        a,b,c,d,e,f = (a*qa+c*qb, b*qa+d*qb, a*qc+c*qd, b*qc+d*qd,
+                        a*qe+c*qf+e, b*qe+d*qf+f)
+    return a,b,c,d,e,f
+
+
+def _svg_box(node: ET.Element, tf: tuple[float, float, float, float, float, float]):
+    def val(key, default=0.0):
+        try: return float(_SVG_NUM.search(node.attrib.get(key, "" ) or "").group(0))
+        except (TypeError, ValueError, AttributeError): return default
+    tag=node.tag.rsplit("}",1)[-1]
+    if tag in {"rect","image"}: x,y,w,h=val("x"),val("y"),val("width"),val("height")
+    elif tag=="text": x,y,w,h=val("x"),val("y")-val("font-size",12),max(8,len(_clean_text("".join(node.itertext())))*val("font-size",12)*.52),val("font-size",12)*1.25
+    elif tag in {"circle","ellipse"}:
+        cx,cy=val("cx"),val("cy"); rx=val("r") if tag=="circle" else val("rx"); ry=rx if tag=="circle" else val("ry")
+        x,y,w,h=cx-rx,cy-ry,2*rx,2*ry
+    elif tag=="line": x,y,x2,y2=val("x1"),val("y1"),val("x2"),val("y2"); x,y,w,h=min(x,x2),min(y,y2),abs(x2-x),abs(y2-y)
+    elif tag in {"polygon","polyline","path"}:
+        vals=[float(x) for x in _SVG_NUM.findall(node.attrib.get("points","") if tag!="path" else node.attrib.get("d",""))]
+        if len(vals)<4: return None
+        xs,ys=vals[::2],vals[1::2]; x,y,w,h=min(xs),min(ys),max(xs)-min(xs),max(ys)-min(ys)
+    else: return None
+    a,b,c,d,e,f=tf
+    pts=[(a*x+c*y+e,b*x+d*y+f) for x,y in ((x,y),(x+w,y),(x,y+h),(x+w,y+h))]
+    xs=[q[0] for q in pts]; ys=[q[1] for q in pts]
+    return min(xs),min(ys),max(xs)-min(xs),max(ys)-min(ys)
+
+
+def extract_svg(data: bytes) -> dict[int, list[dict]]:
+    if len(data)>12*1024*1024 or any(token in data[:65536].upper()
+        for token in (b"<!DOCTYPE", b"<!ENTITY", b"SYSTEM", b"PUBLIC")):
+        return {}
+    try:
+        root=ET.fromstring(data)
+        vb=[float(x) for x in _SVG_NUM.findall(root.attrib.get("viewBox",""))[:4]]
+        if len(vb)!=4 or vb[2]<=0 or vb[3]<=0:
+            vb=[0,0,float(root.attrib.get("width","1").replace("px","") or 1),float(root.attrib.get("height","1").replace("px","") or 1)]
+        out=[]; seen=0
+        def walk(node, tf):
+            nonlocal seen
+            if seen>=5000: return
+            seen+=1
+            local=_svg_transform(node.attrib.get("transform",""))
+            a,b,c,d,e,f=tf; qa,qb,qc,qd,qe,qf=local
+            nt=(a*qa+c*qb,b*qa+d*qb,a*qc+c*qd,b*qc+d*qd,a*qe+c*qf+e,b*qe+d*qf+f)
+            tag=node.tag.rsplit("}",1)[-1]
+            if tag in _SVG_TAGS:
+                box=_svg_box(node,tf)
+                if box and box[2]>0 and box[3]>0:
+                    x,y,w,h=box
+                    entry={"kind":"svg_element","tag":tag,"box":_norm_box((x-vb[0])/vb[2],(y-vb[1])/vb[3],w/vb[2],h/vb[3])}
+                    if node.attrib.get("id"): entry["id"]=node.attrib["id"]
+                    txt=_clean_text("".join(node.itertext()),120) if tag=="text" else ""
+                    if txt: entry["text"]=txt
+                    out.append(entry)
+            for child in list(node): walk(child,nt)
+        walk(root,(1,0,0,1,0,0))
+        return {1:out}
+    except (ET.ParseError, ValueError, TypeError, AttributeError, OverflowError):
+        return {}
+
+def extract_document_structure_light(name: str, data: bytes) -> dict[int, list[dict]]:
+    """Extract PPTX/DOCX/PDF structure without requiring LibreOffice or Playwright."""
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in (name or "") else ""
+    if ext == ".svg":
+        return extract_svg(data)
+    if ext == ".pptx":
+        structs = {}
+        with suppress(*SAFE_ERR, zipfile.BadZipFile):
+            structs = extract_pptx(data)
+        return structs if structs else extract_pptx_stdlib(data)
+    if ext == ".docx":
+        blocks = extract_docx_paragraphs(data)
+        if not blocks:
+            return {}
+        return {
+            1: [
+                {
+                    "kind": "docx_text",
+                    "page": 1,
+                    **blk,
+                }
+                for blk in blocks
+            ]
+        }
+    if ext == ".pdf":
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            return {}
+        pages: dict[int, list[dict]] = {}
+        try:
+            doc = pdfium.PdfDocument(data)
+            try:
+                for idx in range(min(len(doc), 200)):
+                    page = doc[idx]
+                    try:
+                        pages[idx + 1] = extract_pdf_page(page, idx + 1)
+                    finally:
+                        page.close()
+            finally:
+                doc.close()
+        except SAFE_ERR:
+            return {}
+        return pages
+    return {}
+
+
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def _norm_match_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _compact_chars(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def _tokenize_for_match(text: str) -> set[str]:
+    low = _norm_match_text(text)
+    tokens = set(_ASCII_TOKEN_RE.findall(low))
+    for run in _CJK_RUN_RE.findall(low):
+        if len(run) <= 4:
+            tokens.add(run)
+        else:
+            tokens.add(run[:6])
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return tokens
+
+
+def match_ocr_to_document(
+    pages_structures: dict[int, list[dict]],
+    ocr_text: str,
+    *,
+    review_id: str = "",
+    version: int = 1,
+) -> dict | None:
+    """Reverse-lookup OCR text from a native screenshot against document structures.
+
+    Distinguishes clearly between exact phrase hits ('exact' / '精准匹配') and
+    partial token overlap ('inferred' / '推测定位').
+    """
+    if not pages_structures or not isinstance(ocr_text, str) or not ocr_text.strip():
+        return None
+
+    raw_lines = [
+        _norm_match_text(line)
+        for line in re.split(r"[\r\n]+", ocr_text)
+        if len(_compact_chars(line)) >= 3
+    ]
+    ocr_norm = _norm_match_text(ocr_text)
+    ocr_compact = _compact_chars(ocr_text)
+    ocr_tokens = _tokenize_for_match(ocr_text)
+    if not ocr_tokens and len(ocr_compact) < 4:
+        return None
+
+    # Build document frequency across pages so repeated headers/footers rank lower.
+    page_tokens: dict[int, set[str]] = {}
+    doc_freq: dict[str, int] = {}
+    for page_num, elems in pages_structures.items():
+        ptoks: set[str] = set()
+        for el in elems or ():
+            txt = el.get("text")
+            if isinstance(txt, str) and txt.strip():
+                ptoks.update(_tokenize_for_match(txt))
+        page_tokens[int(page_num)] = ptoks
+        for tok in ptoks:
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+    total_pages = max(1, len(pages_structures))
+
+    page_scores: list[tuple[float, int, int, list[tuple[float, bool, dict, str]]]] = []
+    for page_num, elems in sorted(pages_structures.items()):
+        pnum = int(page_num)
+        page_total = 0.0
+        exact_hits = 0
+        elem_hits: list[tuple[float, bool, dict, str]] = []
+        for el in elems or ():
+            raw_txt = el.get("text")
+            if not isinstance(raw_txt, str) or not raw_txt.strip():
+                continue
+            el_norm = _norm_match_text(raw_txt)
+            el_compact = _compact_chars(raw_txt)
+            if len(el_compact) < 2:
+                continue
+
+            is_exact = False
+            matched_phrase = ""
+            score = 0.0
+
+            # 1) Full element text found verbatim inside OCR (distinctive >= 4 compact chars)
+            if len(el_compact) >= 4 and (el_norm in ocr_norm or el_compact in ocr_compact):
+                is_exact = True
+                matched_phrase = raw_txt[:60]
+                score += 6.0 + min(len(el_compact), 30) * 0.25
+            else:
+                # 2) Any distinctive OCR line found verbatim inside element text
+                for line in raw_lines:
+                    lc = _compact_chars(line)
+                    if len(lc) >= 5 and (line in el_norm or lc in el_compact):
+                        is_exact = True
+                        matched_phrase = line[:60]
+                        score += 5.5 + min(len(lc), 24) * 0.2
+                        break
+
+            # 3) IDF-weighted token overlap
+            el_tokens = _tokenize_for_match(raw_txt)
+            overlap = ocr_tokens & el_tokens
+            if overlap:
+                idf_sum = sum(
+                    1.0 + (total_pages - doc_freq.get(t, 1)) / total_pages
+                    for t in overlap
+                )
+                coverage = len(overlap) / max(1, min(len(el_tokens), len(ocr_tokens)))
+                score += idf_sum * (0.8 + coverage)
+
+            if score >= 1.5:
+                if is_exact:
+                    exact_hits += 1
+                page_total += score
+                elem_hits.append((score, is_exact, el, matched_phrase))
+
+        if page_total > 0:
+            elem_hits.sort(key=lambda t: (t[1], t[0]), reverse=True)
+            page_scores.append((page_total, exact_hits, pnum, elem_hits))
+
+    if not page_scores:
+        return None
+
+    page_scores.sort(key=lambda t: (t[0], t[1], -t[2]), reverse=True)
+    best_score, best_exact_hits, best_page, best_elems = page_scores[0]
+    runner_up = page_scores[1][0] if len(page_scores) > 1 else 0.0
+
+    # Exact match requires a verbatim distinctive phrase hit AND clear separation over runner-up.
+    is_exact_page = best_exact_hits > 0 and (
+        runner_up <= 0.0 or best_score >= runner_up * 1.5
+    )
+    match_kind = "exact" if is_exact_page else "inferred"
+    match_label = "精准匹配" if is_exact_page else "推测定位"
+
+    formatted_elems = []
+    for _sc, el_exact, el, _phrase in best_elems[:4]:
+        item: dict = {
+            "kind": el.get("kind") or "document_element",
+            "page": best_page,
+            "match_kind": "exact" if el_exact else "inferred",
+        }
+        for key in (
+            "slide",
+            "shape_index",
+            "shape_id",
+            "name",
+            "shape_type",
+            "paragraph_index",
+            "table_index",
+            "block_index",
+            "style",
+            "text",
+        ):
+            if el.get(key) is not None and el.get(key) != "":
+                item[key] = el[key]
+        formatted_elems.append(item)
+
+    top_phrase = best_elems[0][3] or (best_elems[0][2].get("text") or "")[:40]
+    reason = (
+        f"{match_label}第 {best_page} 页「{top_phrase}」"
+        if top_phrase
+        else f"{match_label}第 {best_page} 页"
+    )
+    return {
+        "review_id": review_id,
+        "version": int(version or 1),
+        "page": best_page,
+        "match_kind": match_kind,
+        "match_label": match_label,
+        "matched_elements": formatted_elems,
+        "candidate_pages": [p[2] for p in page_scores[:3]],
+        "reason": reason,
+    }
+
+
+_PAGE_PATTERNS = (
+    # "page 3 of 9", "slide 4 of 12", "Page 3/9"
+    re.compile(r"(?i)\b(?:page|slide|p\.)\s*(\d{1,4})\s*(?:of|/)\s*(\d{1,4})\b"),
+    # "第 3 页，共 9 页", "第3页/共9页", "第 3 页"
+    re.compile(r"第\s*(\d{1,4})\s*[页張张](?:\s*[,，/\s]*共\s*(\d{1,4})\s*[页張张])?"),
+    # "幻灯片 4/12", "幻灯片 4 / 12", "投影片 4"
+    re.compile(r"(?:幻灯片|投影片)\s*(\d{1,4})(?:\s*(?:/|共)\s*(\d{1,4}))?"),
+    # "#page=4" in browser PDF URLs
+    re.compile(r"(?i)#(?:[^&]*&)?page=(\d{1,4})\b"),
+)
+
+
+def parse_native_page_hint(
+    window_title: str = "",
+    ax_text: str = "",
+    url: str = "",
+) -> dict | None:
+    """Extract current page/slide number from Preview, Keynote, PowerPoint, Word, or browser PDFs."""
+    sources = (
+        ("ax_status", ax_text or ""),
+        ("window_title", window_title or ""),
+        ("url", url or ""),
+    )
+    for src, text in sources:
+        if not text:
+            continue
+        for pat in _PAGE_PATTERNS:
+            m = pat.search(text)
+            if not m:
+                continue
+            page = int(m.group(1))
+            total = int(m.group(2)) if m.lastindex and m.lastindex >= 2 and m.group(2) else None
+            if 1 <= page <= 2000 and (total is None or page <= total <= 2000):
+                out: dict = {"page": page, "source": src}
+                if total is not None:
+                    out["total"] = total
+                return out
+    return None
+
+
+def _integral_luma(pixels: bytes, w: int, h: int) -> tuple[list[int], list[int]]:
+    """Build 2D prefix sums of luminance and luminance^2 for O(1) patch mean/variance."""
+    stride = w + 1
+    s1 = [0] * (stride * (h + 1))
+    s2 = [0] * (stride * (h + 1))
+    for y in range(h):
+        row_p = y * w
+        row_cur = (y + 1) * stride
+        row_prev = y * stride
+        acc1 = 0
+        acc2 = 0
+        for x in range(w):
+            v = pixels[row_p + x]
+            acc1 += v
+            acc2 += v * v
+            idx = row_cur + x + 1
+            s1[idx] = s1[row_prev + x + 1] + acc1
+            s2[idx] = s2[row_prev + x + 1] + acc2
+    return s1, s2
+
+
+def _match_template_on_page(
+    crop_l,
+    page_l,
+    *,
+    width_fracs: list[float],
+    target_w: int = 96,
+) -> tuple[float, list[float]] | None:
+    """Coarse-to-fine Normalized Cross-Correlation (NCC) template search in pure Pillow."""
+    import math
+    from operator import mul
+
+    from PIL import Image
+
+    pw, ph = page_l.size
+    cw, ch = crop_l.size
+    if pw < 16 or ph < 16 or cw < 8 or ch < 8:
+        return None
+    scale_p = target_w / float(pw)
+    sw = max(24, round(pw * scale_p))
+    sh = max(24, round(ph * scale_p))
+    page_small = page_l.resize((sw, sh), Image.Resampling.BILINEAR)
+    p_bytes = page_small.tobytes()
+    s1, s2 = _integral_luma(p_bytes, sw, sh)
+    stride = sw + 1
+
+    crop_aspect = ch / float(cw)
+    best_ncc = -1.0
+    best_box: list[float] | None = None
+
+    seen_dims: set[tuple[int, int]] = set()
+    for frac in width_fracs:
+        tw = max(8, min(sw, round(sw * frac)))
+        th = max(8, round(tw * crop_aspect))
+        if th > sh or (tw, th) in seen_dims:
+            continue
+        seen_dims.add((tw, th))
+        tmpl = crop_l.resize((tw, th), Image.Resampling.BILINEAR)
+        t_bytes = tmpl.tobytes()
+        n = tw * th
+        t_mean = sum(t_bytes) / n
+        t_zero = [v - t_mean for v in t_bytes]
+        t_var = sum(map(mul, t_zero, t_zero))
+        # Skip solid/nearly-blank patches so flat backgrounds never falsely match whitespace.
+        if t_var < n * 25.0:
+            continue
+        t_norm = math.sqrt(t_var)
+        t_rows = [t_zero[dy * tw : (dy + 1) * tw] for dy in range(th)]
+
+        def eval_at(
+            x0: int,
+            y0: int,
+            _tw=tw,
+            _th=th,
+            _n=n,
+            _trows=t_rows,
+            _tn=t_norm,
+        ) -> float:
+            x1 = x0 + _tw
+            y1 = y0 + _th
+            i00 = y0 * stride + x0
+            i10 = y0 * stride + x1
+            i01 = y1 * stride + x0
+            i11 = y1 * stride + x1
+            ps = s1[i11] - s1[i10] - s1[i01] + s1[i00]
+            ps2 = s2[i11] - s2[i10] - s2[i01] + s2[i00]
+            p_var = ps2 - (ps * ps) / _n
+            if p_var < _n * 16.0:
+                return -1.0
+            dot = 0.0
+            row_off = y0 * sw + x0
+            for t_row in _trows:
+                dot += sum(map(mul, t_row, p_bytes[row_off : row_off + _tw]))
+                row_off += sw
+            return dot / (_tn * math.sqrt(p_var))
+
+        step = 3 if (sw - tw > 12 or sh - th > 12) else 1
+        top_local = (-1.0, 0, 0)
+        for y0 in range(0, sh - th + 1, step):
+            for x0 in range(0, sw - tw + 1, step):
+                sc = eval_at(x0, y0)
+                if sc > top_local[0]:
+                    top_local = (sc, x0, y0)
+
+        if step > 1 and top_local[0] > 0.45:
+            cx, cy = top_local[1], top_local[2]
+            for y0 in range(max(0, cy - step), min(sh - th, cy + step) + 1):
+                for x0 in range(max(0, cx - step), min(sw - tw, cx + step) + 1):
+                    sc = eval_at(x0, y0)
+                    if sc > top_local[0]:
+                        top_local = (sc, x0, y0)
+
+        if top_local[0] > best_ncc:
+            best_ncc = top_local[0]
+            best_box = _norm_box(
+                top_local[1] / float(sw),
+                top_local[2] / float(sh),
+                tw / float(sw),
+                th / float(sh),
+            )
+            if best_ncc >= 0.90:
+                break
+
+    if best_box is None:
+        return None
+    return best_ncc, best_box
+
+
+def match_crop_visually(
+    crop_bytes: bytes,
+    page_images: dict[int, bytes],
+    *,
+    page_hint: int | None = None,
+    relative_box: list[float] | None = None,
+    min_ncc: float = 0.74,
+) -> dict | None:
+    """Locate a native screenshot crop (even pure formulas/charts with no OCR) on document pages.
+
+    Returns exact page number and normalized doc_box [x, y, w, h] for v1<->v2 auto diff.
+    """
+    if not crop_bytes or not page_images:
+        return None
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(crop_bytes)) as raw_crop:
+            crop_l = raw_crop.convert("L")
+    except (OSError, ValueError):
+        return None
+
+    width_fracs = [0.18, 0.25, 0.34, 0.45, 0.58, 0.74, 0.92]
+    if isinstance(relative_box, (list, tuple)) and len(relative_box) == 4:
+        rw = float(relative_box[2])
+        if 0.08 <= rw <= 1.0:
+            width_fracs = [rw, min(1.0, rw * 1.15), max(0.08, rw * 0.85), *width_fracs]
+
+    ordered_pages = sorted(int(p) for p in page_images)
+    if page_hint is not None and int(page_hint) in page_images:
+        ordered_pages = [int(page_hint), *[p for p in ordered_pages if p != int(page_hint)]]
+    ordered_pages = ordered_pages[:20]
+
+    best: tuple[float, int, list[float]] | None = None
+    for pnum in ordered_pages:
+        raw_page = page_images.get(pnum)
+        if not raw_page:
+            continue
+        try:
+            with Image.open(io.BytesIO(raw_page)) as page_im:
+                page_l = page_im.convert("L")
+        except (OSError, ValueError):
+            continue
+        hit = _match_template_on_page(crop_l, page_l, width_fracs=width_fracs)
+        if hit is None:
+            continue
+        score, box = hit
+        if best is None or score > best[0]:
+            best = (score, pnum, box)
+        # Early exit when hinted page achieves a strong match.
+        if page_hint is not None and pnum == int(page_hint) and score >= 0.82:
+            break
+
+    if best is None or best[0] < min_ncc:
+        return None
+    score, page_num, doc_box = best
+    return {
+        "page": page_num,
+        "doc_box": doc_box,
+        "score": round(score, 3),
+        "match_kind": "exact" if score >= 0.80 else "inferred",
+        "match_label": "精准定位 · 视觉匹配" if score >= 0.80 else "推测定位 · 视觉匹配",
+    }

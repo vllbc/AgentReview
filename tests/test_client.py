@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from agentreview import agents, client, discovery
+from agentreview import access, agents, client, discovery
 
 
 def test_multiple_t3_sessions(monkeypatch, tmp_path):
@@ -39,6 +39,7 @@ def test_client_binding(tmp_path, monkeypatch):
 
 def test_hosted_agy_routes_to_original_thread(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTREVIEW_NO_LIVE_TERMINAL", "1")
     rows = [
         {
             "threadId": "a",
@@ -159,7 +160,7 @@ def test_retention_and_auto_prune(monkeypatch, tmp_path):
         server.save(con, s)
 
     # Create an orphan artifact directory that should also be swept
-    orphan = tmp_path / "artifacts" / "orphaned-id"
+    orphan = tmp_path / "artifacts" / ("a" * 32)
     orphan.mkdir(parents=True)
     (orphan / "junk.png").write_bytes(b"x" * 1024)
 
@@ -197,19 +198,19 @@ def test_client_rpc_endpoint(monkeypatch, tmp_path):
     assert tc.post("/api/client/rpc", json={"client": "history"}).status_code == 403
 
     r_hist = tc.post(
-        "/api/client/rpc", json={"client": "history"}, headers={"X-Review": "1"}
+        "/api/client/rpc", json={"client": "history"}, headers=access.headers()
     )
     assert r_hist.status_code == 200 and r_hist.json()["items"] == []
 
     r_cat = tc.post(
         "/api/client/rpc",
         json={"client": "catalog", "force": True},
-        headers={"X-Review": "1"},
+        headers=access.headers(),
     )
     assert r_cat.status_code == 200 and "agents" in r_cat.json()
 
     r_boot = tc.post(
-        "/api/client/rpc", json={"bootstrap": True}, headers={"X-Review": "1"}
+        "/api/client/rpc", json={"bootstrap": True}, headers=access.headers()
     )
     assert r_boot.status_code == 200 and "label" in r_boot.json()
 
@@ -333,10 +334,14 @@ def test_secret_redaction_and_rich_context(monkeypatch, tmp_path):
 
     # Delete single history item
     hist = client.request({"client": "history", "limit": 10})["items"]
-    assert len(hist) == 1 and hist[0]["delivery"] == "sent"
-    del_res = client.request({"client": "delete_history", "id": res["id"]})
-    assert del_res["deleted"] == 1
-    assert client.request({"client": "history", "limit": 10})["items"] == []
+    assert len(hist)==2 and hist[0]["delivery"]=="sent"
+    assert hist[0]["id"]==resend_res["id"] and hist[1]["id"]==res["id"]
+    assert hist[1]["status"]=="transferred"
+    del_res=client.request({"client":"delete_history","id":res["id"]})
+    assert del_res["deleted"]==1
+    assert client.history()["items"][0]["id"]==resend_res["id"]
+    assert client.request({"client":"delete_history","id":resend_res["id"]})["deleted"]==1
+    assert client.request({"client":"history","limit":10})["items"]==[]
 
 
 def test_windsurf_and_opencode_mcp_integration(monkeypatch, tmp_path):
@@ -356,3 +361,20 @@ def test_windsurf_and_opencode_mcp_integration(monkeypatch, tmp_path):
     installer.disconnect("opencode")
     st = installer.integration_status()
     assert st["windsurf"] is False and st["opencode"] is False
+
+
+def test_copy_only_skips_session_discovery_and_delivery(monkeypatch,tmp_path):
+    from test_safety import shot
+
+    from agentreview import desktop
+    monkeypatch.setenv("AGENTREVIEW_HOME",str(tmp_path))
+    monkeypatch.setenv("T3CODE_THREAD_ID","previous")
+    def unexpected(*args,**kw):
+        raise AssertionError("copy-only mode must not scan or deliver")
+    for module,name in [(client,"project_for_target"),(client.inbox,"available"),
+                        (discovery,"scan"),(agents,"deliver_with_reason")]:
+        monkeypatch.setattr(module,name,unexpected)
+    result=client.request({"client":"catalog","target":"old","manual_only":True})
+    assert result["active"]=="manual" and [r["id"] for r in result["agents"]]==["manual"]
+    submission=desktop.send(dict(shot(),manual_only=True),"old")
+    assert submission["delivery"]=="local" and submission["markdown"]

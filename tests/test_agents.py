@@ -103,7 +103,7 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
         elif name == "agy":
             assert flags == ["--prompt-interactive"]
             returned_sid = None
-        elif name == "codex":
+        elif name in ("codex", "opencode"):
             assert flags == [] and turn == 1
             returned_sid = None
         else:
@@ -121,7 +121,7 @@ def test_cli_handoff(client, project, monkeypatch, name):  # noqa: F811
         data={"version": 1, "batch": s["batch"]},
     ).json()
     assert rev["version"] == 2 and rev["agent"] == agents.CLIENTS[name]
-    unpinned = name in ("codex", "gemini", "agy")
+    unpinned = name in ("codex", "opencode", "gemini", "agy")
     result = desktop.send(
         {"png": base64.b64encode(img()[1]).decode(), "text": "private"}, target
     )

@@ -10,9 +10,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, UploadFile
-from playwright.sync_api import Error, sync_playwright
 
-from . import agents
+from . import agents, artifacts, locate, privacy, work
 from .server import Submission, add_recording, db, get, recompute_status, save, submit
 
 
@@ -31,7 +30,7 @@ def create(url, tid):
     return create_session("Web · " + origin(url), tid, "web")
 
 
-def create_session(name, tid, kind):
+def create_session(name, tid, kind, *, request_id=None, submission_digest=None):
     if tid:
         agents.check(tid)
     rid = uuid.uuid4().hex
@@ -40,6 +39,8 @@ def create_session(name, tid, kind):
             con,
             {
                 "id": rid,
+                **({"preparing_until":time.time()+600} if kind == "desktop" else {}),
+                **({"request_id": request_id, "submission_digest": submission_digest} if request_id else {}),
                 "name": name,
                 "version": 1,
                 "versions": [{"version": 1, "name": name, "pages": 0, "changes": []}],
@@ -56,26 +57,81 @@ def create_session(name, tid, kind):
     return rid
 
 
-def complete(rid, batch, kind="web"):
+def report_progress(rid, batch, cid, state, message="",ticket=None):
+    if state not in ("received", "working", "question", "ready", "failed"):
+        raise ValueError("无效状态")
     with db(True) as con:
         s = get(con, rid)
-        if not s.get(kind) or not batch or s.get("batch") != batch:
-            raise ValueError("批次已变更，请重新读取反馈")
+        work.check(con,s,batch,ticket)
+        if state=="question" and not message.strip():
+            raise ValueError("请填写需要用户回答的问题")
         for item in s["comments"] + s.get("recordings", []):
+            if item["id"] != cid or item["status"] != "submitted":
+                continue
+            work.event(s,state,item=item,text=message.strip()[:1000],
+                       actor=(work.current(s) or {}).get("worker") or s.get("agent") or "Agent")
+            item.update(
+                progress=state, reply=privacy.clean(message)[:1000], updated=time.time()
+            )
+            save(con, s)
+            return {"id": cid, "progress": state}
+    raise ValueError("未找到待处理项")
+
+
+def create_native_web(url, tid, *, project=None):
+    """Create a lightweight native-browser web review without Playwright."""
+    from urllib.parse import urlsplit
+
+    base_origin = origin(url)
+    safe = privacy.safe_url(url) or base_origin
+    host = urlsplit(safe).netloc or base_origin
+    rid = create_session(f"Web · {host}", tid, "web")
+    with db(True) as con:
+        s = get(con, rid)
+        s["native_review"] = True
+        s["deliverable"] = {"kind": "web", "name": host, "version": 1, "url": safe}
+        if project:
+            proj = locate.project_root(project)
+            if proj:
+                s["project"] = str(proj)
+        save(con, s)
+    return rid
+
+
+def complete(rid, batch, kind="web",ticket=None):
+    with db(True) as con:
+        s = get(con, rid)
+        kind_ok = bool(s.get(kind)) or (s.get("web") and s.get("native_review") and kind in ("web", "desktop"))
+        if not kind_ok or not batch or s.get("batch") != batch:
+            raise ValueError("批次已变更，请重新读取反馈")
+        items = s["comments"] + s.get("recordings", [])
+        work.check(con,s,batch,ticket,finishing=True)
+        work.close(con,s,"completed")
+        for item in items:
             if item["status"] == "submitted":
                 item["status"] = "review"
         recompute_status(s)
         s["completed"] = batch
-        if kind == "desktop":
+        has_desktop_anchor = kind == "desktop" or any(
+            item["status"] == "review"
+            and not item.get("follow_up")
+            and isinstance((item.get("desktop_capture") or {}).get("screen_rect"), list)
+            for item in s["comments"]
+        )
+        if has_desktop_anchor:
             s["pending_verify"] = True
             s["completed_at"] = time.time()
-        save(con, s)
-        return {"id": rid, "completed": batch}
+        saved = save(con, s)
+    if saved.get("native_review") or saved.get("deliverable"):
+        from . import deliverable
+
+        deliverable.notify_revision(saved, kind="completed")
+    return {"id": rid, "completed": batch}
 
 
 def annotate(rid, item, text, png):
     with db(True) as con:
-        s = get(con, rid)
+        s = get(con, rid, 1)
         s["versions"][0]["pages"] += 1
         n = s["versions"][0]["pages"]
         con.execute("INSERT INTO images VALUES(?,?,?,?)", (rid, 1, n, png))
@@ -103,10 +159,15 @@ def drafts(s):
 
 
 class Session:
-    def __init__(self, page, url, rid):
+    def __init__(self, page, url, rid, *, project=None,diagnostics=False):
+        from playwright.sync_api import Error
+
+        self.browser_error = Error
         self.page = page
         self.key = origin(url)
         self.rid = rid
+        self.project=locate.project_root(project)
+        self.diagnostics=diagnostics
         self.cdp = page.context.new_cdp_session(page)
         self.script = (
             (Path(__file__).parent / "static/live.js")
@@ -125,55 +186,62 @@ class Session:
         self.console_errors = []
         self.failed_requests = []
         page.on("framenavigated", self.navigate)
-        page.on("console", self._on_console)
-        page.on("pageerror", self._on_pageerror)
-        page.on("response", self._on_response)
+        if diagnostics:
+            page.on("console", self._on_console)
+            page.on("pageerror", self._on_pageerror)
+            page.on("response", self._on_response)
 
     def _on_console(self, msg):
         if getattr(msg, "type", None) == "error":
-            text = " ".join(str(msg.text or "").split())[:220]
+            text = privacy.diagnostic(msg.text)
             if text:
                 self.console_errors = (self.console_errors + [text])[-8:]
 
     def _on_pageerror(self, exc):
-        text = " ".join(str(exc or "").split())[:220]
+        text = privacy.diagnostic(exc)
         if text:
             self.console_errors = (self.console_errors + [f"PageError: {text}"])[-8:]
 
     def _on_response(self, resp):
         if getattr(resp, "status", 0) >= 400:
             u = urlsplit(str(resp.url))
-            entry = f"{resp.status} {u.path or '/'}"[:180]
+            entry = f"{resp.status} {privacy.safe_route(u.path or '/')}"[:180]
             if entry not in self.failed_requests:
                 self.failed_requests = (self.failed_requests + [entry])[-8:]
 
-    def _lookup_react_component(self, selector: str) -> str:
-        if not selector:
-            return ""
+    def _lookup_react_component(self, selector):
+        # React internals exist in the page world, not the isolated overlay.
         try:
-            name = self.page.evaluate(
-                """(sel) => {
-                  const el = document.querySelector(sel);
-                  if (!el) return "";
-                  const key = Object.keys(el).find(
-                    (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")
-                  );
-                  if (!key) return "";
+            stack = self.page.evaluate(
+                """sel => {
+                  const nodes = document.querySelectorAll(sel);
+                  if (nodes.length!==1) return [];
+                  const el=nodes[0];
+                  const key = Object.keys(el).find(k => k.startsWith("__reactFiber$") ||
+                    k.startsWith("__reactInternalInstance$"));
+                  const frames = [];
                   let fiber = el[key];
-                  for (let hops = 0; fiber && hops < 12; hops++, fiber = fiber.return) {
+                  for (let i=0; fiber && i < 24 && frames.length < 3; i++, fiber=fiber.return) {
                     const t = fiber.type;
-                    if (typeof t === "function" || (typeof t === "object" && t)) {
-                      const n = t.displayName || t.name || t.render?.displayName || t.render?.name;
-                      if (n && !String(n).startsWith("_")) return String(n).slice(0, 80);
+                    const name = t?.displayName || t?.name || t?.render?.name;
+                    if (!name || typeof name !== 'string' || name.startsWith('_')) continue;
+                    const frame = {name:name.slice(0,80)};
+                    const src = fiber._debugSource;
+                    if (typeof src?.fileName === 'string' && Number.isInteger(src.lineNumber)) {
+                      if (src.fileName.length <= 2048) frame.file = src.fileName;
+                      frame.line = src.lineNumber;
+                      frame.column = Number(src.columnNumber) || 1;
                     }
+                    frames.push(frame);
                   }
-                  return "";
+                  return frames;
                 }""",
                 selector,
             )
-            return str(name).strip()[:80] if isinstance(name, str) else ""
-        except (Error, RuntimeError, ValueError, TypeError):
-            return ""
+            return [locate.component_location(frame,self.project) for frame in stack[:3]
+                    if isinstance(frame,dict) and frame.get("name")] if isinstance(stack,list) else []
+        except (self.browser_error, RuntimeError, ValueError, TypeError):
+            return []
 
     def navigate(self, frame):
         if frame == self.page.main_frame:
@@ -192,15 +260,22 @@ class Session:
             raise RuntimeError(result["exceptionDetails"]["text"])
         return result["result"].get("value")
 
-    def capture(self):
+    def capture(self, full=False):
+        if full:
+            width, height = self.page.evaluate(
+                "() => [document.documentElement.scrollWidth,document.documentElement.scrollHeight]"
+            )
+            if width * height > 24_000_000 or max(width, height) > 24000:
+                raise ValueError("网页过长，请分段框选")
         if not self.rec:
             self.js("ar.hide(true)")
         try:
             data = self.page.screenshot(
                 type="png",
-                timeout=3500,
+                full_page=full,
+                timeout=8000 if full else 3500,
                 scale="css",
-                mask=[self.page.locator("input,textarea,[contenteditable],iframe")],
+                mask=[self.page.locator("input,textarea,select,[contenteditable],iframe,[role=textbox],[role=combobox],[data-private],[data-agentreview-mask]")],
                 mask_color="#64748b",
             )
             if origin(self.page.url) != self.key or self.ctx is None:
@@ -280,26 +355,35 @@ class Session:
         a = task["action"]
         if a == "capture":
             self.shot = None
-            self.shot = self.capture()
+            self.shot = self.capture(full=bool(task.get("full")))
         elif a == "add":
             if not self.shot:
                 raise ValueError("请重新选择元素")
             item = dict(task["item"])
-            if not item.get("component") and item.get("selector"):
+            item["url"]=privacy.safe_url(self.page.url)
+            item["source_kind"]="element" if item.get("selector") else "visual"
+            for field in ("component_stack","console_errors","failed_requests"):
+                item.pop(field,None)
+            if item.get("selector"):
                 comp = self._lookup_react_component(item["selector"])
                 if comp:
-                    item["component"] = comp
+                    item["component"] = comp[0]["name"]
+                    item["component_stack"] = comp
+                    item["source_kind"]=next(key for key in ("project","page","component")
+                        if any(frame["source"]==key for frame in comp))
             if self.console_errors:
                 item["console_errors"] = list(self.console_errors[-5:])
             if self.failed_requests:
                 item["failed_requests"] = list(self.failed_requests[-5:])
-            annotate(self.rid, item, task["text"], self.shot)
+            annotate(
+                self.rid, privacy.clean(item), privacy.clean(task["text"]), self.shot
+            )
             self.shot = None
             self.msg = "已添加"
         elif a == "undo":
             files_to_remove = []
             with db(True) as con:
-                s = get(con, self.rid)
+                s = get(con, self.rid, 1)
                 items = drafts(s)
                 if items:
                     last = max(items, key=lambda i: i.get("created", 0))
@@ -313,6 +397,7 @@ class Session:
                             "DELETE FROM structures WHERE id=? AND v=1 AND p=?",
                             (self.rid, last["page"]),
                         )
+                        s["versions"][0]["pages"]=max((c["page"] for c in s["comments"]),default=0)
                     else:
                         if last.get("path"):
                             files_to_remove.append(last["path"])
@@ -321,6 +406,8 @@ class Session:
                     save(con, s)
                     self.msg = "已撤回最后一条"
             for fp in files_to_remove:
+                if not artifacts.trusted_file(self.rid,fp,"recordings"):
+                    continue
                 try:
                     Path(fp).unlink(missing_ok=True)
                 except OSError:
@@ -369,7 +456,7 @@ class Session:
             except (
                 OSError,
                 ValueError,
-                Error,
+                self.browser_error,
                 HTTPException,
                 subprocess.SubprocessError,
             ) as exc:
@@ -381,7 +468,7 @@ class Session:
             except (
                 OSError,
                 ValueError,
-                Error,
+                self.browser_error,
                 HTTPException,
                 subprocess.SubprocessError,
             ):
@@ -393,7 +480,12 @@ class Session:
         self.next_sync = time.monotonic() + 0.8
         with db() as con:
             s = get(con, self.rid)
-        if s.get("completed") != self.last_done:
+        if s["status"]=="transferred":
+            self.rec=False
+            self.frames=[]
+            self.shot=None
+            self.msg="已转交，请从新会话继续"
+        elif s.get("completed") != self.last_done:
             self.last_done = s.get("completed")
             self.msg = "修改完成，可刷新查看"
         retry = (
@@ -426,6 +518,7 @@ class Session:
                 )
                 self.copy_cache = (s["batch"], copy)
         state = {
+            "readonly":s["status"]=="transferred",
             "count": len(drafts(s)),
             "retry": retry,
             "linked": s["linked"],
@@ -440,18 +533,27 @@ class Session:
         self.done = self.msg = ""
 
 
-def run(url, local=False):
+def run(url, local=False, *,project=None,diagnostics=False):
     origin(url)
-    target = agents.resolve(local)
+    if project and not locate.project_root(project):
+        raise ValueError("请选择具体项目目录以核对网页源码位置")
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise ValueError(
+            "动态网页批注需要安装可选扩展，请运行 agentreview install-extras web"
+        ) from exc
+    target = agents.resolve_caller(local=local)
     with sync_playwright() as pw:
         try:
             browser = pw.chromium.launch(channel="chrome", headless=False)
-        except Error:
+        except PlaywrightError:
             browser = pw.chromium.launch(headless=False)
         page = browser.new_page(no_viewport=True)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         rid = create(url, target)
-        live = Session(page, url, rid)
+        live = Session(page, url, rid,project=project,diagnostics=diagnostics)
         live.tick()
         print(
             json.dumps(
@@ -468,7 +570,7 @@ def run(url, local=False):
             try:
                 live.tick()
                 page.wait_for_timeout(110)
-            except Error:
+            except PlaywrightError:
                 if page.is_closed():
                     break
                 live.ctx = None

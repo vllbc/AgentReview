@@ -9,10 +9,14 @@ REPO_URL="${AGENTREVIEW_REPO:-https://github.com/vllbc/AgentReview.git}"
 DEST="${AGENTREVIEW_INSTALL_DIR:-$HOME/.local/share/agentreview}"
 BIN_DIR="${AGENTREVIEW_BIN_DIR:-$HOME/.local/bin}"
 TARGET="skill"
+EXTRAS=""
 REF=""
 NO_LAUNCH=0
 UNINSTALL=0
 PURGE=0
+CLI_ONLY=0
+RESET_PERMISSIONS=0
+REMOVE_SIGNING=0
 
 usage() {
   cat <<'EOF'
@@ -23,9 +27,13 @@ Usage:
 
 Options:
   --target <name>   Agent target: skill (default), claude, codex, cursor, gemini, windsurf, opencode, auto
+  --extras <name>   Optional extras: docs, web, or all (default: lightweight core desktop only)
   --dir <path>      Install checkout directory (default: ~/.local/share/agentreview)
   --repo <url>      Git repository URL (default: https://github.com/vllbc/AgentReview.git)
   --ref <branch>    Optional branch or tag to checkout
+  --cli-only        Skip installing and launching the macOS app
+  --reset-permissions  With --uninstall, reset only AgentReview macOS permissions
+  --remove-signing  With --uninstall, remove the local AgentReview signing identity
   --no-launch       Do not launch macOS AgentReview.app after installing
   --uninstall       Cleanly remove AgentReview integrations, CLI, app, and checkout
   --purge           With --uninstall, also delete local review database (~/.agentreview)
@@ -38,6 +46,9 @@ while [ "$#" -gt 0 ]; do
     --target)
       [ "$#" -ge 2 ] || { echo "Missing value for --target" >&2; exit 2; }
       TARGET="$2"; shift 2 ;;
+    --extras)
+      [ "$#" -ge 2 ] || { echo "Missing value for --extras" >&2; exit 2; }
+      EXTRAS="$2"; shift 2 ;;
     --dir)
       [ "$#" -ge 2 ] || { echo "Missing value for --dir" >&2; exit 2; }
       DEST="$2"; shift 2 ;;
@@ -47,6 +58,9 @@ while [ "$#" -gt 0 ]; do
     --ref)
       [ "$#" -ge 2 ] || { echo "Missing value for --ref" >&2; exit 2; }
       REF="$2"; shift 2 ;;
+    --cli-only) CLI_ONLY=1; shift ;;
+    --reset-permissions) RESET_PERMISSIONS=1; shift ;;
+    --remove-signing) REMOVE_SIGNING=1; shift ;;
     --no-launch)
       NO_LAUNCH=1; shift ;;
     --uninstall)
@@ -69,6 +83,13 @@ case "$TARGET" in
     exit 2 ;;
 esac
 
+case "$EXTRAS" in
+  ""|docs|web|all) ;;
+  *)
+    echo "Invalid --extras '$EXTRAS'. Expected one of: docs, web, all" >&2
+    exit 2 ;;
+esac
+
 OS="$(uname -s)"
 case "$OS" in
   Darwin|Linux) ;;
@@ -77,171 +98,206 @@ case "$OS" in
     exit 1 ;;
 esac
 
+ORIGINAL_PATH="$PATH"
 export PATH="$BIN_DIR:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 ok() { printf '\033[1;32m[✓]\033[0m %s\n' "$*"; }
 
-if [ "$UNINSTALL" -eq 1 ]; then
-  log "Uninstalling AgentReview (purge=$PURGE)..."
-  CLI_CAND=""
-  if [ -x "$DEST/.venv/bin/agentreview" ]; then
-    CLI_CAND="$DEST/.venv/bin/agentreview"
-  elif command -v agentreview >/dev/null 2>&1; then
-    CLI_CAND="$(command -v agentreview)"
+fail() { echo "$*" >&2; exit 1; }
+
+if [ "$UNINSTALL" = 0 ] && [ "$PURGE$RESET_PERMISSIONS$REMOVE_SIGNING" != 000 ]; then
+  fail "Cleanup options require --uninstall."
+fi
+case "$DEST" in ""|/|.|..|"$HOME") fail "Unsafe install directory." ;; /*) ;; *) DEST=$PWD/$DEST ;; esac
+case "$BIN_DIR" in /*) ;; *) BIN_DIR=$PWD/$BIN_DIR ;; esac
+case "$REF" in -*|*..*|*[!a-zA-Z0-9_./-]*) fail "Invalid branch or tag." ;; esac
+[ ! -L "$DEST" ] && [ ! -L "$DEST/.venv" ] || fail "Install directory or environment is a symbolic link."
+VENV_CLI="$DEST/.venv/bin/agentreview"
+LINK="$BIN_DIR/agentreview"
+MARKER="$DEST/.git/agentreview-installer"
+own_link() { [ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$VENV_CLI" ]; }
+checkout_git() { git -C "$DEST" "$@"; }
+check_project() {
+  [ -f "$DEST/uv.lock" ] && [ -f "$DEST/agentreview/cli.py" ] &&
+    grep -Eq '^name[[:space:]]*=[[:space:]]*"agentreview-local"[[:space:]]*$' "$DEST/pyproject.toml" ||
+    fail "Unrecognized checkout, keeping $DEST intact."
+}
+if [ -e "$DEST" ]; then
+  check_project
+  [ -d "$DEST/.git" ] && [ ! -L "$DEST/.git" ] || fail "Only a Git checkout can be reused automatically. Keeping $DEST."
+  ORIGIN=$(checkout_git remote get-url origin)
+  [ "${ORIGIN%.git}" = "${REPO_URL%.git}" ] || fail "Existing origin differs from the selected repository. Keeping $DEST."
+fi
+if [ "$UNINSTALL" = 1 ]; then
+  if [ ! -e "$DEST" ]; then
+    own_link && rm "$LINK"
+    [ "$PURGE$RESET_PERMISSIONS$REMOVE_SIGNING" = 000 ] || fail "No installer checkout. Use the installed agentreview uninstall command for cleanup."
+    ok "No installer checkout at $DEST."
+    exit 0
   fi
-  if [ -n "$CLI_CAND" ]; then
-    if [ "$PURGE" -eq 1 ]; then
-      "$CLI_CAND" uninstall --purge >/dev/null || true
-    else
-      "$CLI_CAND" uninstall >/dev/null || true
-    fi
-  fi
-  if [ -L "$BIN_DIR/agentreview" ] || [ -f "$BIN_DIR/agentreview" ]; then
-    rm -f "$BIN_DIR/agentreview"
-  fi
-  if [ -d "$DEST" ] && [ -f "$DEST/pyproject.toml" ] && grep -q 'agentreview-local' "$DEST/pyproject.toml" 2>/dev/null; then
+  [ -x "$VENV_CLI" ] || fail "CLI missing. Kept $DEST and integrations for recovery."
+  set -- uninstall
+  if [ "$PURGE" = 1 ]; then set -- "$@" --purge; fi
+  if [ "$RESET_PERMISSIONS" = 1 ]; then set -- "$@" --reset-permissions; fi
+  if [ "$REMOVE_SIGNING" = 1 ]; then set -- "$@" --remove-signing; fi
+  if [ "$CLI_ONLY" = 1 ]; then set -- "$@" --keep-app; fi
+  "$VENV_CLI" "$@" || fail "Uninstall did not finish. Checkout preserved."
+  if own_link; then rm "$LINK"; fi
+  # User-created clones, changes, ignored personal files, stashes and local branches survive.
+  CLEAN=$(checkout_git status --porcelain)
+  OTHER=$(checkout_git ls-files --others --exclude='/.venv/' --exclude='__pycache__/' --exclude='/agentreview_local.egg-info/')
+  HEAD=$(checkout_git rev-parse HEAD)
+  if [ -f "$MARKER" ] && [ ! -L "$MARKER" ] && [ "$(cat "$MARKER")" = "$HEAD" ] &&
+     [ -z "$CLEAN$OTHER" ] && [ -z "$(checkout_git stash list)" ] &&
+     [ "$(checkout_git for-each-ref --format='%(objectname)' refs/heads | wc -l)" -le 1 ] &&
+     [ "$(checkout_git worktree list --porcelain | grep -c '^worktree ')" -eq 1 ]; then
     rm -rf "$DEST"
-    ok "Removed checkout: $DEST"
+    ok "Removed installer checkout."
+  else
+    warn "Kept $DEST because it contains other files, local work or an unmanaged checkout."
   fi
-  ok "AgentReview has been cleanly uninstalled."
-  if [ "$PURGE" -eq 0 ]; then
-    echo "Local review history in ~/.agentreview was preserved (re-run with --purge to delete it)."
-  fi
+  if [ "$PURGE" = 0 ]; then echo "Local review history preserved."; fi
   exit 0
 fi
-
+if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+  own_link || fail "Command already exists at $LINK. Choose AGENTREVIEW_BIN_DIR or use the existing installation."
+fi
 log "Installing AgentReview ($OS, target=$TARGET)..."
-
-# 1. Ensure uv is available (uv also manages Python 3.11+ automatically)
 if ! command -v uv >/dev/null 2>&1; then
-  if command -v curl >/dev/null 2>&1; then
-    log "uv not found — installing uv from https://astral.sh/uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-  else
-    echo "Neither 'uv' nor 'curl' is available. Please install uv first: https://docs.astral.sh/uv/" >&2
-    exit 1
-  fi
+  command -v curl >/dev/null 2>&1 || fail "Install uv first: https://docs.astral.sh/uv/"
+  log "Installing uv from astral.sh..."
+  UV_SCRIPT=$(mktemp)
+  trap 'rm -f "$UV_SCRIPT"' EXIT
+  curl -fsSL https://astral.sh/uv/install.sh -o "$UV_SCRIPT"
+  sh "$UV_SCRIPT"
+  rm -f "$UV_SCRIPT"
+  trap - EXIT
 fi
-ok "uv $(uv --version 2>/dev/null || true)"
-
-# 2. Clone or safely update persistent checkout
-mkdir -p "$(dirname "$DEST")"
+ok "$(uv --version)"
+mkdir -p "$(dirname "$DEST")" "$BIN_DIR"
+OLD=""
+NEW=""
+BACKUP=""
+TMP_AR=""
+MOUNTED=0
+MANAGED=0
+cleanup_install() {
+  status=$?
+  trap - EXIT INT TERM
+  if [ "$MOUNTED" = 1 ]; then /usr/bin/hdiutil detach "$TMP_AR/mount" -quiet || true; fi
+  if [ -n "$TMP_AR" ]; then
+    rm -f "$TMP_AR/AgentReview-macOS.dmg" "$TMP_AR/checksum" "$TMP_AR/source.tar.gz"
+    rmdir "$TMP_AR/mount" "$TMP_AR" 2>/dev/null || true
+  fi
+  if [ -n "$BACKUP" ]; then
+    if [ "$status" != 0 ] && [ -n "$NEW" ]; then
+      if [ "$(checkout_git rev-parse HEAD)" = "$NEW" ] && [ -z "$(checkout_git status --porcelain)" ] &&
+         checkout_git reset --keep "$OLD" &&
+         { [ ! -e "$DEST/.venv" ] || mv "$DEST/.venv" "$BACKUP/failed"; } &&
+         { [ ! -d "$BACKUP/venv" ] || mv "$BACKUP/venv" "$DEST/.venv"; }; then
+        warn "Restored previous checkout and environment."
+      else
+        warn "Files changed. Kept recovery copy at $BACKUP (previous commit $OLD)."
+        exit "$status"
+      fi
+    fi
+    rm -rf "$BACKUP"
+  fi
+  exit "$status"
+}
+trap cleanup_install EXIT
+trap 'exit 130' INT TERM
 if [ -d "$DEST" ]; then
-  if [ ! -f "$DEST/pyproject.toml" ] || ! grep -q 'agentreview-local' "$DEST/pyproject.toml" 2>/dev/null; then
-    echo "Refusing to overwrite unrelated directory: $DEST" >&2
-    echo "Use --dir <other-path> to choose another location." >&2
-    exit 1
+  CLEAN=$(checkout_git status --porcelain)
+  [ -z "$CLEAN" ] || fail "Working tree has local changes. Kept $DEST."
+  OLD=$(checkout_git rev-parse HEAD)
+  if [ -f "$MARKER" ] && [ ! -L "$MARKER" ] && [ "$(cat "$MARKER")" = "$OLD" ]; then MANAGED=1; fi
+  # A detached install stays pinned unless a new --ref is requested.
+  BRANCH=$(checkout_git symbolic-ref -q --short HEAD || true)
+  SELECTED=${REF:-$BRANCH}
+  NEXT="$OLD"
+  if [ -n "$SELECTED" ]; then
+    checkout_git fetch --no-tags origin "$SELECTED"
+    NEXT=$(checkout_git rev-parse --verify 'FETCH_HEAD^{commit}')
+    checkout_git merge-base --is-ancestor "$OLD" "$NEXT" || fail "Cannot fast-forward to the requested revision."
   fi
-  if [ -d "$DEST/.git" ] && command -v git >/dev/null 2>&1; then
-    if [ -z "$(git -C "$DEST" status --porcelain 2>/dev/null)" ]; then
-      log "Updating existing checkout in $DEST..."
-      git -C "$DEST" pull --ff-only >/dev/null 2>&1 || warn "Could not fast-forward $DEST; keeping current files."
-    else
-      warn "Local modifications detected in $DEST; keeping existing working tree."
-    fi
-  fi
-else
-  if command -v git >/dev/null 2>&1; then
-    log "Cloning AgentReview into $DEST..."
-    if [ -n "$REF" ]; then
-      git clone --depth 1 --branch "$REF" -- "$REPO_URL" "$DEST"
-    else
-      git clone --depth 1 -- "$REPO_URL" "$DEST"
-    fi
-  elif command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-    log "git not found — downloading archive into $DEST..."
-    TAR_REF="${REF:-main}"
-    ARCHIVE_URL="$(printf '%s' "$REPO_URL" | sed 's/\.git$//')/archive/refs/heads/${TAR_REF}.tar.gz"
-    TMP_ARC="$(mktemp -d)"
-    trap 'rm -rf "$TMP_ARC"' EXIT
-    curl -fsSL "$ARCHIVE_URL" | tar -xz -C "$TMP_ARC"
-    EXTRACTED="$(find "$TMP_ARC" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    mv "$EXTRACTED" "$DEST"
+  BACKUP=$(mktemp -d "$(dirname "$DEST")/.agentreview-rollback.XXXXXX")
+  if [ -d "$DEST/.venv" ]; then cp -Rp "$DEST/.venv" "$BACKUP/venv"; fi
+  checkout_git merge --ff-only "$NEXT"
+  NEW="$NEXT"
+elif command -v git >/dev/null 2>&1; then
+  if [ -n "$REF" ]; then
+    git clone --depth 1 --branch "$REF" -- "$REPO_URL" "$DEST"
   else
-    echo "git (or curl + tar) is required to download AgentReview." >&2
-    exit 1
+    git clone --depth 1 -- "$REPO_URL" "$DEST"
   fi
+  MANAGED=1
+else
+  case "$REPO_URL" in https://github.com/*) ;; *) fail "Install Git for this repository." ;; esac
+  TMP_AR=$(mktemp -d)
+  curl -fsSL "${REPO_URL%.git}/archive/${REF:-main}.tar.gz" -o "$TMP_AR/source.tar.gz"
+  mkdir "$DEST"
+  tar -xz -C "$DEST" --strip-components 1 -f "$TMP_AR/source.tar.gz"
 fi
-
-# 3. Sync locked Python environment (uv downloads Python 3.11+ if needed)
-log "Setting up Python environment..."
-(cd "$DEST" && uv sync --frozen --no-dev)
-
-VENV_CLI="$DEST/.venv/bin/agentreview"
-if [ ! -x "$VENV_CLI" ]; then
-  echo "Expected CLI not found at $VENV_CLI" >&2
-  exit 1
+check_project
+unset VIRTUAL_ENV
+export UV_PROJECT_ENVIRONMENT="$DEST/.venv"
+PREVIOUS=""
+if [ -x "$DEST/.venv/bin/python" ]; then
+  PREVIOUS=$("$DEST/.venv/bin/python" -I -c 'import importlib.util as u
+print(" ".join(k for k, m in (("docs","pypdfium2"),("web","playwright")) if u.find_spec(m)))')
 fi
-
-# 4. Expose global `agentreview` command in ~/.local/bin
-mkdir -p "$BIN_DIR"
-ln -sf "$VENV_CLI" "$BIN_DIR/agentreview"
-ok "Installed CLI -> $BIN_DIR/agentreview"
-
-# 5. Register Agent Skill / MCP integration
-log "Configuring agent integration (--target $TARGET)..."
-"$VENV_CLI" install --target "$TARGET" >/dev/null
-ok "Configured target: $TARGET"
-
-# 6. macOS native app install/build & launch
-if [ "$OS" = "Darwin" ]; then
-  APP_READY=0
+set -- sync --frozen --no-dev
+for extra in docs web; do
+  case " $EXTRAS $PREVIOUS " in *" all "*|*" $extra "*) set -- "$@" --extra "$extra" ;; esac
+done
+(cd "$DEST" && uv "$@")
+[ -x "$VENV_CLI" ] || fail "CLI missing at $VENV_CLI"
+"$VENV_CLI" install --target "$TARGET" --dry-run >/dev/null
+APP_READY=0
+if [ "$OS" = Darwin ] && [ "$CLI_ONLY" = 0 ]; then
   if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/clang ]; then
-    log "Building /Applications/AgentReview.app..."
-    "$DEST/.venv/bin/python" -c "from agentreview.desktop import build; build()"
-    ok "Built native macOS app"
+    log "Building AgentReview.app..."
+    "$DEST/.venv/bin/python" -I -c "from agentreview.desktop import build; build()"
     APP_READY=1
   else
-    log "Xcode Command Line Tools not found; downloading prebuilt Universal2 AgentReview-macOS.dmg..."
-    DMG_URL="https://github.com/vllbc/AgentReview/releases/latest/download/AgentReview-macOS.dmg"
-    TMP_DMG="$(mktemp -t agentreview-dmg).dmg"
-    TMP_MNT="$(mktemp -d -t agentreview-mnt)"
-    if curl -fsSL --retry 2 "$DMG_URL" -o "$TMP_DMG" 2>/dev/null \
-       && /usr/bin/hdiutil attach "$TMP_DMG" -mountpoint "$TMP_MNT" -nobrowse -quiet 2>/dev/null \
-       && [ -d "$TMP_MNT/AgentReview.app" ]; then
-      rm -rf "/Applications/AgentReview.app"
-      cp -R "$TMP_MNT/AgentReview.app" "/Applications/AgentReview.app"
-      /usr/bin/xattr -cr "/Applications/AgentReview.app" >/dev/null 2>&1 || true
-      /usr/bin/hdiutil detach "$TMP_MNT" -quiet >/dev/null 2>&1 || true
-      rm -f "$TMP_DMG"
-      rmdir "$TMP_MNT" 2>/dev/null || true
-      ok "Installed prebuilt /Applications/AgentReview.app (no Xcode CLT required)"
+    log "Checking for a signed, notarized Universal2 release..."
+    VERSION=$("$DEST/.venv/bin/python" -I -c 'from agentreview.updater import current_version; print(current_version())')
+    DMG_URL="https://github.com/vllbc/AgentReview/releases/download/v$VERSION/AgentReview-macOS.dmg"
+    TMP_AR=${TMP_AR:-$(mktemp -d)}
+    TMP_DMG="$TMP_AR/AgentReview-macOS.dmg"
+    mkdir "$TMP_AR/mount"
+    if curl -fsSL --retry 2 "$DMG_URL" -o "$TMP_DMG" &&
+       curl -fsSL --retry 2 "$DMG_URL.sha256" -o "$TMP_AR/checksum" &&
+       EXPECTED=$(awk 'NR==1{print $1}' "$TMP_AR/checksum") &&
+       [ "$EXPECTED" = "$(shasum -a 256 "$TMP_DMG" | awk '{print $1}')" ] &&
+       /usr/bin/hdiutil verify "$TMP_DMG" -quiet &&
+       /usr/bin/hdiutil attach "$TMP_DMG" -readonly -mountpoint "$TMP_AR/mount" -nobrowse -quiet; then
+      MOUNTED=1
+      "$DEST/.venv/bin/python" -I -c 'from agentreview.desktop import install_portable
+from pathlib import Path
+import sys
+install_portable(Path(sys.argv[1]))' "$TMP_AR/mount/AgentReview.app"
       APP_READY=1
     else
-      /usr/bin/hdiutil detach "$TMP_MNT" -quiet >/dev/null 2>&1 || true
-      rm -f "$TMP_DMG"
-      rmdir "$TMP_MNT" 2>/dev/null || true
-      warn "Prebuilt DMG download unavailable and Xcode Command Line Tools are not installed."
-      warn "Run:  xcode-select --install && agentreview desktop"
+      fail "No verified desktop build for v$VERSION. Install Xcode Command Line Tools, or use --cli-only."
     fi
   fi
-  if [ "$APP_READY" -eq 1 ] && [ "$NO_LAUNCH" -eq 0 ]; then
-    log "Launching AgentReview menu bar app..."
-    "$VENV_CLI" desktop >/dev/null 2>&1 || warn "AgentReview may already be running in your menu bar."
-  fi
-  if ! command -v ffmpeg >/dev/null 2>&1; then
-    warn "Optional: install FFmpeg for ⌥⇧R region MP4 encoding & keyframes: brew install ffmpeg"
-  fi
 fi
-
-# 7. Run health diagnostics
-log "Running agentreview doctor..."
-"$VENV_CLI" doctor || true
-
-echo ""
-ok "AgentReview installation complete!"
-case ":${PATH}:" in
+"$VENV_CLI" install --target "$TARGET" >/dev/null
+if ! own_link; then ln -s "$VENV_CLI" "$LINK"; fi
+if [ "$MANAGED" = 1 ]; then checkout_git rev-parse HEAD > "$MARKER"; fi
+NEW=""
+ok "Installed $LINK ($TARGET)"
+if [ "$APP_READY" = 1 ]; then
+  if [ "$NO_LAUNCH" = 0 ]; then "$VENV_CLI" desktop >/dev/null; fi
+  command -v ffmpeg >/dev/null 2>&1 || warn "Optional recording tools: brew install ffmpeg"
+  echo "Press ⌥⇧A to annotate. Local signing is optional. Set it up before granting permissions for more reliable upgrades."
+fi
+"$VENV_CLI" doctor
+case ":${ORIGINAL_PATH}:" in
   *":${BIN_DIR}:"*) ;;
-  *)
-    warn "Add $BIN_DIR to your shell PATH to run 'agentreview' anywhere:"
-    echo "  export PATH=\"$BIN_DIR:\$PATH\""
-    ;;
+  *) warn "Add $BIN_DIR to your PATH to use agentreview anywhere." ;;
 esac
-if [ "$OS" = "Darwin" ]; then
-  echo "Next steps:"
-  echo "  1. Open System Settings -> Privacy & Security -> enable Screen Recording & Accessibility for AgentReview."
-  echo "  2. Press Option+Shift+A (⌥⇧A) anywhere to annotate, or click the AgentReview menu bar icon."
-fi

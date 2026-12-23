@@ -5,6 +5,8 @@
 
 @interface DemoClient : Desk
 @property NSUInteger selectionModes;
+@property(atomic,copy) NSArray *disconnected;
+@property(copy) NSString *receiverToast;
 @end
 @implementation DemoClient
 - (BOOL)ensureScreenPermission {
@@ -21,15 +23,22 @@
     return NSZeroRect; // Cancel without capturing the user's display.
 }
 - (void)testCaptureVisibility {
-    [self capture:nil];
+    [self captureFrozenNow:nil];
     if (self.client.isVisible)
         exit(49);
     [self showClient:nil];
     if (!self.client.isVisible)
         exit(50);
     [self toggleRecord:nil];
-    if (self.client.isVisible || self.selectionModes != 3)
+    if (self.client.isVisible || !self.recPrepActive)
         exit(51);
+    [self cancelRecordingPrep:nil];
+    if (self.client.isVisible || self.recPrepActive)
+        exit(58);
+    [self showClient:nil];
+    [self toggleRecordDirect:nil];
+    if (self.client.isVisible || self.selectionModes != 3)
+        exit(59);
     self.recSession = [AVCaptureSession new];
     [self showClient:nil];
     if (self.client.isVisible)
@@ -37,7 +46,55 @@
     self.recSession = nil;
     NSLog(@"Client stays hidden during annotation, recording and cancellation");
 }
+- (void)showFloatingHudToast:(NSString *)value {
+    self.receiverToast=value;
+}
+- (void)waitForReceiver {
+    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:2];
+    while (self.binding && deadline.timeIntervalSinceNow>0)
+        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.02]];
+    if (self.binding) exit(88);
+}
+- (void)testQuickSwitch {
+    NSMutableDictionary *note=[@{@"target":@"hosted",@"text":@"pending",@"ocr_text":@"from source",
+        @"source_project":@"/private/synthetic",@"url":@"https://old.local",@"approved_context":@{},
+        @"evidence_reviewed":@YES} mutableCopy];
+    self.composeActiveInfo=note;
+    self.lastSentMarkdown=@"old contents";
+    [self applyQuickReceiverDict:@{@"target":@"gone"}];
+    if (!self.binding || ![self.target isEqual:@"hosted"]) exit(89);
+    [self applyQuickReceiverDict:@{@"target":@"unrelated"}];
+    [self dispatchItems:@[note]];
+    if (self.sending || note[@"request_id"]) exit(90);
+    [self waitForReceiver];
+    if (![self.target isEqual:@"hosted"] || ![note[@"target"] isEqual:@"hosted"] ||
+        ![self.receiverToast containsString:@"closed"] || !self.lastSentMarkdown.length) exit(91);
+    [self applyQuickReceiverDict:@{@"target":@"destination"}];
+    if (![self.target isEqual:@"hosted"]) exit(92);
+    [self waitForReceiver];
+    if (![self.target isEqual:@"destination"] || ![note[@"target"] isEqual:@"destination"] ||
+        ![note[@"minimal"] boolValue] || note[@"approved_context"] || note[@"source_project"] ||
+        note[@"ocr_text"] || note[@"url"] || self.lastSentMarkdown) exit(93);
+    self.composeActiveInfo=nil;
+    NSLog(@"Pending, failed and successful quick selection OK");
+}
 - (NSDictionary *)bridge:(NSDictionary *)info {
+    if ([info[@"client"] isEqual:@"browser_sessions"]) {
+        NSNumber *expires=@(NSDate.date.timeIntervalSince1970+3600);
+        return @{@"sessions":@[
+            @{@"id":@"abcd1123456789ab",@"browser":@"Chrome",@"scope":@"*",@"expires":expires},
+            @{@"id":@"98ef001234567890",@"browser":@"Safari",@"scope":@"b9a61d2144275669",@"expires":expires}]};
+    }
+    if ([info[@"client"] isEqual:@"revoke_browser"]) {
+        self.disconnected=info[@"ids"];
+        return @{@"revoked":@(self.disconnected.count)};
+    }
+    if ([info[@"client"] isEqual:@"bind_recent"]) {
+        if ([info[@"target"] isEqual:@"gone"]) return @{@"error":@"closed"};
+        if ([info[@"target"] isEqual:@"destination"])
+            return @{@"target":@"destination",@"label":@"T3 · nation",@"agent":@"t3",@"session":@"destination"};
+        exit(94);
+    }
     if ([info[@"client"] isEqual:@"catalog"])
         return @{
             @"active" : @"codex",
@@ -52,8 +109,9 @@
             },
             @"agents" : @[
                 @{@"id" : @"t3", @"name" : @"T3 Code", @"mode" : @"原对话"},
-                @{@"id" : @"codex", @"name" : @"Codex", @"mode" : @"入队或续接"},
-                @{@"id" : @"claude", @"name" : @"Claude Code", @"mode" : @"终端续接"},
+                @{@"id" : @"codex", @"name" : @"Codex", @"mode" : @"原终端直投 / 桌面队列"},
+                @{@"id" : @"claude", @"name" : @"Claude Code", @"mode" : @"原终端直投 / 续接"},
+                @{@"id" : @"opencode", @"name" : @"OpenCode", @"mode" : @"原终端直投 / GUI 接口"},
                 @{@"id" : @"agy", @"name" : @"Antigravity", @"mode" : @"终端续接"},
                 @{@"id" : @"pi", @"name" : @"Pi", @"mode" : @"终端续接"},
                 @{@"id" : @"manual", @"name" : @"手动复制", @"mode" : @"Zed、Gemini"}
@@ -64,6 +122,18 @@
             @"items" : @[
                 @{
                     @"id" : @"rev123",
+                    @"batch" : @"batch123",
+                    @"project":@"/tmp/Example", @"retention":@{@"state":@"active"},
+                    @"lease" : @{@"worker":@"Codex", @"expires":@(NSDate.date.timeIntervalSince1970+720)},
+                    @"tracked": @YES,
+                    @"entries":@[
+                        @{@"type":@"comment",@"text":@"把按钮改成浅蓝色并缩小间距",@"progress":@"question",@"reply":@"浅蓝色使用哪种色值？",@"comment_id":@"c1"},
+                        @{@"type":@"comment",@"text":@"统一按钮高度",@"progress":@"ready",@"comment_id":@"c2"}
+                    ],
+                    @"activity":@[
+                        @{@"action":@"claimed",@"at":@(NSDate.date.timeIntervalSince1970-73),@"actor":@"Codex"},
+                        @{@"action":@"question",@"comment_id":@"c1",@"message":@"浅蓝色使用哪种色值？",@"at":@(NSDate.date.timeIntervalSince1970-20),@"actor":@"Codex"}
+                    ],
                     @"name" : @"Desktop · Brave Browser",
                     @"kind" : @"desktop",
                     @"status" : @"submitted",
@@ -103,6 +173,9 @@
                     @"project" : @"/Projects/agentreview",
                     @"host" : @"Ghostty",
                     @"live_tty" : @"/dev/ttys003",
+                    @"surface" : @"tui_live",
+                    @"surface_label" : @"Ghostty",
+                    @"delivery_mode" : @"tty_inject",
                     @"updated_at" : @([[NSDate date] timeIntervalSince1970])
                 },
                 @{
@@ -110,6 +183,9 @@
                     @"title" : @"优化工作台的数据面板",
                     @"project" : @"/Projects/atlas",
                     @"branch" : @"main",
+                    @"surface" : @"gui_desktop",
+                    @"surface_label" : @"Codex Desktop",
+                    @"delivery_mode" : @"queue_or_resume",
                     @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 180)
                 },
                 @{
@@ -117,12 +193,18 @@
                     @"title" : @"AgentReview 客户端设计",
                     @"project" : @"/Projects/agentreview",
                     @"branch" : @"feat/native-ui",
+                    @"surface" : @"gui_ide",
+                    @"surface_label" : @"VS Code",
+                    @"delivery_mode" : @"queue_or_resume",
                     @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 2400)
                 },
                 @{
                     @"id" : @"c9f56d81",
                     @"title" : @"Refine onboarding and keyboard shortcuts",
                     @"project" : @"/Projects/studio",
+                    @"surface" : @"tui_history",
+                    @"surface_label" : @"CLI 历史",
+                    @"delivery_mode" : @"terminal_resume",
                     @"updated_at" : @([[NSDate date] timeIntervalSince1970] - 7200)
                 }
             ]
@@ -144,21 +226,67 @@ static void snapshot(NSView *v, NSString *name) {
         writeToFile:[NSString stringWithFormat:@"%s/%@.png", getenv("AR_TEST_SHOTS"), name]
          atomically:YES];
 }
+static NSPopUpButton *browserChoices(NSView *root) {
+    if ([root.identifier isEqual:@"pairedBrowsers"]) return (NSPopUpButton *)root;
+    for (NSView *child in root.subviews) {
+        NSPopUpButton *picker=browserChoices(child);
+        if (picker) return picker;
+    }
+    return nil;
+}
+static void testBrowserPicker(DemoClient *desk) {
+    for (NSNumber *code in @[@(NSAlertFirstButtonReturn),@(NSAlertSecondButtonReturn),@(NSAlertThirdButtonReturn)]) {
+        desk.disconnected=nil;
+        NSTimer *prompt=[NSTimer timerWithTimeInterval:0.1 repeats:NO block:^(NSTimer *timer) {
+            NSPopUpButton *browser=browserChoices(NSApp.modalWindow.contentView);
+            if (browser.numberOfItems!=2 || ![browser.selectedItem.title containsString:@"Chrome"]) exit(95);
+            [browser selectItemAtIndex:1];
+            if (![browser.selectedItem.title containsString:@"b9a61d21"]) exit(96);
+            if (code.integerValue==NSAlertSecondButtonReturn) snapshot(NSApp.modalWindow.contentView,@"connections");
+            [NSApp stopModalWithCode:code.integerValue];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:prompt forMode:NSModalPanelRunLoopMode];
+        [desk showPairedBrowsers:[desk bridge:@{@"client":@"browser_sessions"}][@"sessions"]];
+        NSDate *limit=[NSDate dateWithTimeIntervalSinceNow:.45];
+        while (code.integerValue!=NSAlertFirstButtonReturn && !desk.disconnected && limit.timeIntervalSinceNow>0)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+        if (code.integerValue==NSAlertFirstButtonReturn && desk.disconnected) exit(97);
+        if (code.integerValue==NSAlertSecondButtonReturn && ![desk.disconnected isEqual:@[@"98ef001234567890"]]) exit(98);
+        if (code.integerValue==NSAlertThirdButtonReturn && ![desk.disconnected isEqual:@[@"abcd1123456789ab",@"98ef001234567890"]]) exit(99);
+    }
+}
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{ARLanguageKey:getenv("AR_TEST_EN") ? @"en" : @"zh"}
+                                                      forName:NSArgumentDomain];
         if (getenv("AR_TEST_DARK"))
             NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         else
             NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         DemoClient *desk = [DemoClient new];
+        if (![arPermissionResetArguments(YES) isEqual:@[@"reset", @"Accessibility", @"local.agentreview.desktop"]] ||
+            ![arPermissionResetArguments(NO) isEqual:@[@"reset", @"ScreenCapture", @"local.agentreview.desktop"]])
+            exit(80);
+        desk.signingStable = YES;
+        if (![desk preparePermission]) exit(81);
+        desk.signingStable = NO;
         desk.label = @"Codex · c00112";
         dispatch_async(dispatch_get_main_queue(), ^{
           [desk showClient:nil];
           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (desk.sessions.count != 4)
                 exit(42);
+            desk.firstRunHint=YES;
+            [desk layoutDetailForSessions];
+            BOOL foundWelcome=NO;
+            for (NSView *view in desk.detail.subviews)
+                if ([view.identifier isEqual:@"gettingStarted"]) foundWelcome=YES;
+            if (!foundWelcome) exit(82);
+            snapshot(desk.client.contentView,@"welcome");
+            desk.firstRunHint=NO;
+            [desk layoutDetailForSessions];
             ARRow *r = desk.conversations.documentView.subviews[2];
             [r performClick:nil];
             if (!desk.connect.enabled)
@@ -187,6 +315,17 @@ int main(void) {
                       }
                   }
                   snapshot(desk.client.contentView, @"general_token");
+                  [desk general:nil];
+                  for (NSView *view in desk.detail.subviews) {
+                      if ([view.identifier isEqual:@"settingsScroll"]) {
+                          NSScrollView *scroll=(NSScrollView *)view;
+                          if (NSMinY(scroll.contentView.bounds)<390) exit(83);
+                          [scroll.contentView scrollToPoint:NSMakePoint(0,770)];
+                          [scroll reflectScrolledClipView:scroll.contentView];
+                      }
+                  }
+                  snapshot(desk.client.contentView, @"storage");
+                  testBrowserPicker(desk);
               }
               [desk showHistory:nil];
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
@@ -195,6 +334,9 @@ int main(void) {
                                    exit(53);
                                snapshot(desk.client.contentView, @"history");
                                if (getenv("AR_TEST_SHOTS")) {
+                                   desk.selectedHistoryIndex = 0;
+                                   [desk drawHistory];
+                                   snapshot(desk.client.contentView, @"history_work");
                                    desk.selectedHistoryIndex = 1;
                                    [desk drawHistory];
                                    snapshot(desk.client.contentView, @"history_detail");
@@ -241,6 +383,16 @@ int main(void) {
                                if (!pngFor([cv renderedImage]).length)
                                    exit(54);
                                NSImage *renderedSample = [cv renderedImage];
+                               desk.activeCanvas = cv;
+                               NSMutableDictionary *evidence = [NSMutableDictionary dictionary];
+                               [desk prepareEvidence:evidence];
+                               if (![desk prepareBaseline:evidence mode:nil] || !evidence[@"masks"] || evidence[@"raw_png"]) exit(72);
+                               NSData *cleanPNG = [[NSData alloc] initWithBase64EncodedString:evidence[@"safe_baseline_png"] options:0];
+                               NSBitmapImageRep *clean = [NSBitmapImageRep imageRepWithData:cleanPNG];
+                               if (!clean || [cleanPNG isEqual:pngFor(renderedSample)] ||
+                                   [clean colorAtX:clean.pixelsWide*0.7 y:clean.pixelsHigh*0.75].redComponent > 0.3 ||
+                                   [clean colorAtX:clean.pixelsWide*0.35 y:clean.pixelsHigh*0.35].greenComponent < 0.95) exit(73);
+                               desk.activeCanvas = nil;
                                [cv undoLast];
                                if (cv.shapes.count != 2)
                                    exit(55);
@@ -298,8 +450,11 @@ int main(void) {
                                    [pngFor(aImg) writeToFile:dPath atomically:YES];
                                    [desk showVerifyModalForReport:@{
                                        @"id" : @"rev456",
-                                       @"verdict" : @"changed",
+                                       @"verdict" : @"changed", @"report_id":@"r2", @"comment_id":@"c1",
+                                       @"ignore_regions":@[], @"note":@"将升级按钮改成蓝底白字，圆角改为 14px，保持按钮宽度不变。",
                                        @"summary" : @"选区内变更 14.2% · 结构保持 94.8%",
+                                       @"changed_pct" : @14.2,
+                                       @"ssim" : @0.948,
                                        @"before_path" : bPath,
                                        @"after_path" : aPath,
                                        @"diff_path" : dPath,
@@ -308,6 +463,26 @@ int main(void) {
                                    if ([desk.verifyCompareView mouseDownCanMoveWindow])
                                        exit(57);
                                    snapshot(desk.verifyPanel.contentView, @"verify");
+                                   if (![desk.verifyCompareView accessibilityPerformIncrement] || desk.verifyCompareView.splitPos<=0.5) exit(74);
+                                   if (![desk.verifyCompareView accessibilityPerformDecrement]) exit(75);
+                                   NSTimer *editorTimer=[NSTimer timerWithTimeInterval:.14 repeats:NO block:^(NSTimer *timer) {
+                                       NSWindow *modal=NSApp.modalWindow;
+                                       ARRegions *regions=(ARRegions *)modal.initialFirstResponder;
+                                       if (![regions isKindOfClass:ARRegions.class] || !regions.diffMode) exit(76);
+                                       for (NSNumber *key in @[@(kVK_Space),@(kVK_RightArrow),@(kVK_UpArrow),@(kVK_Space)]) {
+                                           NSEvent *press=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagShift
+                                               timestamp:0 windowNumber:modal.windowNumber context:nil characters:@" " charactersIgnoringModifiers:@" " isARepeat:NO keyCode:key.unsignedShortValue];
+                                           [regions keyDown:press];
+                                       }
+                                       if (regions.regions.count!=1) exit(77);
+                                       [regions undoRegion:nil];
+                                       [regions.regions addObject:@[@.73,@.05,@.96,@.17]];
+                                       [regions invalidateRegions];
+                                       snapshot(modal.contentView,@"ignore");
+                                       [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+                                   }];
+                                   [NSRunLoop.mainRunLoop addTimer:editorTimer forMode:NSModalPanelRunLoopMode];
+                                   [desk ignoreVerificationRegions:nil];
                                    [desk.verifyPanel orderOut:nil];
                                    [NSFileManager.defaultManager removeItemAtPath:bPath error:nil];
                                    [NSFileManager.defaultManager removeItemAtPath:aPath error:nil];
@@ -331,6 +506,7 @@ int main(void) {
                                                 if (![desk.target isEqual:@"hosted"] ||
                                                     ![desk.activeAgent isEqual:@"t3"])
                                                     exit(46);
+                                                [desk testQuickSwitch];
                                                 [desk testCaptureVisibility];
                                                 [desk.client close];
                                                 NSLog(@"Native client search, history, markup, binding and settings OK");

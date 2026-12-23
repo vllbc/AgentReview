@@ -64,8 +64,11 @@ CATALOG = {
 def scan():
     from .agents import installed
 
+    skip_t3 = os.getenv("AGENTREVIEW_NO_T3", "").strip() in ("1", "true", "yes")
     rows = []
     for key, (name, apps, aliases) in CATALOG.items():
+        if key == "t3" and skip_t3:
+            continue
         binary = next((p for alias in aliases if (p := installed(alias))), None)
         app = next(
             (
@@ -80,14 +83,15 @@ def scan():
             mode = (
                 {
                     "t3": "原对话",
-                    "codex": "原终端直投 / 入队",
+                    "codex": "原终端直投 / 桌面队列",
                     "claude": "原终端直投 / 续接",
+                    "opencode": "原终端直投 / GUI 接口",
                     "gemini": "原终端直投 / 启动",
                     "pi": "原终端直投 / 续接",
-                    "agy": "终端续接",
+                    "agy": "原终端直投 / 续接",
                 }.get(key)
                 if binary
-                else None
+                else ("GUI 接口" if key == "opencode" and app else None)
             )
             rows.append(
                 {
@@ -115,13 +119,42 @@ def codex_sessions(root):
             title = "coalesce(nullif(name,''), title)" if "name" in cols else "title"
             updated_col = "updated_at" if "updated_at" in cols else "0"
             branch_col = "git_branch" if "git_branch" in cols else "''"
-            query = f"select id,cwd,substr({title},1,80),{updated_col},{branch_col} from threads where archived=0"
+            orig_col = "originator" if "originator" in cols else "''"
+            src_col = "source" if "source" in cols else "''"
+            query = (
+                f"select id,cwd,substr({title},1,80),{updated_col},{branch_col},"
+                f"{orig_col},{src_col} from threads where archived=0"
+            )
             if "agent_role" in cols:
                 query += " and agent_role is null"
-            for sid, cwd, title, updated_at, branch in con.execute(
+            for sid, cwd, title_val, updated_at, branch, orig, src in con.execute(
                 query + " order by updated_at desc limit 300"
             ):
-                yield sid, cwd, title, _parse_iso_ts(updated_at), (branch or "")
+                orig_s = str(orig or "").strip()
+                src_s = str(src or "").strip()
+                # T3-hosted Codex threads belong in the T3 Code tab (native T3 IPC),
+                # and headless one-shot `codex exec` runs are not interactive chats.
+                if orig_s.lower() == "t3 code" or orig_s == "codex_exec" or src_s == "exec":
+                    continue
+                if orig_s.lower() == "codex desktop":
+                    meta = {
+                        "surface": "gui_desktop",
+                        "surface_label": "Codex Desktop",
+                        "delivery_mode": "queue_or_resume",
+                    }
+                elif src_s.lower() == "vscode" or "vscode" in orig_s.lower():
+                    meta = {
+                        "surface": "gui_ide",
+                        "surface_label": "VS Code",
+                        "delivery_mode": "queue_or_resume",
+                    }
+                else:
+                    meta = {
+                        "surface": "tui_history",
+                        "surface_label": "CLI 历史",
+                        "delivery_mode": "terminal_resume",
+                    }
+                yield sid, cwd, title_val, _parse_iso_ts(updated_at), (branch or ""), meta
             return
 
 
@@ -156,7 +189,7 @@ def claude_sessions(root):
         parsed = None
         with suppress(OSError, ValueError), p.open("rb") as f:
             sid = str(uuid.UUID(p.stem))
-            cwd = custom_title = ai_title = slug = None
+            cwd = custom_title = ai_title = slug = entrypoint = None
             has_main_event = False
             saw_any = False
             for idx, line in enumerate(f):
@@ -165,12 +198,13 @@ def claude_sessions(root):
                 if len(line) > 32768:
                     continue
                 want_cwd = cwd is None and b'"cwd"' in line
+                want_ep = entrypoint is None and b'"entrypoint"' in line
                 want_title = (
                     b'"customTitle"' in line
                     or b'"aiTitle"' in line
                     or b'"slug"' in line
                 )
-                if not want_cwd and not want_title:
+                if not want_cwd and not want_title and not want_ep:
                     continue
                 with suppress(ValueError):
                     event = json.loads(line)
@@ -182,6 +216,8 @@ def claude_sessions(root):
                     has_main_event = True
                     if not cwd and isinstance(event.get("cwd"), str):
                         cwd = event["cwd"]
+                    if not entrypoint and isinstance(event.get("entrypoint"), str):
+                        entrypoint = event["entrypoint"].strip().lower()
                     if isinstance(event.get("customTitle"), str) and event["customTitle"].strip():
                         custom_title = event["customTitle"]
                     if isinstance(event.get("aiTitle"), str) and event["aiTitle"].strip():
@@ -189,11 +225,125 @@ def claude_sessions(root):
                     if isinstance(event.get("slug"), str) and event["slug"].strip():
                         slug = event["slug"]
             title = custom_title or ai_title or slug
-            if cwd and (has_main_event or not saw_any):
-                parsed = (sid, cwd, title, float(mtime_ns) / 1e9, "")
+            # Skip T3-hosted threads (belong in T3 Code tab with native IPC) and internal title caches.
+            is_t3_hosted = (entrypoint == "t3-code") or (
+                isinstance(cwd, str) and "/.t3/caches/" in cwd
+            )
+            if cwd and not is_t3_hosted and (has_main_event or not saw_any):
+                if entrypoint and "desktop" in entrypoint:
+                    meta = {
+                        "surface": "gui_desktop",
+                        "surface_label": "Claude Desktop",
+                        "delivery_mode": "terminal_resume",
+                    }
+                elif entrypoint and any(k in entrypoint for k in ("vscode", "ide", "cursor", "jetbrains")):
+                    meta = {
+                        "surface": "gui_ide",
+                        "surface_label": "IDE 插件",
+                        "delivery_mode": "terminal_resume",
+                    }
+                else:
+                    meta = {
+                        "surface": "tui_history",
+                        "surface_label": "CLI 历史",
+                        "delivery_mode": "terminal_resume",
+                    }
+                parsed = (sid, cwd, title, float(mtime_ns) / 1e9, "", meta)
         _cache_put(_CLAUDE_CACHE, key, (mtime_ns, size, parsed))
         if parsed is not None:
             yield parsed
+
+
+def opencode_server_url() -> str | None:
+    """Return a validated loopback OpenCode local HTTP server URL (never non-loopback)."""
+    from urllib.parse import urlsplit
+
+    raw = (os.getenv("OPENCODE_SERVER_URL") or "").strip().rstrip("/")
+    if not raw:
+        if os.getenv("AGENTREVIEW_NO_LIVE_OPENCODE") == "1" or os.getenv("PYTEST_CURRENT_TEST"):
+            return None
+        raw = "http://127.0.0.1:4096"
+    parts = urlsplit(raw)
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost"):
+        return None
+    return raw
+
+
+def opencode_live_http_sessions(project=None) -> list[dict]:
+    """Probe running OpenCode Desktop / local HTTP server (`opencode serve`) in <150ms."""
+    base = opencode_server_url()
+    if not base:
+        return []
+    import httpx
+
+    folder = str(Path(project).resolve()) if project else None
+    rows: list[dict] = []
+    with suppress(OSError, ValueError, httpx.HTTPError):
+        res = httpx.get(f"{base}/session", timeout=0.15)
+        if res.status_code != 200:
+            return []
+        payload = res.json()
+        items = payload if isinstance(payload, list) else payload.get("sessions", []) if isinstance(payload, dict) else []
+        for s in items[:40]:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("id") or "").strip()
+            cwd = str(s.get("directory") or s.get("cwd") or "").strip()
+            if not sid or sid.startswith("-") or not cwd or not Path(cwd).is_dir():
+                continue
+            resolved = str(Path(cwd).resolve())
+            if folder and resolved != folder:
+                continue
+            title = " ".join(str(s.get("title") or f"{Path(resolved).name} · OpenCode").split())[:60]
+            time_obj = s.get("time") if isinstance(s.get("time"), dict) else {}
+            updated = _parse_iso_ts(time_obj.get("updated") or s.get("updated_at") or s.get("updatedAt"))
+            rows.append(
+                {
+                    "id": sid,
+                    "title": title,
+                    "project": resolved,
+                    "updated_at": updated,
+                    "surface": "gui_http",
+                    "surface_label": "OpenCode GUI",
+                    "delivery_mode": "http_api",
+                    "server_url": base,
+                }
+            )
+    rows.sort(key=lambda r: float(r.get("updated_at") or 0), reverse=True)
+    return rows
+
+
+def opencode_sessions(root=None):
+    """Read OpenCode historical sessions from local SQLite (`~/.local/share/opencode/opencode.db`)."""
+    xdg = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
+    db = Path(root) / "opencode.db" if root else (xdg / "opencode/opencode.db")
+    if not db.is_file():
+        return
+    with (
+        suppress(sqlite3.Error),
+        closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as con,
+    ):
+        cols = {r[1] for r in con.execute("pragma table_info(session)")}
+        if "id" not in cols:
+            return
+        cwd_col = "directory" if "directory" in cols else ("cwd" if "cwd" in cols else "''")
+        title_col = "title" if "title" in cols else "''"
+        upd_col = (
+            "time_updated"
+            if "time_updated" in cols
+            else ("updated_at" if "updated_at" in cols else "0")
+        )
+        where = " where time_archived is null" if "time_archived" in cols else ""
+        query = f"select id,{cwd_col},{title_col},{upd_col} from session{where} order by {upd_col} desc limit 120"
+        for sid, cwd, title_val, upd in con.execute(query):
+            if not sid or not cwd:
+                continue
+            meta = {
+                "surface": "tui_history",
+                "surface_label": "CLI 历史",
+                "delivery_mode": "terminal_resume",
+            }
+            yield str(sid), str(cwd), str(title_val or ""), _parse_iso_ts(upd), "", meta
 
 
 def pi_sessions():
@@ -310,11 +460,59 @@ def agy_sessions(folder):
                 )
 
 
+def _t3_registered_projects() -> list[Path]:
+    """Read active T3 Code project workspace roots from local statev2.sqlite (read-only, <8ms)."""
+    t3_home_env = os.getenv("T3CODE_HOME", "").strip()
+    if not t3_home_env and os.getenv("PYTEST_CURRENT_TEST"):
+        return []
+    base = Path(t3_home_env).expanduser() if t3_home_env else (Path.home() / ".t3")
+    db = base / "userdata/statev2.sqlite"
+    if not db.is_file():
+        return []
+    roots: list[Path] = []
+    with (
+        suppress(sqlite3.Error, OSError),
+        closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as con,
+    ):
+        tables = {
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "projection_projects" not in tables:
+            return []
+        if "orchestration_v2_projection_threads" in tables:
+            query = """
+                SELECT p.workspace_root
+                FROM projection_projects p
+                JOIN orchestration_v2_projection_threads t ON t.project_id = p.project_id
+                WHERE p.deleted_at IS NULL AND p.archived_at IS NULL
+                  AND t.deleted_at IS NULL AND t.archived_at IS NULL
+                GROUP BY p.project_id
+                ORDER BY MAX(t.updated_at) DESC
+                LIMIT 20
+            """
+        else:
+            query = """
+                SELECT workspace_root
+                FROM projection_projects
+                WHERE deleted_at IS NULL AND archived_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT 20
+            """
+        for (ws,) in con.execute(query):
+            if isinstance(ws, str) and ws.strip():
+                roots.append(Path(ws.strip()))
+    return roots
+
+
 def _t3_project_candidates(project=None) -> list[str]:
     if project:
         return [str(Path(project).resolve())]
     seen: list[str] = []
-    candidates = [Path.home()]
+    candidates: list[Path] = _t3_registered_projects()
+    candidates.append(Path.home())
     with suppress(OSError):
         candidates.append(Path.cwd())
     with suppress(OSError, ValueError):
@@ -345,7 +543,7 @@ def t3_sessions(project=None, *, history=False):
             return folder, []
 
     if len(folders) > 1:
-        with ThreadPoolExecutor(max_workers=min(3, len(folders))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(folders))) as pool:
             fetched = list(pool.map(_fetch_one, folders))
     else:
         fetched = [_fetch_one(folders[0])]
@@ -368,8 +566,9 @@ def t3_sessions(project=None, *, history=False):
                 continue
             seen_ids.add(tid)
             t_proj = (
-                t.get("projectPath")
+                t.get("worktreePath")
                 or t.get("workspacePath")
+                or t.get("projectPath")
                 or t.get("cwd")
                 or folder
             )
@@ -384,6 +583,9 @@ def t3_sessions(project=None, *, history=False):
                     provider=str(t.get("providerInstanceId") or ""),
                     settled=bool(t.get("settled")),
                     updated_at=_parse_iso_ts(t.get("updatedAt") or t.get("createdAt")),
+                    surface="gui_t3",
+                    surface_label="T3 GUI",
+                    delivery_mode="t3_ipc",
                 )
             rows.append(row)
     if history and len(rows) > 1 and any(r.get("updated_at") for r in rows):
@@ -409,6 +611,9 @@ def recent(agent, project=None, *, include_meta=False):
             )
         elif agent == "pi":
             rows = pi_sessions()
+        elif agent == "opencode":
+            oc_home = os.getenv("OPENCODE_DATA_DIR")
+            rows = opencode_sessions(Path(oc_home).expanduser().resolve() if oc_home else None)
         elif agent == "gemini":
             rows = gemini_sessions()
         elif agent == "agy":
@@ -421,6 +626,7 @@ def recent(agent, project=None, *, include_meta=False):
             sid, cwd, title = entry[:3]
             updated_at = entry[3] if len(entry) > 3 else 0.0
             branch = entry[4] if len(entry) > 4 else ""
+            extra_meta = entry[5] if len(entry) > 5 and isinstance(entry[5], dict) else {}
             if (
                 not isinstance(cwd, str)
                 or not Path(cwd).is_absolute()
@@ -428,7 +634,7 @@ def recent(agent, project=None, *, include_meta=False):
             ):
                 continue
             with suppress(ValueError, TypeError):
-                if agent != "gemini":
+                if agent not in ("gemini", "opencode"):
                     sid = str(uuid.UUID(str(sid)))
                 else:
                     sid = str(sid).strip()
@@ -447,6 +653,13 @@ def recent(agent, project=None, *, include_meta=False):
                         item["updated_at"] = float(updated_at)
                     if branch:
                         item["branch"] = str(branch)[:60]
+                    for mk in ("surface", "surface_label", "delivery_mode", "server_url"):
+                        if extra_meta.get(mk):
+                            item[mk] = extra_meta[mk]
+                    if "surface" not in item:
+                        item["surface"] = "tui_history"
+                        item["surface_label"] = "CLI 历史"
+                        item["delivery_mode"] = "terminal_resume"
                 result.append(item)
                 if len(result) >= 60:
                     break

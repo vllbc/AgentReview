@@ -5,13 +5,14 @@ from demo import demo
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from agentreview import access
 from agentreview.server import app
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
-    with TestClient(app, headers={"X-Review": "1"}) as c:
+    with TestClient(app, headers=access.headers()) as c:
         yield c
 
 
@@ -85,8 +86,11 @@ def test_flow(client):
     assert c.get("/favicon.ico").status_code == 200
     page_res = c.get(url + "/pages/1/1")
     assert page_res.status_code == 200
-    assert "immutable" in page_res.headers.get("cache-control", "")
-    assert TestClient(app).get(url).json()["status"] == "approved"
+    assert page_res.headers.get("cache-control") == "no-store"
+    assert (
+        TestClient(app, headers=access.headers()).get(url).json()["status"]
+        == "approved"
+    )
 
 
 def test_errors(client):
@@ -393,7 +397,7 @@ def test_docx_and_html_structure(client):
     hurl = "/api/reviews/" + hs["id"]
     el_res = client.get(hurl + "/elements/1/1")
     assert el_res.status_code == 200
-    assert "immutable" in el_res.headers.get("cache-control", "")
+    assert el_res.headers.get("cache-control") == "no-store"
     assert any(e.get("selector") == "#report-title" for e in el_res.json())
     client.post(
         hurl + "/comments",

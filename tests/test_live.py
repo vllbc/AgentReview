@@ -52,6 +52,17 @@ def test_web(tmp_path, monkeypatch):
             p.go_back()
             a.tick()
             assert a.ctx is not None
+        if not real:
+            p.evaluate("""() => {
+              const secret=document.querySelector("input");
+              secret.setAttribute("aria-label","private-form-value");
+              secret.setAttribute("id","private-id");
+              secret.setAttribute("data-testid","private-testid");
+              console.error("private-console-value");
+              secret.__reactFiber$demo = {
+                type:{name:"AccountField"}, _debugSource:{fileName:"/Users/demo/src/auth/Field.tsx",lineNumber:12},
+                return:{type:{name:"ProfileForm"}}};
+            }""")
         el = p.locator("input[type=password]").first
         r = el.bounding_box()
         button("pick")
@@ -67,6 +78,28 @@ def test_web(tmp_path, monkeypatch):
         info = f["comments"][0]["matched_elements"][0]
         assert info["tag"] == "input" and info["text"] == "" and "?" not in info["url"]
         assert p.locator(info["selector"]).count() == 1
+        if not real:
+            assert info["component_stack"][0]["file"] == "src/auth/Field.tsx"
+            assert info["component_stack"][1]["name"] == "ProfileForm"
+            assert info["source_kind"]=="page" and "private-" not in str(info)
+            assert "console_errors" not in info and "ariaLabel" not in info
+            p.evaluate("""() => {
+              let block=document.createElement("div");
+              block.dataset.private=""; block.textContent="private-block-value";
+              block.style.cssText="position:fixed;left:60px;top:55px;height:40px;width:240px";
+              document.body.append(block);
+            }""")
+            button("pick")
+            p.mouse.click(88,65)
+            a.tick()
+            assert Image.open(io.BytesIO(a.shot)).getpixel((88,65))[:3]==(100,116,139)
+            p.keyboard.insert_text("private block")
+            button("save")
+            protected=feedback(rid)["comments"][-1]["matched_elements"][0]
+            assert protected["masked"] and not protected["text"]
+            assert "private-block-value" not in str(protected) and "selector" not in protected
+            button("undo")
+            p.evaluate('document.querySelector("[data-private]").remove()')
         print("DOM selection and masking OK:", p.title(), info["tag"])
         button("pick")
         p.mouse.move(50, 120)
@@ -84,6 +117,18 @@ def test_web(tmp_path, monkeypatch):
         button("undo")
         assert len(feedback(rid)["comments"]) == 1
         p.on("dialog", lambda d: d.accept())
+        if not real:
+            p.evaluate("document.body.style.height = '1800px'")
+            button("full")
+            assert Image.open(io.BytesIO(a.shot)).height >= 1800
+            p.keyboard.insert_text("Review all")
+            button("save")
+            assert (
+                feedback(rid)["comments"][-1]["matched_elements"][0]["kind"]
+                == "web_page"
+            )
+            button("undo")
+            p.evaluate("document.body.style.height = ''")
         if not real and shutil.which("ffmpeg"):
             button("record")
             for _ in range(5):

@@ -10,12 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
   build-dist:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - name: Require release tag to match package metadata
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          assert os.environ["GITHUB_REF_NAME"] == "v" + version, version
+          PY
       - run: uv lock --check
       - run: uv build
       - name: Verify wheel contents
@@ -37,20 +49,63 @@ jobs:
           path: dist/*
 
   build-macos-dmg:
+    needs: build-dist
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
+    environment: macos-release
+    outputs:
+      notarized: ${{ steps.verify.outputs.notarized }}
+    env:
+      AGENTREVIEW_HOME: ${{ github.workspace }}/.ci-state/data
+      AGENTREVIEW_CONFIG_HOME: ${{ github.workspace }}/.ci-state/config
+      SIGN_RELEASE: ${{ vars.SIGN_MACOS_RELEASE == 'true' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen --python 3.13
-      - name: Build portable Universal2 macOS DMG
+      - name: Prepare an ephemeral signing keychain
+        if: env.SIGN_RELEASE == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPSTORE_KEY_BASE64 }}
+          API_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER: ${{ secrets.APPSTORE_ISSUER_ID }}
         run: |
-          uv run --frozen agentreview build-dmg
+          set -euo pipefail
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/agentreview.keychain-db"
+          SECRET=$(openssl rand -hex 32)
+          echo "::add-mask::$SECRET"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$API_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          security create-keychain -p "$SECRET" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$SECRET" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$SECRET" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/"Developer ID Application:/ {print $2}')
+          [[ "$IDENTITY" == "Developer ID Application:"* && "$IDENTITY" != *$'\n'* ]]
+          xcrun notarytool store-credentials AgentReview --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$API_ID" --issuer "$ISSUER"
+          echo "AGENTREVIEW_CODESIGN_ID=$IDENTITY" >> "$GITHUB_ENV"
+          echo 'AGENTREVIEW_NOTARY_PROFILE=AgentReview' >> "$GITHUB_ENV"
+      - name: Build portable Universal2 macOS DMG
+        id: verify
+        run: |
+          export AGENTREVIEW_CODESIGN_ID="${AGENTREVIEW_CODESIGN_ID:--}"
+          .venv/bin/agentreview build-dmg
           hdiutil verify dist/AgentReview-macOS.dmg
           # Verify DMG bundle is portable (no host ARPythonPath) and Universal2 (arm64 + x86_64)
           MNT=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" dist/AgentReview-macOS.dmg
           trap 'hdiutil detach "$MNT" -quiet || true' EXIT
+          codesign --verify --strict --deep "$MNT/AgentReview.app"
+          if [[ "$SIGN_RELEASE" == true ]]; then
+            xcrun stapler validate dist/AgentReview-macOS.dmg
+            spctl --assess --type execute "$MNT/AgentReview.app"
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+          fi
           lipo -info "$MNT/AgentReview.app/Contents/MacOS/AgentReview" | grep -q "arm64"
           lipo -info "$MNT/AgentReview.app/Contents/MacOS/AgentReview" | grep -q "x86_64"
           python3 - "$MNT/AgentReview.app/Contents/Info.plist" <<'PY'
@@ -59,7 +114,12 @@ jobs:
           assert "ARPythonPath" not in data, f"Host path leaked: {data.get('ARPythonPath')}"
           print("Portable Info.plist verified:", data["CFBundleShortVersionString"])
           PY
-          shasum -a 256 dist/AgentReview-macOS.dmg > dist/AgentReview-macOS.dmg.sha256
+          (cd dist && shasum -a 256 AgentReview-macOS.dmg > AgentReview-macOS.dmg.sha256)
+      - name: Delete signing material
+        if: always() && env.SIGN_RELEASE == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/agentreview.keychain-db" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
@@ -69,7 +129,7 @@ jobs:
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
-    needs: [build-dist]
+    needs: [build-dist, build-macos-dmg]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -96,12 +156,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          NOTARIZED: ${{ needs.build-macos-dmg.outputs.notarized }}
         run: |
+          ASSETS=(artifacts/python-dist/*)
+          if [[ "$NOTARIZED" == true ]]; then
+            ASSETS+=(artifacts/macos-dmg/*)
+            DMG_NOTE="The notarized Universal2 DMG requires the local AgentReview backend."
+          else
+            DMG_NOTE="This release builds the macOS app locally with Xcode Command Line Tools. No notarized DMG is included."
+          fi
           cat > release-notes.md <<EOF
           ## Quick Install (macOS & Linux)
 
           \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/${TAG}/install.sh | sh -s -- --ref ${TAG}
           \`\`\`
 
           Or with \`uv\`:
@@ -112,13 +180,12 @@ jobs:
           agentreview desktop
           \`\`\`
 
-          > **Note on \`AgentReview-macOS.dmg\`**: This Universal2 (Apple Silicon + Intel) app bundle is a portable launcher that automatically locates your local \`agentreview\` backend (\`~/.local/bin/agentreview\`, \`uv tool\`, or \`~/.local/share/agentreview\`). If opened before installing the backend, it offers a 1-click button to copy the install command.
+          > ${DMG_NOTE}
 
           See [CHANGELOG.md](https://github.com/vllbc/AgentReview/blob/${TAG}/CHANGELOG.md) for full release notes.
           EOF
           gh release create "$TAG" \
-            artifacts/python-dist/* \
-            artifacts/macos-dmg/* \
+            "${ASSETS[@]}" \
             --title "AgentReview $TAG" \
             --notes-file release-notes.md \
             --verify-tag

@@ -2,7 +2,7 @@
   <img src="docs/hero.svg" width="100%" alt="AgentReview — Visual feedback for your coding agent">
 </p>
 
-<p align="center"><strong>在任意窗口按下 <code>⌥⇧A</code>，截图标注、自动打码，把修改意见直接送到正在工作的 Coding Agent 对话里。</strong></p>
+<p align="center"><strong>在任意窗口按下 <code>⌥⇧A</code>，截图标注、检测后一键打码，把修改意见直接送到正在工作的 Coding Agent 对话里。</strong></p>
 
 <p align="center">
   <a href="#install"><img src="docs/badges/install.svg" height="28" alt="INSTALL · ONE PROMPT"></a>
@@ -14,6 +14,10 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
+<p align="center">
+  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="840" alt="AgentReview 18 秒核心演示：⌥⇧A 悬停吸附元素、画箭头、一键密钥马赛克打码、<25ms 本地源码定位、Ghostty Claude Code 原位直投与 Before/After 滑动验收"></a>
+</p>
+
 ## 为什么选 AgentReview？
 
 | 维度 | 系统截图 `⌘⇧4` → `⌘V` | 仅限浏览器的前端工具 (Agentation / Stagewise) | **AgentReview** |
@@ -21,7 +25,7 @@
 | **适用范围**（已登录 Chrome/Brave、Figma、Keynote、PDF、Xcode、任意桌面软件） | 只有一张静态图 | 仅限本地前端开发网页 | **全系统通吃：原生 macOS 辅助功能 + AVFoundation 录屏** |
 | **AI 视觉上下文**（元素层级、逻辑像素 `pt @2x`、深浅色外观、`#HEX`、OCR） | 需手动打字解释 | 仅 DOM | **每次框选自动采集并结构化附带** |
 | **像素 → 源码定位 & 改后验收闭环** | 无 | 仅网页 DOM | **`<25 ms` 本地源码 `file:line` 自动反查 + AI 改完一键 Before/After 滑动对比 & Diff 热图打回重修闭环** |
-| **多模态省 Token 引擎** | 原始 Retina 图（~2,100+ tok/张） | 冗余 JSON + 原图 | **视觉 Token 直省 60%–77%（对齐 Claude 28px/OpenAI 512px 网格）+ 录屏去重 + 精简回传协议** |
+| **多模态省 Token 引擎** | 原始 Retina 图（~2,100+ tok/张） | 冗余 JSON + 原图 | **按尺寸估算视觉 Token（对齐 Claude 28px/OpenAI 512px 网格）+ 录屏去重 + 精简回传协议** |
 | **敏感密钥防泄露**（`sk-`、`ghp_`、JWT、数据库连接串、私钥） | 极易误发泄露 | 需手动遮挡 | **本地 Vision 一键马赛克 + OCR/Markdown 自动 `[REDACTED]` 脱敏** |
 | **投递与体量** | 一次贴一张 | 需注入代码或重型 IDE | **1–2 ms 热连接 RPC · ~600 KB 纯原生 AppKit · 直达 T3 / Codex / Claude / Antigravity / Pi / MCP** |
 
@@ -43,12 +47,16 @@ curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh |
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
 ```
 
+> **极致轻量默认安装（约 42 MB 虚拟环境，体积直降 85%）**：默认只安装 6 个轻量核心包即可使用全部 macOS 全局桌面批注、6 大终端直投、`<25 ms` 源码反查、省 Token 引擎与 Before/After 视觉验收。重型文档渲染（`pypdfium2`、`python-pptx`）与动态网页（`playwright`）已拆为可选扩展，按需追加 `--extras docs`、`--extras web` 或 `--extras all` 即可。
+
 ### 方式 2：`uv tool install`
 
 ```sh
 uv tool install git+https://github.com/vllbc/AgentReview.git
+# 按需安装 PDF/PPTX 与动态网页可选扩展：
+# uv tool install "agentreview-local[all] @ git+https://github.com/vllbc/AgentReview.git"
 agentreview install --target skill
-agentreview desktop   # 启动 macOS 菜单栏客户端（首次编译需 Xcode CLT）
+agentreview desktop   # 启动 macOS 菜单栏客户端（本地编译需要 Xcode 命令行工具）
 agentreview doctor    # 一键检查环境与权限
 ```
 
@@ -60,7 +68,7 @@ agentreview doctor    # 一键检查环境与权限
 帮我安装 https://github.com/vllbc/AgentReview ，按仓库根目录的 INSTALL.md 配置当前助手，并运行 agentreview doctor 验证。
 ```
 
-> **macOS-first 原生桌面客户端**（CLI 与 MCP 同时兼容 Linux）。在「系统设置 → 隐私与安全性」中为 `AgentReview` 开启 **录屏与系统录音** 与 **辅助功能** 权限（未授齐前主窗口顶部会自动提示一键跳转），随后在任意窗口按 **`⌥⇧A`** 即可批注。运行一次 `agentreview setup-signing`（或在设置页点 **开启持久化签名**）后，更新重编永不掉权限；若直接从 Releases 下载未公证 `.dmg` 遇到系统拦截，执行一次 `xattr -cr /Applications/AgentReview.app` 即可（更推荐上方 `install.sh` 一行安装）。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
+> **macOS-first 原生桌面客户端**（CLI 与 MCP 同时兼容 Linux）。首次截图或录屏时再开启屏幕录制。辅助功能仅用于元素吸附、网址读取等增强功能。源码安装可在授权前选择持久化签名，重启后再授权。若已开启却未生效，先重启，再到「通用设置」点对应权限旁的「修复」，按系统提示重新授权。遇到系统拦截时请使用可信源码在本机编译，保留 macOS 安全检查。可选增强依赖：`brew install ffmpeg`（`⌥⇧R` 选区录屏转 MP4 + 抽关键帧）、`brew install --cask libreoffice`（PPTX/DOCX 渲染）。
 
 ### 更新与一键干净卸载
 
@@ -88,23 +96,19 @@ uv run --frozen --no-dev agentreview desktop
 
 ## Mac 桌面全局批注
 
-在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、敏感密钥自动打码并直接发给正在工作的 AI 对话。
+在任意应用按 **⌥⇧A**（或点击悬浮条）即可完成截图标注、敏感密钥检测后一键打码并直接发给正在工作的 AI 对话。
 
 <p align="center">
-  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="760" alt="AgentReview macOS 桌面核心流程：按 ⌥⇧A 悬停吸附、画箭头、一键密钥打码并直达 Coding Agent"></a>
+  <img src="docs/compose.png" width="49%" alt="Mac 桌面批注弹窗：内置箭头、一键马赛克打码、<25ms 本地源码定位与省 Token 引擎">
+  <img src="docs/client.png" width="49%" alt="原生 Mac 客户端：真实 Agent 图标与实时终端 TUI 会话发现">
 </p>
 
-<p align="center">
-  <img src="docs/compose.png" width="49%" alt="Mac 桌面批注弹窗：内置箭头、步骤序号、文字标签与马赛克打码">
-  <img src="docs/client.png" width="49%" alt="原生 Mac 客户端：自动发现本机 Agent 与对话">
-</p>
-
-- **跨多屏精准选取 & `<25 ms` 本地像素→源码反查**：悬停自动识别网页与原生 App 控件（按 **Tab / ↑** 或滚轮扩选父容器，**Space** 选中整窗，拖拽自由框选）；触发前自动冻结下拉菜单与 Hover 状态，附带 **6× 像素放大镜、`#HEX` 取色器（按 C 复制）**、逻辑像素尺寸（`pt @2x`），并在批注窗内 `<25 ms` 实时反查本地项目代码位置（`⚡ path:line · 94%`）附带给 AI，替模型省去 3–5 轮盲目 `grep` 翻找。
-- **智能省 Token 引擎（视觉 Token 直降 60%–77%）**：按 Claude `28×28` Patch 与 OpenAI `512×512` Tile 网格自适应缩放 Retina 截图（设置页可选 `极致省流 756px` / `标准省流 1008px` / `原图无损`），自动剔除录屏冗余静帧、精简桌面回传 JSON，并在设置页实时累计已省 Token 数量（`⚡ 已省 X.XK Tokens`）。
+- **连续批注**。按 **⌥⇧A** 后悬停，蓝框显示将要截取的范围。单击选中，**Tab / ⇧Tab** 切换层级，拖拽可自由框选。滚轮和方向键留给阅读器，**⌘ + 单击** 可操作原页面。按 **F** 冻结再选取临时菜单，**Esc** 退出。文字和图形识别在 Mac 本机进行，扫描件、特殊画布或被遮挡的控件可能需要手动框选。
+- **智能省 Token 引擎（按模型和尺寸估算）**：按 Claude `28×28` Patch 与 OpenAI `512×512` Tile 网格自适应缩放 Retina 截图（设置页可选 `极致省流 756px` / `标准省流 1008px` / `原图无损`），自动剔除录屏冗余静帧、精简桌面回传 JSON，并在设置页实时累计已省 Token 数量（`⚡ 预计省 X.XK Tokens`）。
 - **改后 Before / After 视觉验收与像素 Diff 回归闭环**：AI 完成修改后（`review_desktop_done`），客户端自动提示一键验收——按原坐标重拍选区，在原生 **Before / After 拖动对比窗** 中滑动检查细节或切换 **像素 Diff 热图**（变更面积 % + 局部 SSIM），满意一键 **验收通过**，不满意点 **打回重修** 将差异图与原因直接退回原 Agent 对话自修复。
-- **专业标注、`⌘⇧C` 复制带标注图片 & 全链路密钥脱敏**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔**、**图内文字标签（`T`）** 与 **不可逆安全马赛克**（`⌘1`–`⌘7`）。随时点击工具栏 **复制带标注图片（`⌘⇧C`）** 直接粘进飞书/Slack/Cursor/ChatGPT；本地 Vision 自动扫描 API Key、JWT、数据库连接串与私钥并提供 **一键打码**，同时在 OCR 与 Markdown 文本层自动脱敏为 `[REDACTED]`。
+- **专业标注、`⌘⇧C` 复制带标注图片 & 常见密钥检测**：内置 **箭头**、**高亮框**、**步骤序号（`① ② ③`）**、**画笔**、**图内文字标签（`T`）** 与 **不可逆安全马赛克**（`⌘1`–`⌘7`）。随时点击工具栏 **复制带标注图片（`⌘⇧C`）** 直接粘进飞书/Slack/Cursor/ChatGPT；本地 Vision 自动扫描 API Key、JWT、数据库连接串与私钥并提供 **一键打码**，同时在 OCR 与 Markdown 文本层自动脱敏为 `[REDACTED]`。
 - **批注窗内 1 秒秒切会话 + 6 大主流终端 TUI 原会话直投 + 一键 MCP 接入**：自动发现本机 **T3 Code / Codex / Claude Code / Antigravity / Pi / Gemini / Cursor / Windsurf / OpenCode**；通过精确 `(进程 + 项目 cwd + TTY)` 匹配与两段式防吞回车提交，直接把批注送进 **Ghostty (1.3+) / tmux / WezTerm / Kitty / iTerm2 / Terminal.app** 中正在运行的 **Claude Code / Codex / OpenCode / Gemini / Pi** TUI 对话（无需新开窗口）。在批注窗右上角（`● T3 ⌄`）或菜单栏即可随时切接收者且不丢当前标注，支持 **常用会话星标置顶**、**Raycast 式全键盘流（`⌘F` / `↑`/`↓` / `↩` / `Esc`）**，以及设置页 **6 大主流助手一键 MCP 开关**。
-- **毫秒级原生性能（1–2 ms RPC）、历史重发与自动磁盘清理**：纯原生 Objective-C AppKit（~600 KB DMG），复用常驻热连接 RPC 与硬件 `ImageIO` 异步缩略图；历史页支持 **实时搜索、查看全部截图与录屏、一键重发给当前接收者、单条删除**，设置页可自定义 **自动清理过时记录周期**（`7/14/30/90 天 / 从不` + `agentreview prune`）、深浅双色自适应、中英双语、持久化本地签名与应用内自动更新。
+- **毫秒级原生性能（1–2 ms RPC）、历史重发与自动磁盘清理**：纯原生 Objective-C AppKit（~1 MB DMG），复用常驻热连接 RPC 与硬件 `ImageIO` 异步缩略图；历史页支持 **实时搜索、查看全部截图与录屏、核对目标后重发、单条删除**，设置页可自定义 **自动清理过时记录周期**（`7/14/30/90 天 / 从不` + `agentreview prune`）、深浅双色自适应、中英双语、持久化本地签名与应用内自动更新。
 - **选区录屏（⌥⇧R）与防丢队列**：录制红框 + 末尾 10 秒倒计时、录完弹窗内直接 **播放预览** 与 **1 秒切接收者**、自动转码 H.264 MP4 与均匀抽帧、`0600` 队列落盘重启不丢。
 
 **直接在当前对话接收批注**（macOS / Linux）。在已经打开的 Agent 对话中让它运行 `agentreview listen --name 我的项目 --wait 120`，或调用 `review_listen(name="我的项目")`。等待期间在 Mac 客户端左侧选择「我的项目」，点击「设为接收者」，再发送一批。工具会在原对话返回读取批注的指令。下一轮带回返回值里的 `receiver`（CLI 用 `--receiver`），就能复用同一接收者。一次等待接收一批，最长 300 秒。在线接收者仅在当前桌面进程中选定。超时后不会自动向其他会话转发。
@@ -113,15 +117,19 @@ uv run --frozen --no-dev agentreview desktop
 2. 在任意应用按 **⌥⇧A**（可自定义）点选元素或拖框，按 **⌥⇧R** 录制选区。可先标注重点或一键打码密钥，再直接发送、加入队列或点 **仅复制 MD**。
 3. 在所选对话或打开的终端中查看结果。首次截图需要屏幕录制权限，元素识别需要辅助功能权限。没有录屏权限时可用 **⇧⌃⌘4** 截图后选择 **从剪贴板批注**。
 
-## 文档审阅（PPTX / DOCX / PDF / HTML / 图片）
+## 统一交付物审阅（PPTX / DOCX / PDF / HTML / 图片 / 网页）
 
-<p align="center">
-  <a href="docs/agentreview.mp4"><img src="docs/preview.gif" width="720" alt="Select a bar on a PowerPoint slide and change its color"></a>
-</p>
+[观看 18 秒高清完整演示](docs/agentreview.mp4) · [示例文件](examples)
 
-[观看 20 秒有声演示](docs/agentreview.mp4) · [示例文件](examples)
+在 macOS 上，「用户主动反馈」与「Agent 交付审阅」（`review_present` / `review_open` / `review_web_open`）已统一为同一套悬浮条体验：
+- **默认原生软件打开交付物**：URL/HTML 用系统默认浏览器打开，PDF/图片用预览（Preview）打开，PPTX/DOCX 优先用本机 Keynote / PowerPoint / Pages / Word / LibreOffice 打开；未安装 Office/Keynote 时自动降级到系统 QuickLook 或本地网页预览。随时可通过 `viewer="web"` / `--viewer web` 显式切回网页阅读器（Linux 默认走网页阅读器）。
+- **悬浮条「审阅上下文模式」**：打开交付物的同时自动唤起悬浮条，展示当前交付物名称、版本号与自动绑定的来源 Agent 会话（保持会话隔离防误发），复用完全一致的 `⌥⇧A` 框选、`⌥⇧R` 录屏、队列发送与一键退出审阅态；未开启屏幕录制权限时不阻塞打开，并在悬浮条提供温和授权引导与一键「改用免权限网页预览」。
+- **后台 OCR → 文档结构反查**：审阅态批注自动附带交付物路径/URL、review ID 与版本号（严格遵守打码与精简隐私规则），并对 PPTX/DOCX/PDF 结合 OCR 与文档结构自动反查页码与关联元素（明确标注「精准匹配」或「推测定位」）。
+- **多轮修订与原生验收闭环**：Agent 提交新版本（`review_submit_revision`）后，悬浮条实时提示「已更新到 vN」，支持一键重新打开新版文件（绕开 Office 文件锁与缓存不刷新），并直接进入原生 Before/After 滑动对比验收与打回重修闭环。
 
-视频展示真实的 PowerPoint 选区和页面刷新。演示使用脚本按图形编号和索引修改副本，日常使用时由你的编程助手完成修改。
+> 仅在需要降级使用网页文档阅读器、Playwright 动态网页 DOM 叠加层或 PDF 文本提取时，才需按需安装可选 `[docs]` / `[web]` 扩展。
+
+复杂页面的原生选框、Word/PDF/PPTX/SVG 结构定位与离线复验方法见 [选择识别与复杂文档定位](docs/selection.zh-CN.md)。
 
 ### 试着改一根柱子的颜色
 
@@ -212,7 +220,11 @@ T3 Code 在原会话终端运行 `agentreview present 文件路径`，绑定后�
 
 ## 隐私与运行
 
-只在可信的个人电脑上打开可信文档。服务默认监听 `127.0.0.1:7823`，没有身份验证，本机进程可以访问审阅内容。请勿公开转发端口。审阅记录、录制和文件副本保存在 `~/.agentreview`，直至手动删除。自定义目录和端口时，各进程的 `AGENTREVIEW_HOME` 和 `AGENTREVIEW_PORT` 需保持一致。升级后请重启旧服务。
+服务监听 `127.0.0.1:7823`，请勿转发端口。升级后退出旧客户端并重启本地服务。首次使用网页时运行 `agentreview browser`，或用 `agentreview browser 审阅ID` 打开具体记录。一次性配对码两分钟失效，浏览器授权最长八小时，服务重启后失效。已配对窗口可访问本机审阅库，请使用可信的本机浏览器。原生管理接口另用用户目录下的凭据；同一系统账户内运行的软件仍可能读取凭据或文件。
+
+历史、录屏副本和截图默认保存在 `~/.agentreview`。默认按 30 天清理，启动或发送时触发，间隔至少 6 小时，跳过待验收和投递中的记录。手动清空会删除待验收记录。未发队列和可选的自动草稿另存于 `~/Library/Application Support/AgentReview`，不受历史保留期控制。自定义 `AGENTREVIEW_HOME` 后两者共用指定目录，各进程的目录和端口应一致。清理本地文件不会清除剪贴板、聊天记录或服务商的副本。
+
+**发送前建议先点「预览」。** 可关闭附加信息，仅复制带标注图片不会新建审阅。自动检测有漏报，录屏不做逐帧打码。遮挡后的新批注不保留未遮挡的验收底图。旧版本产生的文件不会自动重写，敏感记录请在历史中主动删除。[使用说明和升级注意事项](docs/upgrade.zh-CN.md)
 
 AgentReview 无需单独的模型密钥。编程助手可能将文档内容发送给模型服务商，浏览器也可能使用在线语音识别。处理敏感资料时请关闭语音解说。
 

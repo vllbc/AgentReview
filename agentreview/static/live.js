@@ -8,6 +8,8 @@
   root.innerHTML = `<style>
   * {box-sizing:border-box;font:13px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",system-ui,sans-serif;color:#111827}
   [hidden]{display:none!important}
+  button:focus-visible,textarea:focus-visible{outline:3px solid #60a5fa;outline-offset:2px}
+  @media (prefers-reduced-motion:reduce) { * {animation:none!important;transition:none!important} }
   #bar {position:fixed;bottom:18px;right:18px;max-width:95vw;pointer-events:auto;background:#18181b;border:1px solid rgba(255,255,255,0.14);box-shadow:0 12px 32px rgba(0,0,0,0.28),0 2px 6px rgba(0,0,0,0.16);border-radius:999px;padding:5px 7px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
   #bar button{cursor:pointer;background:transparent;border:none;border-radius:999px;padding:6px 11px;font-weight:600;font-size:12.5px;color:#e4e4e7;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   #bar button:hover{background:rgba(255,255,255,0.11);color:#ffffff}
@@ -33,8 +35,8 @@
   #save{background:#18181b;color:#ffffff}
   #save:hover{background:#27272a}
   </style><div id="shield" hidden></div><div id="rect" hidden><span id="tag"></span></div>
-  <div id="laser" hidden></div><div id="bar"><button id="move" title="移到另一侧">↔</button><span id="status">AgentReview</span><button id="pick" title="Alt + A">◎ 批注</button><button id="pause" title="冻结 CSS 动画与视频">⏸ 动画</button><button id="record">● 录制</button><button id="undo" hidden>撤回</button><button id="send" hidden>发送</button></div>
-  <form hidden><div class="fh">这里想怎么改？<span>⌘↵ 保存</span></div><textarea rows="3" maxlength="4000" placeholder="写下修改意见，支持直接描述效果…"></textarea><footer><button type="button" id="cancel">取消</button><button id="save">添加</button></footer></form>`;
+  <div id="laser" hidden></div><div id="bar"><button id="move" title="移到另一侧">↔</button><span id="status" role="status" aria-live="polite">AgentReview</span><button id="pick" title="Alt + A">◎ 批注</button><button id="full" title="包括屏幕外内容，请先检查隐私">整页</button><button id="pause" title="冻结 CSS 动画与视频">⏸ 动画</button><button id="record">● 录制</button><button id="undo" hidden>撤回</button><button id="send" hidden>发送</button></div>
+  <form hidden><div class="fh">这里想怎么改？<span>⌘↵ 保存</span></div><textarea aria-label="修改意见" rows="3" maxlength="4000" placeholder="写下修改意见，支持直接描述效果…"></textarea><footer><button type="button" id="cancel">取消</button><button id="save">添加</button></footer></form>`;
   const $ = (id) => root.getElementById(id);
   const form = root.querySelector("form"),
     input = root.querySelector("textarea"),
@@ -57,7 +59,7 @@
     messageUntil = Date.now() + 3500;
   };
   function enqueue(action, fields = {}) {
-    if (busy) return;
+    if (busy || latest.readonly) return;
     busy = true;
     pending = { action, ...fields };
   }
@@ -93,7 +95,18 @@
     true,
   );
   click("pick", () => mode(shield.hidden));
-  click("pause", () => {
+  click("full", () => {
+    if (recording || !confirm("将截取整个网页，包括屏幕外内容。请确认没有敏感信息。")) return;
+    mode(false);
+    selected = {box:[0,0,1,1], kind:"web_page", title:document.title.slice(0,120),
+      url:location.origin + location.pathname, viewport:[innerWidth, innerHeight]};
+    form.hidden = false;
+    form.style.left = "12px";
+    form.style.top = "12px";
+    input.focus({preventScroll:true});
+    enqueue("capture", {full:true});
+  });
+  function togglePause() {
     paused = !paused;
     let st = document.getElementById("ar-pause-anim");
     if (paused) {
@@ -138,7 +151,8 @@
       $("pause").textContent = "⏸ 动画";
       tell("已恢复页面动画");
     }
-  });
+  }
+  click("pause", togglePause);
   click("cancel", () => mode(false));
   click("undo", () => enqueue("undo"));
   click("record", () => {
@@ -177,24 +191,27 @@
       el
     );
   }
-  function selector(el) {
+  const privateArea = "[data-private],[data-agentreview-mask]";
+  const hiddenControls = "input,textarea,select,iframe,[contenteditable],[role=textbox],[role=combobox]," + privateArea;
+  function selector(el, structuralOnly = false) {
     const path = [];
     for (let e = el; e && path.length < 10; e = e.parentElement) {
-      if (e.id) {
-        path.unshift("#" + CSS.escape(e.id));
-        break;
-      }
-      const tid = e.getAttribute?.("data-testid") || e.getAttribute?.("data-test-id");
-      if (tid) {
-        path.unshift(`[data-testid="${CSS.escape(tid)}"]`);
-        break;
+      if (!structuralOnly) {
+        const attr = e.hasAttribute("data-testid") ? "data-testid" : "data-test-id";
+        const tid = e.getAttribute(attr);
+        const prefix = e.id ? "#" + CSS.escape(e.id) : tid ? `[${attr}="${CSS.escape(tid)}"]` : "";
+        if (prefix && document.querySelectorAll(prefix).length === 1) {
+          path.unshift(prefix);
+          break;
+        }
       }
       const i = e.parentElement
         ? Array.from(e.parentElement.children).indexOf(e) + 1
         : 1;
       path.unshift(e.localName + ":nth-child(" + i + ")");
     }
-    return path.join(" > ").slice(0, 800);
+    const value = path.join(" > ");
+    return value.length <= 800 && document.querySelectorAll(value).length === 1 ? value : "";
   }
   function reactComponentName(el) {
     try {
@@ -295,9 +312,15 @@
       h / innerHeight,
     ];
     const style = getComputedStyle(el);
-    const compName = drag ? "" : reactComponentName(el);
+    const privateNode = !drag && !!el.closest(privateArea);
+    const masked = !drag && (el.closest(hiddenControls) || el.querySelector(hiddenControls));
+    const compName = drag || masked ? "" : reactComponentName(el);
     const details = drag
       ? {}
+      : privateNode
+      ? {masked: true, text: ""}
+      : masked
+      ? {masked: true, tag: el.localName, selector: selector(el, true), text: "", rectPx: [Math.round(w), Math.round(h)]}
       : {
           selector: selector(el),
           tag: el.localName,
@@ -315,12 +338,7 @@
             ? { role: el.getAttribute("role").slice(0, 40) }
             : {}),
           ...(compName ? { component: compName } : {}),
-          text:
-            el.matches("input,textarea,select") ||
-            el.isContentEditable ||
-            el.querySelector("input,textarea,[contenteditable]")
-              ? ""
-              : (el.innerText || "").trim().slice(0, 180),
+          text: (el.innerText || "").trim().slice(0, 180),
           color: style.color,
           background: style.backgroundColor,
           fontSize: style.fontSize,
@@ -333,7 +351,7 @@
       box,
       kind: drag ? "web_region" : "web_element",
       ...details,
-      title: (document.title || "").slice(0, 120),
+      ...(!masked && !drag ? {title:(document.title || "").slice(0, 120)} : {}),
       url: location.origin + location.pathname,
       viewport: [innerWidth, innerHeight],
       scroll: [scrollX, scrollY],
@@ -362,9 +380,11 @@
   window.addEventListener(
     "keydown",
     (e) => {
-      if (!e.isTrusted) return;
-      if (e.composedPath().includes(host)) {
-        e.stopImmediatePropagation();
+      if (!e.isTrusted || latest.readonly) return;
+      const onToolbar = e.composedPath().includes(host);
+      if (onToolbar) e.stopImmediatePropagation();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (onToolbar) {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") form.requestSubmit();
       }
       if (
@@ -438,10 +458,18 @@
       if (done) {
         busy = false;
         if (done === "add") mode(false);
+        if (done === "capture" && selected) input.focus({preventScroll:true});
+      }
+      if (s.readonly) {
+        if (paused) togglePause();
+        mode(false);
+        for (const id of ["pick","full","record","pause","undo","send","laser"]) $(id).hidden = true;
+        $("status").textContent = "已转交 · 此页只读";
+        return;
       }
       recording = s.recording;
       if (!recording) $("laser").hidden = true;
-      $("pick").hidden = recording;
+      $("pick").hidden = $("full").hidden = recording;
       if ($("record").classList.contains("on") !== recording)
         $("record").textContent = recording ? "■ 停止" : "● 录制";
       $("record").classList.toggle("on", recording);

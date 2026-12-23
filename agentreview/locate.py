@@ -150,6 +150,101 @@ def _is_searchable_project(root: Path) -> bool:
     return True
 
 
+def project_root(project):
+    """Use only the project selected locally. Never infer a root from a page."""
+    if not isinstance(project,(str,Path)) or not project:
+        return None
+    try:
+        root=Path(project).expanduser().resolve(strict=True)
+        return root if root.is_dir() and _is_searchable_project(root) else None
+    except (OSError,RuntimeError,ValueError):
+        return None
+
+
+def _source_file(root: Path | None, reported: str) -> Path | None:
+    """Confine snippet and line reads to small, regular UI files inside this project."""
+    if not root or not reported or len(reported)>2048 or any(ord(c)<32 for c in reported):
+        return None
+    try:
+        raw=Path(reported)
+        path=raw if raw.is_absolute() else root/raw
+        relative=path.relative_to(root)
+        if path.suffix.lower() not in _UI_EXTS or any(
+                part.startswith(".") or part in _IGNORE_DIRS for part in relative.parts):
+            return None
+        if ".min." in path.name or path.resolve(strict=True)!=path or not path.is_file() or path.stat().st_size>524288:
+            return None
+        return path
+    except (ValueError,OSError,RuntimeError):
+        return None
+
+
+def component_location(frame,project=None):
+    """A matching file and line do not prove that a page points at the right component."""
+    name=" ".join(str(frame.get("name") or "").split())[:80]
+    result={"name":name,"source":"component"}
+    file=frame.get("file")
+    line=frame.get("line")
+    if not isinstance(file,str) or type(line) is not int or not 1<=line<=1_000_000:
+        return result
+    file=file.split("?",1)[0].split("#",1)[0].replace("\\","/")
+    if file.startswith("file:///"):
+        file=file[7:]
+    file = file.removeprefix("webpack:///")
+    file = file.removeprefix("./")
+    if (not file or len(file)>2048 or "://" in file or ".." in file.split("/") or
+        any(ord(c)<32 for c in file) or Path(file).suffix.lower() not in _UI_EXTS):
+        return result
+    column=frame.get("column")
+    column=column if type(column) is int and 1<=column<=100000 else 1
+    # For unverified hints, preserve only a recognizable source suffix.
+    parts=Path(file).parts
+    if not parts: return result
+    start=next((i for i,x in enumerate(parts) if x in ("src","app","pages","components","lib")),len(parts)-1)
+    result.update(file="/".join(parts[start:])[-240:],line=line,column=column,source="page")
+    root=project_root(project)
+    path=_source_file(root,file)
+    if path:
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for n,text in enumerate(stream,1):
+                    if n==line:
+                        # A JavaScript column is a UTF-16 code-unit offset.
+                        width=len(text.rstrip("\r\n").encode("utf-16-le"))//2
+                        if column<=width+1:
+                            result.update(file=str(path.relative_to(root)),source="project")
+                        break
+        except (OSError,UnicodeError):
+            pass
+    return result
+
+
+def checked_candidates(project, hints):
+    """Re-read candidate snippets locally. A restored queue may reference a stale project."""
+    root=project_root(project)
+    if not root or not isinstance(hints,list):
+        return []
+    output=[]
+    seen=set()
+    for hint in hints[:3]:
+        if not isinstance(hint,dict) or not isinstance(hint.get("path"),str):
+            continue
+        path=_source_file(root,hint["path"])
+        line=hint.get("line")
+        if not path or path in seen or type(line) is not int or line<1:
+            continue
+        snippet=_read_snippet(path,line)
+        if not snippet:
+            continue
+        score=hint.get("confidence",0)
+        output.append({"path":str(path.relative_to(root)),"line":line,"source":"candidate",
+                    "confidence":score if type(score) in (int,float) and 0<=score<=1 else 0,
+                    "reasons":[str(reason)[:60] for reason in (hint.get("reasons") or [])[:3]],
+                    "snippet":snippet[:600]})
+        seen.add(path)
+    return output
+
+
 def _extract_signals(
     *,
     url: str | None = None,
@@ -231,6 +326,7 @@ def _rg_search_multi(
         return out
     cmd = [
         rg,
+        "--no-config",
         "--json",
         "-F",
         "-n",
@@ -242,8 +338,10 @@ def _rg_search_multi(
         "5",
         "--no-messages",
     ]
+    for ext in sorted(_UI_EXTS):
+        cmd.extend(["-g",f"*{ext}"])
     for ign in sorted(_IGNORE_DIRS):
-        cmd.extend(["-g", f"!{ign}/**"])
+        cmd.extend(["-g", f"!**/{ign}/**"])
     cmd.extend(["-g", "!*.lock", "-g", "!package-lock.json", "-g", "!*.min.*"])
     for n in needles:
         cmd.extend(["-e", n])
@@ -276,7 +374,7 @@ def _py_search_literal(root: Path, needle: str, max_hits: int = 20) -> list[tupl
         dirnames[:] = [d for d in dirnames if d not in _IGNORE_DIRS and not d.startswith(".")]
         for fname in filenames:
             p = Path(dirpath) / fname
-            if p.suffix.lower() not in _UI_EXTS:
+            if fname.startswith(".") or p.suffix.lower() not in _UI_EXTS or p.is_symlink() or not p.is_file():
                 continue
             scanned += 1
             if scanned > 800:
@@ -299,7 +397,7 @@ def _read_snippet(path: Path, line: int, radius: int = 3) -> str:
         lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return ""
-    if not lines:
+    if not lines or line<1 or line>len(lines):
         return ""
     start = max(1, line - radius)
     end = min(len(lines), line + radius)
@@ -335,8 +433,8 @@ def locate_source(
     # Direct local document inside project
     if isinstance(document, str) and document.strip():
         with suppress(OSError, ValueError):
-            dp = Path(document).expanduser().resolve()
-            if dp.is_file() and dp.is_relative_to(root):
+            dp = _source_file(root,str(Path(document).expanduser()))
+            if dp:
                 rel = str(dp.relative_to(root))
                 candidates[str(dp)] = {
                     "abs_path": str(dp),
@@ -366,7 +464,9 @@ def locate_source(
         per_file: dict[str, int] = {}
         for abs_p, line_no in hits:
             with suppress(ValueError, OSError):
-                resolved_p = str(Path(abs_p).resolve())
+                trusted=_source_file(root,abs_p)
+                if not trusted: continue
+                resolved_p = str(trusted)
                 if resolved_p not in per_file:
                     per_file[resolved_p] = line_no
         # Penalize needles that appear in too many distinct files (low specificity)
@@ -434,6 +534,7 @@ def locate_source(
                 "abs_path": item["abs_path"],
                 "line": int(item["line"]),
                 "confidence": conf,
+                "source":"candidate",
                 "reasons": item["reasons"][:3],
                 "snippet": snippet,
             }

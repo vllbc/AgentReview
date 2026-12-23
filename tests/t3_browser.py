@@ -14,6 +14,7 @@ import httpx
 from playwright.sync_api import sync_playwright
 from pptx import Presentation
 from pptx.util import Inches
+from web_assertions import wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 AR = ROOT / ".venv/bin/agentreview"
@@ -57,21 +58,43 @@ else:sys.exit(1)
         for _ in range(80):
             try:
                 httpx.get(
-                    f"http://127.0.0.1:{port}/api/reviews", trust_env=False
+                    f"http://127.0.0.1:{port}/api/health", trust_env=False
                 ).raise_for_status()
                 break
             except httpx.ConnectError:
                 time.sleep(0.1)
-        result = cli("present", ROOT / "examples/demo-v1.pptx")
-        assert result["url"] == (tmp / "url").read_text()
+        result = cli("present", "--viewer", "web", ROOT / "examples/demo-v1.pptx")
+        assert (tmp / "url").read_text().startswith(result["url"] + "&pair=")
         with sync_playwright() as pl:
             b = pl.chromium.launch(channel="chrome")
-            p = b.new_page()
+            context=b.new_context()
+            p=context.new_page()
             p.set_default_timeout(9000)
-            p.goto(result["url"])
-            p.wait_for_function(
+            p.goto((tmp / "url").read_text())
+            wait_until(p,
                 "document.querySelector('#page-image').naturalWidth > 0"
             )
+            first_id=result["id"]
+            second=cli("present", "--viewer", "web",ROOT / "examples/demo-v1.pptx")
+            q=p.context.new_page()
+            q.set_default_timeout(9000)
+            q.goto((tmp/"url").read_text())
+            wait_until(q,"document.querySelector('#page-image').naturalWidth > 0")
+            assert first_id!=second["id"] and first_id in p.url and second["id"] in q.url
+            assert "pair=" not in q.url and "pair=" not in p.url
+            assert p.evaluate("document.cookie")==q.evaluate("document.cookie")==""
+            p.reload()
+            wait_until(p,"document.querySelector('#page-image').naturalWidth > 0")
+            assert first_id in p.locator("#page-image").get_attribute("src")
+            assert second["id"] in q.locator("#page-image").get_attribute("src")
+            assert len(cli("browser","--list")["sessions"])==2
+            q.click("#logout-btn")
+            q.wait_for_selector("main:has-text('连接本机 AgentReview')")
+            assert len(cli("browser","--list")["sessions"])==1
+            p.reload()
+            wait_until(p,"document.querySelector('#page-image').naturalWidth > 0")
+            assert first_id in p.locator("#page-image").get_attribute("src")
+            q.close()
             box = p.locator("#page-overlay").bounding_box()
             p.mouse.move(
                 box["x"] + 0.22 * box["width"], box["y"] + 0.34 * box["height"]
@@ -101,6 +124,16 @@ else:sys.exit(1)
                 m.get("fill_rgb") == "1C7163"
                 for m in state["comments"][0].get("matched_elements", [])
             ), state["comments"][0]
+            job = [result["id"],state["batch"]]
+            ticket = cli("claim",*job,"--worker","测试处理者")["ticket"]
+            comment_id = state["comments"][0]["id"]
+            cli("progress",*job,comment_id,"question","--message","增加多少？","--ticket",ticket)
+            p.wait_for_selector('.comment-thread:has-text("增加多少？")')
+            p.fill(".answer-form textarea", "增加 0.8 英寸")
+            p.click(".answer-form button")
+            p.wait_for_selector(".answer-form",state="detached")
+            assert cli("feedback",result["id"])["comments"][0]["replies"] == ["增加 0.8 英寸"]
+            cli("progress",*job,comment_id,"ready","--ticket",ticket)
             original = Path(state["editable_path"])
             deck = Presentation(original)
             bar = deck.slides[0].shapes[5]
@@ -115,9 +148,9 @@ else:sys.exit(1)
                 "1",
                 revised,
                 "--batch",
-                state["batch"],
+                state["batch"],"--ticket",ticket,
             )
-            p.wait_for_function(
+            wait_until(p,
                 "document.querySelector('#page-image').src.includes('/pages/2/')"
             )
             assert p.locator("#comments-panel").is_hidden()
@@ -127,6 +160,14 @@ else:sys.exit(1)
             assert (
                 original.read_bytes() == (ROOT / "examples/demo-v1.pptx").read_bytes()
             )
+            entries=cli("browser","--list")["sessions"]
+            assert len(entries)==1 and entries[0]["scope"]==first_id
+            assert cli("browser","--revoke",entries[0]["id"])["revoked"]==1
+            p.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            p.wait_for_selector("main:has-text('连接本机 AgentReview')")
+            assert first_id in p.locator("main code").inner_text()
+            assert cli("browser","--revoke-all")["revoked"]==0
+            assert "pair=" not in p.url
             b.close()
             print("T3 bridge browser flow OK")
     finally:

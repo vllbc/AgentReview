@@ -12,11 +12,12 @@ from pathlib import Path
 import httpx
 from PIL import Image
 from playwright.sync_api import sync_playwright
+from web_assertions import wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def wide(browser, base):
+def wide(browser, base, native, code):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = []
     console_errors = []
@@ -26,7 +27,7 @@ def wide(browser, base):
         lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
     )
     page.set_default_timeout(12000)
-    page.goto(base)
+    page.goto(base + "/#pair=" + code)
     page.wait_for_selector("#empty-guide")
     assert page.locator("#file-input").count() == 0
     assert page.locator("#upload-dropzone").count() == 0
@@ -41,12 +42,10 @@ def wide(browser, base):
     page.wait_for_selector("#agent-modal[hidden]", state="attached")
     with open(ROOT / "examples/demo-v1.pptx", "rb") as f:
         created = (
-            httpx.post(
+            native.post(
                 base + "/api/reviews",
-                headers={"X-Review": "1"},
                 data={"managed": "true"},
                 files={"file": ("demo-v1.pptx", f)},
-                trust_env=False,
                 timeout=30,
             )
             .raise_for_status()
@@ -54,7 +53,7 @@ def wide(browser, base):
         )
     rid = created["id"]
     page.goto(base + "/#" + rid)
-    page.wait_for_function(
+    wait_until(page,
         "location.hash.length>3&&document.querySelector('#page-image').naturalWidth>100"
     )
     # 0 notes: full-width document canvas, no version switcher, compare bar, or mode switch
@@ -68,14 +67,16 @@ def wide(browser, base):
     url = base + "/api/reviews/" + rid
 
     def state():
-        return httpx.get(url, trust_env=False).raise_for_status().json()
+        return (
+            native.get(url).raise_for_status().json()
+        )
 
     page.click("#next-page-btn")
-    page.wait_for_function("document.querySelector('#page-image').src.endsWith('/2')")
+    wait_until(page,"document.querySelector('#page-image').src.endsWith('/2')")
     page.click("#prev-page-btn")
     page.click("#zoom-in-btn")
     page.click("#zoom-reset-btn")
-    page.wait_for_function("document.querySelector('#page-image').src.endsWith('/1')")
+    wait_until(page,"document.querySelector('#page-image').src.endsWith('/1')")
     page.wait_for_timeout(200)
     box = page.locator("#page-overlay").bounding_box()
 
@@ -101,7 +102,7 @@ def wide(browser, base):
     page.click("#comment-save-btn")
     page.wait_for_selector('#comments-list:has-text("临时批注")')
     page.locator(".comment-delete-btn").last.click()
-    page.wait_for_function(
+    wait_until(page,
         '!document.querySelector("#comments-list").textContent.includes("临时批注")'
     )
 
@@ -137,10 +138,14 @@ def wide(browser, base):
 
     # Submit batch -> verify feedback includes matched_elements & recording
     page.click("#submit-batch-btn")
-    page.wait_for_function(
+    wait_until(page,
         "document.querySelector('#app').dataset.reviewStatus==='submitted'"
     )
-    fb = httpx.get(url + "/feedback", trust_env=False).raise_for_status().json()
+    fb = (
+        native.get(url + "/feedback")
+        .raise_for_status()
+        .json()
+    )
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
     page.click("#submit-batch-btn")
     copied = page.evaluate("navigator.clipboard.readText()")
@@ -151,15 +156,13 @@ def wide(browser, base):
 
     # Push revision v2 -> auto-refreshes cleanly to v2 with fresh empty rail
     with open(ROOT / "examples/demo-v2.pptx", "rb") as f:
-        httpx.post(
+        native.post(
             url + "/revision",
             data={"version": "1", "batch": fb["batch"]},
-            headers={"X-Review": "1"},
             files={"file": ("deck.pptx", f)},
-            trust_env=False,
             timeout=30,
         ).raise_for_status()
-    page.wait_for_function(
+    wait_until(page,
         "document.querySelector('#page-image').src.includes('/pages/2/')"
     )
     assert page.locator("#comments-panel").is_hidden()
@@ -167,18 +170,16 @@ def wide(browser, base):
     # Verify HTML report hover-to-pick element + click snap + custom drag both work smoothly
     with open(ROOT / "examples/sample-report.html", "rb") as f:
         html_created = (
-            httpx.post(
+            native.post(
                 base + "/api/reviews",
-                headers={"X-Review": "1"},
                 files={"file": ("sample-report.html", f, "text/html")},
-                trust_env=False,
                 timeout=30,
             )
             .raise_for_status()
             .json()
         )
     page.goto(base + "/#" + html_created["id"])
-    page.wait_for_function("document.querySelector('#page-image').naturalHeight > 1400")
+    wait_until(page,"document.querySelector('#page-image').naturalHeight > 1400")
     page.wait_for_timeout(300)
     hbox = page.locator("#page-overlay").bounding_box()
     # Hover over #report-title (near top-left of container)
@@ -209,18 +210,16 @@ def wide(browser, base):
     long_buf = io.BytesIO()
     Image.new("RGB", (900, 3200), "#ffffff").save(long_buf, "PNG")
     long_created = (
-        httpx.post(
+        native.post(
             base + "/api/reviews",
-            headers={"X-Review": "1"},
             files={"file": ("long.png", long_buf.getvalue(), "image/png")},
-            trust_env=False,
             timeout=30,
         )
         .raise_for_status()
         .json()
     )
     page.goto(base + "/#" + long_created["id"])
-    page.wait_for_function(
+    wait_until(page,
         "document.querySelector('#page-image').naturalHeight === 3200"
     )
     page.wait_for_selector("#stage-row.is-long-page")
@@ -240,15 +239,10 @@ def main():
             [
                 sys.executable,
                 "-m",
-                "uvicorn",
-                "agentreview.server:app",
-                "--port",
-                str(port),
-                "--log-level",
-                "error",
+                "agentreview.cli", "serve",
             ],
             cwd=ROOT,
-            env=dict(os.environ, AGENTREVIEW_HOME=tmp),
+            env=dict(os.environ, AGENTREVIEW_HOME=tmp,AGENTREVIEW_PORT=str(port)),
         )
         try:
             for _ in range(80):
@@ -259,7 +253,11 @@ def main():
                     time.sleep(0.1)
             with sync_playwright() as p:
                 browser = p.chromium.launch(channel="chrome")
-                wide(browser, base)
+                from agentreview import access
+
+                os.environ["AGENTREVIEW_HOME"] = tmp
+                with access.client(port) as native:
+                    wide(browser, base, native, access.issue_pairing())
                 browser.close()
         finally:
             server.terminate()

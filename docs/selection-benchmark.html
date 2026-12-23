@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AgentReview selection benchmark</title>
+<style>
+:root{--background:#fff;--foreground:#172033;--muted:#667085;--card:#f7f9fc;--border:#dbe3ef;--primary:#2864e8;--chart-2:#18a889;--radius:14px;--font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body{font-family:var(--font-sans);color:var(--foreground);margin:0;padding:20px;max-width:760px}h1{font-size:22px;margin:0 0 5px}.sub{color:var(--muted);margin-bottom:18px}.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin:12px 0}.row{display:grid;grid-template-columns:120px 1fr 90px;gap:12px;align-items:center;margin:12px 0}.bar{height:18px;background:var(--border);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;background:var(--primary);border-radius:9px}.bar.green i{background:var(--chart-2)}small{color:var(--muted)}
+</style>
+<h1>复杂页面选框识别</h1>
+<div class="sub">本机 Apple arm64 · 真实窗口截图回放，首选框 IoU ≥ 0.5</div>
+<div class="card">
+  <div class="row"><b>原首选框</b><div class="bar"><i style="width:86.5%"></i></div><b>212 / 245</b></div>
+  <div class="row"><b>当前首选框</b><div class="bar green"><i style="width:100%"></i></div><b>245 / 245</b></div>
+  <div class="row"><b>空白未误选</b><div class="bar green"><i style="width:100%"></i></div><b>25 / 25</b></div>
+</div>
+<div class="card">另测固定渲染与合成页面，首选命中 472 / 473，外层目标 128 / 128，空白误选 2 / 276。独立控件与文字样本命中 96 / 96。<p>以上只测选框算法，不含系统截图和辅助功能响应，不能推断所有应用的实际命中率。</p></div>

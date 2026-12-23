@@ -1,6 +1,9 @@
+import hashlib
 import io
 import json
 import os
+import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -12,17 +15,51 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agents, structure, updater
+from . import (
+    access,
+    agents,
+    artifacts,
+    browser_sessions,
+    deliverable,
+    messages,
+    privacy,
+    structure,
+    updater,
+    work,
+)
 from .render import compare, coords, png, render_document
 
+
+class _ReviewRoute(APIRoute):
+    """Use the same reduced JSON view for paired reads and write responses."""
+    def get_route_handler(self):
+        handle=super().get_route_handler()
+        async def handler(request):
+            response=await handle(request)
+            if (getattr(request.state,"paired_review",False)
+                    and response.media_type=="application/json"):
+                data=privacy.browser_view(json.loads(response.body),prefix=request.state.browser_prefix)
+                headers={k:v for k,v in response.headers.items()
+                      if k.lower() not in ("content-length","content-type")}
+                return JSONResponse(data,status_code=response.status_code,headers=headers,
+                                    background=response.background)
+            return response
+        return handler
+
+
+# Freeze the loaded code version. A running process can outlive a package update.
+_SERVER_VERSION = updater.current_version()
+_SERVICE_INSTANCE = secrets.token_hex(16)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.router.route_class=_ReviewRoute
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )
@@ -40,7 +77,22 @@ FAVICON_SVG = (
 
 @app.get("/api/health")
 def health():
-    return {"agentreview": 4, "rpc": 1, "version": updater.current_version()}
+    access.token()
+    return {"agentreview": 4, "rpc": access.RPC_VERSION, "version": _SERVER_VERSION,
+            "instance": _SERVICE_INSTANCE}
+
+
+@app.post("/api/client/stop")
+async def stop_local_service(request:Request,data:dict):
+    """Gracefully stop this exact private service after draining in-flight requests."""
+    service=getattr(app.state,"service",None)
+    path=getattr(app.state,"private_transport",None)
+    if not service or not path or request.scope.get("server")!=(path,None):
+        raise HTTPException(403,"只能由同一安装的本地客户端停止服务")
+    if data.get("instance")!=_SERVICE_INSTANCE:
+        raise HTTPException(409,"服务已重启，无需再停止")
+    service.should_exit=True
+    return Response(status_code=204)
 
 
 @app.get("/favicon.ico")
@@ -52,18 +104,91 @@ def favicon():
     )
 
 
+_BROWSER_ROUTE=re.compile(r"/api/view/([a-f0-9]{32})(/.*)")
+
+
+@app.post("/api/pair")
+async def pair(request: Request, data: dict):
+    scope = access.consume(str(data.get("code", "")))
+    if not scope:
+        raise HTTPException(403, "请重新运行 agentreview browser")
+    channel,secret=browser_sessions.create(scope,request.headers.get("user-agent",""))
+    response = Response(status_code=204,headers={"X-AgentReview-Channel":channel})
+    response.set_cookie(
+        "ar_session",secret,httponly=True,samesite="strict",path="/api/view/"+channel,
+        max_age=browser_sessions.LIFETIME
+    )
+    return response
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    channel=getattr(request.state,"browser_channel",None)
+    if not channel:
+        raise HTTPException(403,"请选择浏览器连接")
+    browser_sessions.revoke(channel)
+    response = Response(status_code=204)
+    response.delete_cookie("ar_session", path="/api/view/"+channel)
+    return response
+
+
+@app.get("/api/session")
+async def session_scope(request: Request):
+    return {"review_id": getattr(request.state, "review_id", None)}
+
+
 @app.middleware("http")
 async def local(request, call_next):
-    if request.method not in ("GET", "HEAD"):
-        origin = request.headers.get("origin")
-        host = request.headers.get("host")
-        if request.headers.get("x-review") != "1" or (
-            origin and (not host or origin != "http://" + host)
-        ):
+    path=request.url.path
+    if path.startswith("/api/"):
+        origin=request.headers.get("origin")
+        host=request.headers.get("host")
+        if ((origin and (not host or origin!="http://"+host)) or
+            request.headers.get("sec-fetch-site") in ("cross-site","same-site") or
+            (request.method not in ("GET","HEAD") and request.headers.get("x-review")!="1")):
+            return Response(status_code=403)
+    if path.startswith("/api/") and path not in ("/api/health","/api/pair"):
+        key=request.headers.get("x-agentreview-key","")
+        transport=getattr(app.state,"private_transport",None)
+        private=not transport or request.scope.get("server")== (transport,None)
+        native=bool(key) and private and not origin and secrets.compare_digest(key.encode(),access.token().encode())
+        match=_BROWSER_ROUTE.fullmatch(path)
+        if match:
+            channel,suffix=match.groups()
+            scope=browser_sessions.scope(channel,request.cookies.get("ar_session"))
+            if not scope:
+                return Response(status_code=403)
+            # Authorize the canonical path before dispatching it to a route.
+            path="/api"+suffix
+            review_route=path==R or path.startswith(R+"/")
+            if path not in ("/api/session","/api/logout"):
+                if not review_route and not (scope=="*" and path in (
+                        "/api/agent","/api/agent/pick-folder","/api/web/open")):
+                    return Response(status_code=403)
+                if scope!="*":
+                    prefix=f"{R}/{scope}"
+                    if not ((path==R and request.method=="GET") or path==prefix or path.startswith(prefix+"/")):
+                        return Response(status_code=403)
+            request.state.paired_review=review_route
+            request.state.browser_channel=channel
+            request.state.browser_prefix="/api/view/"+channel
+            if scope!="*":
+                request.state.review_id=scope
+            request.scope["path"]=path
+            request.scope["raw_path"]=path.encode("utf-8")
+        elif not native:
             return Response(status_code=403)
     response = await call_next(request)
-    if "Cache-Control" not in response.headers:
+    if path.startswith("/api/") or "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:"
+    )
+    response.headers["Cross-Origin-Resource-Policy"]="same-origin"
+    response.headers["Cross-Origin-Opener-Policy"]="same-origin"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
@@ -73,9 +198,11 @@ _INIT_DBS: set[str] = set()
 
 @contextmanager
 def db(write=False):
-    folder = Path(os.environ.get("AGENTREVIEW_HOME", Path.home() / ".agentreview"))
+    folder = agents.home()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db_file = (folder / "review.db").resolve()
+    db_file = folder / "review.db"
+    if db_file.is_symlink():
+        raise ValueError("数据库不能使用符号链接")
     key = str(db_file)
     need_init = key not in _INIT_DBS or not db_file.exists()
     con = sqlite3.connect(db_file, timeout=100)
@@ -96,6 +223,7 @@ def db(write=False):
                 con.execute(
                     "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
                 )
+                con.execute("CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY,ticket TEXT NOT NULL)")
             _INIT_DBS.add(key)
         with suppress(sqlite3.Error):
             con.execute("PRAGMA synchronous=NORMAL")
@@ -119,6 +247,8 @@ def get(con, rid, version=None):
     if s.get("delivery") == "sending" and time.time() - s.get("sending_at", 0) > 90:
         s["delivery"] = "uncertain"
         s.pop("sending_at", None)
+    if version is not None and s.get("status")=="transferred":
+        raise HTTPException(409,"已转交的历史记录为只读，请查看新批次")
     if version is not None and version != s["version"]:
         raise HTTPException(409, "版本已更新，请刷新")
     return s
@@ -163,21 +293,25 @@ def page_elements(con, rid, v, p):
             return []
     # Lazy backfill for pre-existing artifacts (e.g. uploaded before structures table existed)
     with suppress(OSError, ValueError, KeyError, TypeError):
-        db_path = Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
-        art_dir = db_path / "artifacts" / rid
+        art_dir = artifacts.folder(rid)
         matches = sorted(art_dir.glob(f"v{v}.*")) if art_dir.exists() else []
         for candidate in matches:
-            if candidate.suffix.lower() == ".pptx":
+            if candidate.suffix.lower() == ".pptx" and artifacts.trusted_file(rid,candidate):
                 pages = structure.extract_pptx(candidate.read_bytes())
                 return pages.get(p, [])
     return []
 
 
 def recompute_status(s):
-    statuses = {c["status"] for c in s["comments"]} | {
-        r["status"] for r in s.get("recordings", [])
-    }
-    if not statuses:
+    # A returned item belongs to a later review. Keep its original discussion
+    # available without keeping a claimable task alive in the old batch.
+    if s.get("status")=="transferred":
+        return
+    items=s["comments"]+s.get("recordings",[])
+    statuses = {c["status"] for c in items if not c.get("follow_up")}
+    if items and not statuses:
+        s["status"]="returned"
+    elif not statuses:
         s["status"] = "review" if s["version"] > 1 else "draft"
     elif statuses == {"accepted"}:
         s["status"] = "approved"
@@ -188,17 +322,22 @@ def recompute_status(s):
     else:
         s["status"] = "review"
     if "submitted" not in statuses:
-        s.pop("batch", None)
+        archived=s.pop("batch", None)
+        if archived:
+            s.setdefault("receipt",archived)
         s.pop("delivery", None)
         s.pop("sending_at", None)
 
 
 @app.get(R)
-def listing(all: bool = False):
+def listing(request: Request, all: bool = False):
+    scope = getattr(request.state, "review_id", None)
     with db() as con:
         items = []
         for row in con.execute("SELECT data FROM reviews ORDER BY rowid DESC"):
             s = json.loads(row[0])
+            if scope and scope != s["id"]:
+                continue
             if not all and (s.get("web") or s.get("desktop")):
                 continue
             item = {k: s[k] for k in ("id", "name", "version")}
@@ -297,7 +436,10 @@ def open_web_review(req: WebOpenRequest):
 @app.get(S)
 def review(rid: str):
     with db() as con:
-        return get(con, rid)
+        s=get(con,rid)
+        if "lease" in s and not work.current(s):
+            s=work.expire(rid)
+        return s
 
 
 @app.get(S + "/pages/{v}/{p}")
@@ -306,7 +448,7 @@ def page(rid: str, v: int, p: int):
         return Response(
             image(con, rid, v, p),
             media_type="image/png",
-            headers={"Cache-Control": "private, max-age=3600, immutable"},
+            headers={"Cache-Control": "no-store"},
         )
 
 
@@ -318,11 +460,13 @@ def elements(rid: str, v: int, p: int):
     return Response(
         json.dumps(items, ensure_ascii=False),
         media_type="application/json",
-        headers={"Cache-Control": "private, max-age=3600, immutable"},
+        headers={"Cache-Control": "no-store"},
     )
 
 
-def _check_revision(s, batch):
+def _check_revision(con, s, batch, ticket=None):
+    if s.get("status")=="transferred":
+        raise HTTPException(409,"已转交的历史记录为只读，请查看新批次")
     if s.get("desktop"):
         raise HTTPException(409, "桌面批注请使用 desktop-done")
     if s.get("web"):
@@ -334,10 +478,25 @@ def _check_revision(s, batch):
     )
     if batch and not pending:
         raise HTTPException(409, "本批次已无待修改的批注，请重新确认")
+    if batch:
+        try:
+            work.check(con,s,batch,ticket,finishing=True)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
     return pending
 
 
-def add(file, rid=None, version=None, batch=None, managed=False, target=None):
+def add(
+    file,
+    rid=None,
+    version=None,
+    batch=None,
+    managed=False,
+    target=None,
+    ticket=None,
+    source_path=None,
+    allow_native_fallback=False,
+):
     data = file.file.read(50 * 1024 * 1024 + 1)
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(413, "文件上限 50 MB")
@@ -346,20 +505,30 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
     # Validate before rendering so bad revisions fail fast without invoking LibreOffice.
     if rid:
         with db() as con:
-            _check_revision(get(con, rid, version), batch)
+            _check_revision(con,get(con, rid, version), batch,ticket)
 
     # Render outside the SQLite write lock so concurrent desktop/web requests never stall.
+    native_only = False
     try:
         rendered_pages, structs = render_document(name, data)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        if not allow_native_fallback:
+            raise HTTPException(422, str(exc)) from exc
+        rendered_pages = []
+        structs = structure.extract_document_structure_light(name, data)
+        native_only = True
     except Exception as exc:
-        raise HTTPException(
-            422, "无法渲染，请检查文件格式、加密或 LibreOffice"
-        ) from exc
+        if not allow_native_fallback:
+            raise HTTPException(
+                422, "无法渲染，请检查文件格式、加密或 LibreOffice"
+            ) from exc
+        rendered_pages = []
+        structs = structure.extract_document_structure_light(name, data)
+        native_only = True
 
     encoded_pages = [png(im) for im in rendered_pages]
 
+    original = None
     with db(True) as con:
         s = (
             get(con, rid, version)
@@ -373,7 +542,7 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
                 "status": "draft",
             }
         )
-        pending = _check_revision(s, batch)
+        pending = _check_revision(con,s, batch,ticket)
         v = s["version"] + 1
         old = s["versions"][-1]["pages"] if rid else 0
         changes = []
@@ -389,6 +558,7 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
                     c["box"]
                     for c in s["comments"]
                     if c["page"] == n
+                    and not c.get("desktop_capture")
                     and (
                         c["status"] == "submitted"
                         if pending
@@ -403,30 +573,41 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
                 "INSERT OR REPLACE INTO structures VALUES(?,?,?,?)",
                 (s["id"], v, n, json.dumps(structs.get(n, []), ensure_ascii=False)),
             )
+        if native_only and structs:
+            for page_num, elems in sorted(structs.items()):
+                con.execute(
+                    "INSERT OR REPLACE INTO structures VALUES(?,?,?,?)",
+                    (s["id"], v, int(page_num), json.dumps(elems, ensure_ascii=False)),
+                )
         for p in range(n + 1, old + 1):
             changes.append({"page": p, "box": [0, 0, 1, 1], "unexpected": True})
-        s["versions"].append(
-            {"version": v, "name": name, "pages": n, "changes": changes}
-        )
+        ver_meta = {"version": v, "name": name, "pages": n, "changes": changes}
+        if source_path:
+            ver_meta["source_path"] = str(source_path)
+        if native_only:
+            ver_meta["native_only"] = True
+        s["versions"].append(ver_meta)
         s["version"] = v
+        if native_only:
+            s["native_only"] = True
+        else:
+            s.pop("native_only", None)
         if managed:
             s["managed"] = True
         if target:
             s.update(linked=True, agent=agents.label(target))
         if managed or s.get("linked") or s.get("managed"):
             rid_key = s["id"]
+            if rid and batch:
+                work.close(con,s,"revision")
+                s["completed"]=batch
             s.pop("batch", None)
             s.pop("delivery", None)
             s.pop("sending_at", None)
             # Keep an editable copy for the agent, including revisions uploaded via UI.
-            folder = (
-                Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
-                / "artifacts"
-                / rid_key
-            )
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            folder = artifacts.folder(rid_key)
             original = folder / (f"v{v}" + Path(name).suffix.lower())
-            original.write_bytes(data)
+            artifacts.write(original, data)
             if managed or target:
                 con.execute(
                     "INSERT INTO bindings VALUES(?,?,?,?)",
@@ -436,24 +617,57 @@ def add(file, rid=None, version=None, batch=None, managed=False, target=None):
                 con.execute(
                     "UPDATE bindings SET v=?,path=? WHERE id=?", (v, str(original), rid)
                 )
+        prev_deliv = s.get("deliverable") if isinstance(s.get("deliverable"), dict) else {}
+        s["deliverable"] = {
+            **prev_deliv,
+            "kind": "file",
+            "name": name,
+            "version": v,
+            "path": str(source_path) if source_path else (str(original) if original else prev_deliv.get("path", "")),
+            "snapshot_path": str(original) if original else prev_deliv.get("snapshot_path", ""),
+        }
         if rid:
             s["status"] = "review"
             for c in s["comments"]:
                 if c["status"] == "open" and pending:
                     s["status"] = "draft"
-                elif c["status"] != "accepted":
+                elif c["status"] != "accepted" and not c.get("follow_up"):
                     c["status"] = "review"
             for r in s.get("recordings", []):
                 if r["status"] == "open" and pending:
                     s["status"] = "draft"
-                elif r["status"] != "accepted":
+                elif r["status"] != "accepted" and not r.get("follow_up"):
                     r["status"] = "review"
-        return save(con, s)
+            has_verify_anchor = any(
+                c["status"] == "review"
+                and not c.get("follow_up")
+                and isinstance((c.get("desktop_capture") or {}).get("screen_rect"), list)
+                for c in s["comments"]
+            )
+            if has_verify_anchor:
+                s["pending_verify"] = True
+                s["completed_at"] = time.time()
+            from . import verify as verify_mod
+
+            verify_mod.auto_verify_document_revision(con, s)
+        saved = save(con, s)
+    if rid:
+        deliverable.notify_revision(
+            saved,
+            deliverable_path=str(source_path) if source_path else None,
+            snapshot_path=str(original) if original else None,
+            kind="revision",
+        )
+    return saved
 
 
 @app.post(R)
 def create(
-    file: UploadFile, managed: bool = Form(False), use_default: bool = Form(False)
+    file: UploadFile,
+    managed: bool = Form(False),
+    use_default: bool = Form(False),
+    source_path: str | None = Form(None),
+    allow_native_fallback: bool = Form(False),
 ):
     target = None
     if use_default:
@@ -463,14 +677,34 @@ def create(
                 target = agents.resolve(cfg=cfg)
         except (ValueError, OSError) as e:
             raise HTTPException(409, str(e)) from e
-    return add(file, managed=managed and not target, target=target)
+    return add(
+        file,
+        managed=managed and not target,
+        target=target,
+        source_path=source_path,
+        allow_native_fallback=allow_native_fallback,
+    )
 
 
 @app.post(S + "/revision")
 def revision(
-    rid: str, file: UploadFile, version: int = Form(...), batch: str | None = Form(None)
+    rid: str,
+    file: UploadFile,
+    version: int = Form(...),
+    batch: str | None = Form(None),
+    ticket: str | None = Form(None),
+    source_path: str | None = Form(None),
+    allow_native_fallback: bool = Form(False),
 ):
-    return add(file, rid, version, batch)
+    return add(
+        file,
+        rid,
+        version,
+        batch,
+        ticket=ticket,
+        source_path=source_path,
+        allow_native_fallback=allow_native_fallback,
+    )
 
 
 class Version(BaseModel):
@@ -501,7 +735,7 @@ def annotate(rid: str, note: Note):
         ):
             raise HTTPException(422, "请选择页内区域并填写批注")
         s["comments"].append(
-            dict(**note.model_dump(), id=uuid.uuid4().hex, status="open", replies=[])
+            dict(**privacy.clean(note.model_dump()), id=uuid.uuid4().hex, status="open", replies=[],created=time.time())
         )
         s["status"] = "draft"
         return save(con, s)
@@ -512,11 +746,29 @@ def decide(rid: str, cid: str, d: Decision):
     with db(True) as con:
         s = get(con, rid, d.version)
         c = comment(s, cid)
+        if work.rejecting(s) or c.get("follow_up"):
+            raise HTTPException(409,"本条已打回，请刷新")
+        if s.get("tracked_batch") and c.get("status")=="submitted":
+            raise HTTPException(409,"该批次正在处理，请在收到修订后验收")
+        work.event(s,"accepted" if d.status=="accepted" else "reopened",item=c,actor="用户",text=d.reply.strip())
         if d.reply.strip():
-            c["replies"].append(d.reply.strip())
+            c["replies"].append(messages.redact_secrets(d.reply.strip()))
         c["status"] = d.status
         recompute_status(s)
         return save(con, s)
+
+
+class Answer(BaseModel):
+    message: str = Field(min_length=1,max_length=2000)
+    expected: int | None = None
+
+
+@app.post(S + "/answers/{cid}")
+def answer_question(rid: str,cid: str,payload: Answer):
+    try:
+        return work.answer(rid,cid,payload.message,payload.expected)
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
 
 
 @app.delete(S + "/comments/{cid}")
@@ -546,25 +798,21 @@ def add_recording(
     if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
         raise HTTPException(413, "录制文件为空或超过 50 MB 上限")
     mime = (file.content_type or "video/webm").split(";")[0].strip()
+    if mime not in ("video/mp4", "video/webm", "video/quicktime"):
+        raise HTTPException(415, "仅支持 MP4、WebM 和 MOV")
     ext = ".mp4" if "mp4" in mime else (".mov" if "quicktime" in mime else ".webm")
     with db(True) as con:
         s = get(con, rid, version)
         rec_id = uuid.uuid4().hex
-        rec_dir = (
-            Path(con.execute("PRAGMA database_list").fetchone()[2]).parent
-            / "artifacts"
-            / rid
-            / "recordings"
-        )
-        rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rec_dir = artifacts.folder(rid, "recordings")
         video_path = rec_dir / f"{rec_id}{ext}"
-        video_path.write_bytes(video_bytes)
+        artifacts.write(video_path,video_bytes)
         kf_paths = []
         for idx, kf in enumerate(keyframes[:8]):
             kb = kf.file.read(8 * 1024 * 1024 + 1)
             if kb and len(kb) <= 8 * 1024 * 1024:
                 kf_path = rec_dir / f"{rec_id}-kf-{idx}.png"
-                kf_path.write_bytes(kb)
+                artifacts.write(kf_path,kb)
                 kf_paths.append(str(kf_path))
         s.setdefault("recordings", []).append(
             {
@@ -573,8 +821,8 @@ def add_recording(
                 "version": version,
                 "page": max(1, min(page, max(1, s["versions"][-1]["pages"]))),
                 "duration_ms": max(0, int(duration_ms)),
-                "note": note.strip()[:8000],
-                "transcript": transcript.strip()[:8000],
+                "note": messages.redact_secrets(note.strip())[:8000],
+                "transcript": messages.redact_secrets(transcript.strip())[:8000],
                 "mime_type": mime,
                 "path": str(video_path),
                 "keyframe_paths": kf_paths,
@@ -590,12 +838,12 @@ def get_recording(rid: str, rec_id: str):
     with db() as con:
         rec = recording_item(get(con, rid), rec_id)
     path = Path(rec["path"])
-    if not path.exists():
+    if not artifacts.trusted_file(rid,path,"recordings"):
         raise HTTPException(404, "录制文件不存在")
     return Response(
         path.read_bytes(),
         media_type=rec.get("mime_type", "video/webm"),
-        headers={"Cache-Control": "private, max-age=3600, immutable"},
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -607,12 +855,12 @@ def get_recording_keyframe(rid: str, rec_id: str, idx: int):
     if not (0 <= idx < len(paths)):
         raise HTTPException(404, "关键帧不存在")
     path = Path(paths[idx])
-    if not path.exists():
+    if not artifacts.trusted_file(rid,path,"recordings"):
         raise HTTPException(404, "关键帧不存在")
     return Response(
         path.read_bytes(),
         media_type="image/png",
-        headers={"Cache-Control": "private, max-age=3600, immutable"},
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -627,7 +875,7 @@ def delete_recording(rid: str, rec_id: str):
         recompute_status(s)
         saved = save(con, s)
     for fp in [rec.get("path"), *(rec.get("keyframe_paths") or [])]:
-        if fp:
+        if artifacts.trusted_file(rid,fp,"recordings"):
             with suppress(OSError):
                 Path(fp).unlink(missing_ok=True)
     return saved
@@ -638,10 +886,11 @@ class Submission(Version):
     retry: str | None = None
 
 
-@app.post(S + "/submit")
-def submit(rid: str, d: Submission):
+def submit_review(rid: str, d: Submission, *, rejecting_cid: str | None = None):
     with db(True) as con:
         s = get(con, rid, d.version)
+        if work.rejecting(s, ignore_cid=rejecting_cid) or work.current(s) or (s.get("batch") and s.get("tracked_batch")==s.get("batch")):
+            raise HTTPException(409,"已有领取记录，请先完成本批次或在历史中重新分派")
         if s.get("linked") and not d.notify:
             raise HTTPException(409, "此稿已连接 Agent，请刷新后确认发送")
         if d.retry:
@@ -665,9 +914,13 @@ def submit(rid: str, d: Submission):
                 if r["status"] == "open":
                     r["status"] = "submitted"
             s["status"] = "submitted"
+        s.pop("preparing_until",None)
         if not s.get("linked"):
             if s.get("managed"):
                 s["batch"] = uuid.uuid4().hex
+                if s.get("request_id"):
+                    s["receipt"] = s["batch"]
+            work.event(s,"submitted",actor="用户")
             return save(con, s)
         tid = con.execute("SELECT thread FROM bindings WHERE id=?", (rid,)).fetchone()[
             0
@@ -676,45 +929,110 @@ def submit(rid: str, d: Submission):
         if s.get("delivery") == "sending":
             raise HTTPException(409, "上一批正在发送，请稍后再试")
         s.update(batch=batch, delivery="sending", sending_at=time.time())
+        work.event(s,"retry" if d.retry else "submitted",actor="用户")
+        if s.get("request_id"):
+            s["receipt"] = batch
         save(con, s)
     # Commit before waking the agent so it can immediately read the batch.
-    result, error_reason = agents.deliver_with_reason(tid, s, batch)
+    try:
+        result, error_reason = agents.deliver_with_reason(tid, s, batch)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        result, error_reason = "uncertain", "目标未返回结果，请核对原会话后决定是否重试"
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:
             s.pop("sending_at", None)
             s["delivery"] = result
+            work.event(s,"delivery_"+result)
             if error_reason:
-                s["delivery_error"] = error_reason
+                s["delivery_error"] = privacy.clean(error_reason)
             else:
                 s.pop("delivery_error", None)
             save(con, s)
         return s
 
 
+@app.post(S + "/submit")
+def submit(rid: str, d: Submission):
+    return submit_review(rid, d)
+
+
+def _previous_comparison(con, state):
+    ref=state.get("previous_report")
+    if not ref:
+        return None
+    rid=ref["id"]
+    original=con.execute("SELECT data FROM reviews WHERE id=?",(rid,)).fetchone()
+    if not original:
+        return None
+    def receiver(review_id):
+        return con.execute("SELECT thread FROM bindings WHERE id=?",(review_id,)).fetchone()
+    if receiver(rid)!=receiver(state["id"]):
+        return None
+    for item in json.loads(original[0]).get("comments",[]):
+        if item["id"]!=ref["comment_id"] or item.get("follow_up")!=state["id"]:
+            continue
+        report=item.get("verification") or {}
+        if report.get("report_id")!=ref["report_id"]:
+            return None
+        paths={}
+        for key in ("before_path","after_path","diff_path"):
+            root=("crops",) if key=="before_path" else ("verify",item["id"])
+            if artifacts.trusted_file(rid,report.get(key),*root):
+                paths[key]=report[key]
+        return paths or None
+    return None
+
+
 @app.get(S + "/feedback")
 def feedback(rid: str, include_accepted: bool = False):
     with db() as con:
         s = get(con, rid)
+        if s.get("lease") and not work.current(s):
+            s=work.expire(rid)
+        previous=_previous_comparison(con,s)
         comments_out = []
         for c in s["comments"]:
-            if not include_accepted and c["status"] == "accepted":
+            if not include_accepted and (c["status"] == "accepted" or c.get("follow_up") or s["status"]=="transferred"):
                 continue
-            elems = page_elements(con, rid, c["version"], c["page"])
-            matched = structure.match_elements(elems, c["box"])
-            matched_text = " | ".join(
-                dict.fromkeys(m["text"] for m in matched if m.get("text"))
-            )
-            if s.get("desktop"):
+            cap = c.get("desktop_capture") if isinstance(c.get("desktop_capture"), dict) else None
+            if cap is not None:
+                from .evidence import public_fields
+
+                pub_cap = public_fields(cap)
+                doc_match = pub_cap.pop("document_match", None)
+                src_cands = pub_cap.pop("source_candidates", None)
+                compact_matched = [pub_cap]
+                if isinstance(doc_match, dict) and doc_match.get("matched_elements"):
+                    compact_matched.extend(doc_match["matched_elements"])
+                matched_text = " | ".join(
+                    dict.fromkeys(
+                        m["text"] for m in compact_matched if isinstance(m, dict) and m.get("text")
+                    )
+                )
+                pages_n = s["versions"][-1]["pages"]
+                item = {
+                    **{k: v for k, v in c.items() if k != "desktop_capture"},
+                    "crop": f"/api/reviews/{rid}/crop/{c['id']}",
+                    "matched_elements": compact_matched,
+                }
+                if pages_n >= c.get("page", 0) >= 1:
+                    item["original_page"] = f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}"
+                if isinstance(doc_match, dict):
+                    item["document_match"] = doc_match
+                if src_cands:
+                    item["source_candidates"] = src_cands
+            elif s.get("desktop"):
                 # Token-compact desktop feedback: strip redundant fields & hoisted source_candidates
-                compact_matched = [
-                    {
-                        k: v
-                        for k, v in m.items()
-                        if k not in ("source_candidates", "box", "overlap", "type")
-                    }
-                    for m in matched
-                ]
+                from .evidence import public_fields
+                elems = page_elements(con, rid, c["version"], c["page"])
+                matched = structure.match_elements(elems, c["box"])
+                matched_text = " | ".join(
+                    dict.fromkeys(m["text"] for m in matched if m.get("text"))
+                )
+                compact_matched=[public_fields(m) for m in matched]
+                for element in compact_matched:
+                    element.pop("source_candidates",None)
                 item = {
                     "id": c["id"],
                     "status": c["status"],
@@ -722,20 +1040,31 @@ def feedback(rid: str, include_accepted: bool = False):
                     "crop": f"/api/reviews/{rid}/crop/{c['id']}",
                     "matched_elements": compact_matched,
                 }
+                if c.get("progress"):
+                    item.update(progress=c["progress"], reply=c.get("reply", ""))
                 if c.get("replies"):
                     item["replies"] = c["replies"]
                 if elems and elems[0].get("source_candidates"):
                     item["source_candidates"] = elems[0]["source_candidates"]
             else:
+                elems = page_elements(con, rid, c["version"], c["page"])
+                matched = structure.match_elements(elems, c["box"])
+                matched_text = " | ".join(
+                    dict.fromkeys(m["text"] for m in matched if m.get("text"))
+                )
                 item = {
                     **c,
                     "crop": f"/api/reviews/{rid}/crop/{c['id']}",
                     "current_crop": f"/api/reviews/{rid}/crop/{c['id']}?version={s['version']}"
-                    if c["page"] <= s["versions"][-1]["pages"]
+                    if 1 <= c["page"] <= s["versions"][-1]["pages"]
                     else None,
-                    "original_page": f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}",
+                    "original_page": f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}"
+                    if 1 <= c["page"] <= s["versions"][-1]["pages"]
+                    else None,
                     "matched_elements": matched,
                 }
+            if c.get("thread"):
+                item["thread"]=c["thread"]
             if matched_text:
                 item["matched_text"] = matched_text
             comments_out.append(item)
@@ -748,6 +1077,13 @@ def feedback(rid: str, include_accepted: bool = False):
                 "note": r.get("note", ""),
                 **({"transcript": r["transcript"]} if r.get("transcript") else {}),
                 "status": r["status"],
+                **(
+                    {"progress": r["progress"], "reply": r.get("reply", "")}
+                    if r.get("progress")
+                    else {}
+                ),
+                **({"replies": r["replies"]} if r.get("replies") else {}),
+                **({"thread":r["thread"]} if r.get("thread") else {}),
                 "url": f"/api/reviews/{rid}/recordings/{r['id']}",
                 "file_path": r["path"],
                 "keyframes": [
@@ -757,7 +1093,7 @@ def feedback(rid: str, include_accepted: bool = False):
                 "keyframe_paths": r.get("keyframe_paths") or [],
             }
             for r in s.get("recordings", [])
-            if include_accepted or r["status"] != "accepted"
+            if include_accepted or (r["status"] != "accepted" and not r.get("follow_up") and s["status"]!="transferred")
         ]
         editable_path = None
         if s.get("batch") and not s.get("web") and not s.get("desktop"):
@@ -774,13 +1110,24 @@ def feedback(rid: str, include_accepted: bool = False):
         "delivery": s.get("delivery"),
         "status": s["status"],
         "include_accepted": include_accepted,
+        "lease":work.current(s),
+        "claim_required":bool(s.get("tracked_batch")),
+        "cursor":s.get("event_seq",0),
         "web": s.get("web", False),
         "desktop": s.get("desktop", False),
         "comments": comments_out,
         "recordings": recordings_out,
     }
+    if previous:
+        out["previous_comparison"]=previous
     if editable_path:
         out["editable_path"] = editable_path
+    if isinstance(s.get("deliverable"), dict):
+        deliv = s["deliverable"]
+        if deliv.get("path"):
+            out["deliverable_path"] = deliv["path"]
+        if deliv.get("url"):
+            out["deliverable_url"] = deliv["url"]
     return out
 
 
@@ -788,6 +1135,13 @@ def feedback(rid: str, include_accepted: bool = False):
 def crop(rid: str, cid: str, version: int | None = None):
     with db() as con:
         c = comment(get(con, rid), cid)
+        cap = c.get("desktop_capture") if isinstance(c.get("desktop_capture"), dict) else None
+        if version is None and cap and artifacts.trusted_file(rid, cap.get("crop_path"), "crops"):
+            return Response(
+                Path(cap["crop_path"]).read_bytes(),
+                media_type="image/png",
+                headers={"Cache-Control": "no-store"},
+            )
         im = Image.open(
             io.BytesIO(
                 image(con, rid, c["version"] if version is None else version, c["page"])
@@ -828,6 +1182,7 @@ def client_rpc(
                 "target": tid or "",
                 "label": agents.desktop_label(tid),
                 "first_run": not (agents.home() / "agent.json").exists(),
+                "active_review": deliverable.get_active_review(),
             }
         from . import client as client_mod
         from . import desktop as desktop_mod
@@ -871,10 +1226,8 @@ def retention_config() -> dict:
 def _save_retention_config(days: int, last_prune: float) -> None:
     p = _retention_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(
-        json.dumps({"days": int(days), "last_prune": float(last_prune)}),
-        encoding="utf-8",
-    )
+    from .install import atomic_write
+    atomic_write(p,json.dumps({"days": int(days), "last_prune": float(last_prune)}))
 
 
 def _format_bytes(num: int) -> str:
@@ -887,13 +1240,15 @@ def _format_bytes(num: int) -> str:
 
 
 def _dir_bytes(path: Path) -> int:
-    if not path.exists():
+    if not path.exists() or path.is_symlink():
         return 0
     total = 0
     for root, _dirs, files in os.walk(path):
         for fn in files:
             with suppress(OSError):
-                total += (Path(root) / fn).stat().st_size
+                entry=Path(root)/fn
+                if not entry.is_symlink():
+                    total += entry.stat().st_size
     return total
 
 
@@ -926,16 +1281,91 @@ def _review_timestamp(s: dict, rid: str) -> float:
         float(x.get("created") or 0)
         for x in (s.get("comments") or []) + (s.get("recordings") or [])
     ]
-    if s.get("created"):
-        times.append(float(s["created"]))
+    for key in ("created","last_action_at","completed_at"):
+        if s.get(key):
+            times.append(float(s[key]))
     latest = max(times) if times else 0.0
     if latest > 0:
         return latest
-    art = agents.home() / "artifacts" / rid
+    art = artifacts.folder(rid)
     if art.exists():
         with suppress(OSError):
             return art.stat().st_mtime
     return 0.0
+
+
+def retention_state(s,days):
+    """Show the same deadline and protections used by actual cleanup."""
+    now=time.time()
+    active=(s.get("delivery")=="sending" and now-s.get("sending_at",0)<90
+        or work.rejecting(s) or s.get("preparing_until",0)>now
+        or work.current(s))
+    pending=bool(s.get("pending_verify") or s.get("tracked_batch") or
+        s.get("delivery") in ("sending","blocked","uncertain","launched","queued") or
+        (s.get("linked") and s.get("batch")) or
+        any(i.get("progress") in ("working","question","received","failed")
+            for i in s.get("comments",[])+s.get("recordings",[])))
+    if active or pending or not days:
+        return {"state":"active" if active else "pending" if pending else "keep"}
+    ts=_review_timestamp(s,s["id"])
+    return {"state":"scheduled","eligible_at":ts+days*86400} if ts else {"state":"unknown"}
+
+
+def row_revision(raw):
+    """An opaque revision for confirming a delete against exactly the row the user saw."""
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cleanup_plan(rows,candidates,days,clear_all,project,min_orphan_age):
+    now=time.time()
+    protected=0
+    selected={}
+    present=set()
+    scope=str(Path(project).expanduser().resolve()) if project else None
+    if days or clear_all:
+        for rid,raw in rows:
+            present.add(rid)
+            try:
+                s=json.loads(raw)
+                if not isinstance(s,dict) or s.get("id")!=rid:
+                    raise ValueError("invalid record")
+                if scope and s.get("project")!=scope:
+                    continue
+                artifacts.folder(rid)
+                state=retention_state(s,days)
+            except (TypeError,ValueError,KeyError,AttributeError):
+                protected+=1
+                continue
+            if state["state"]=="active" or not clear_all and state["state"]=="pending":
+                protected+=1
+            elif clear_all or (state.get("eligible_at") and state["eligible_at"]<now):
+                selected[rid]=row_revision(raw)
+
+    orphans={}
+    if (days or clear_all) and not scope:
+        for child in candidates:
+            if child.name in present or not artifacts.valid_id(child.name) or child.is_symlink() or not child.is_dir():
+                continue
+            with suppress(FileNotFoundError):
+                stat=child.stat()
+                if clear_all or now-stat.st_mtime>=min_orphan_age:
+                    orphans[child.name]=[stat.st_ino,stat.st_mtime_ns]
+
+    snapshot=row_revision(json.dumps([scope,days,clear_all,selected,orphans],sort_keys=True))
+    return list(selected),list(orphans),protected,snapshot
+
+
+def _remove_artifacts(rid):
+    try:
+        target=artifacts.folder(rid)
+        if target.is_dir():
+            shutil.rmtree(target)
+        return True
+    except FileNotFoundError:
+        return True
+    except (OSError,ValueError):
+        # The orphan remains eligible for retry. Never report a successful wipe.
+        return False
 
 
 def prune_expired(
@@ -944,99 +1374,68 @@ def prune_expired(
     clear_all: bool = False,
     vacuum: bool = True,
     min_orphan_age: float = 0.0,
+    project: str | None = None,
+    dry_run: bool=False,
+    snapshot: str | None=None,
+    _save_days: bool=False,
 ) -> dict:
-    """Delete expired (or all) reviews along with their SQLite blobs and on-disk artifacts."""
-    cfg = retention_config()
-    target_days = cfg["days"] if days is None else int(days)
+    """Plan and confirm the same cleanup. Never expand the user's confirmed scope."""
+    cfg=retention_config()
+    target_days=cfg["days"] if days is None else int(days)
     if target_days < 0 or target_days > 3650:
         raise ValueError("保留天数必须在 0 到 3650 之间")
-
-    before = storage_stats()["total_bytes"]
-    if not clear_all and target_days == 0:
-        return {
-            "ok": True,
-            "deleted": 0,
-            "orphans_deleted": 0,
-            "freed_bytes": 0,
-            "freed_formatted": "0 B",
-            **storage_stats(),
-        }
-
-    cutoff = time.time() - target_days * 86400
-    home = agents.home()
-    db_file = home / "review.db"
-    deleted_ids: list[str] = []
-    live_ids: set[str] = set()
-
-    if db_file.is_file():
-        with db(True) as con:
-            rows = con.execute("SELECT id, data FROM reviews").fetchall()
-            for rid, raw in rows:
-                try:
-                    s = json.loads(raw)
-                except ValueError:
-                    s = {}
-                ts = _review_timestamp(s, rid)
-                if clear_all or (ts > 0 and ts < cutoff):
-                    deleted_ids.append(rid)
-                else:
-                    live_ids.add(rid)
-            for rid in deleted_ids:
-                for table in ("reviews", "images", "bindings", "structures"):
+    stats=storage_stats()
+    home=agents.home()
+    db_file=home/"review.db"
+    art_root=home/"artifacts"
+    if art_root.is_symlink():
+        raise ValueError("存储目录是符号链接，已停止清理")
+    # Snapshot candidates before reading SQLite. A send commits its row before
+    # writing any media, so it cannot become a new orphan in this pass.
+    candidates=list(art_root.iterdir()) if not project and art_root.is_dir() else []
+    from contextlib import nullcontext
+    with db(not dry_run) if db_file.is_file() else nullcontext(None) as con:
+        rows=con.execute("SELECT id,data FROM reviews").fetchall() if con else []
+        selected,orphans,protected,key=_cleanup_plan(rows,candidates,target_days,clear_all,project,min_orphan_age)
+        if snapshot is not None and key!=snapshot:
+            raise ValueError("记录或附件已变化，请重新预览后再清理")
+        if not dry_run:
+            if _save_days:
+                _save_retention_config(target_days,time.time())
+            for rid in selected:
+                for table in ("reviews","images","bindings","structures","claims"):
                     con.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
 
-    art_root = home / "artifacts"
-    orphans = 0
-    for rid in deleted_ids:
-        target_dir = art_root / rid
-        if target_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
-    if art_root.is_dir():
-        now = time.time()
-        for child in list(art_root.iterdir()):
-            if child.is_dir() and child.name not in live_ids:
-                if not clear_all and min_orphan_age > 0:
-                    with suppress(OSError):
-                        if now - child.stat().st_mtime < min_orphan_age:
-                            continue
-                shutil.rmtree(child, ignore_errors=True)
-                orphans += 1
+    if dry_run:
+        count=sum(len(files) for rid in selected+orphans for _,_,files in os.walk(artifacts.folder(rid)))
+        return {"ok":True,"dry_run":True,"would_delete":len(selected),"file_count":count,
+                "orphan_count":len(orphans),"snapshot":key,"protected":protected,
+                "deleted":0,"orphans_deleted":0,"freed_bytes":0,"freed_formatted":"0 B",**stats}
 
-    if vacuum and db_file.is_file() and (deleted_ids or clear_all):
+    failed={rid for rid in selected+orphans if not _remove_artifacts(rid)}
+    if vacuum and db_file.is_file() and (selected or clear_all):
         with suppress(sqlite3.Error):
-            con = sqlite3.connect(db_file, timeout=10)
+            con=sqlite3.connect(db_file,timeout=10)
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 con.execute("VACUUM")
             finally:
                 con.close()
-
-    if not clear_all:
+    if not clear_all and not project and not _save_days and days in (None,cfg["days"]):
         with suppress(OSError):
-            _save_retention_config(cfg["days"], time.time())
-
-    after_stats = storage_stats()
-    freed = max(0, before - after_stats["total_bytes"])
+            _save_retention_config(retention_config()["days"],time.time())
+    after=storage_stats()
+    freed=max(0,stats["total_bytes"]-after["total_bytes"])
     return {
-        "ok": True,
-        "deleted": len(deleted_ids),
-        "orphans_deleted": orphans,
-        "freed_bytes": freed,
-        "freed_formatted": _format_bytes(freed),
-        **after_stats,
+        "ok":not failed,"deleted":len(selected),"protected":protected,
+        "orphans_deleted":len(set(orphans)-failed),"failed_folders":len(failed),
+        "freed_bytes":freed,"freed_formatted":_format_bytes(freed),**after,
     }
 
 
-def set_retention_days(days: int) -> dict:
-    """Persist auto-cleanup retention days (0 = never) and immediately prune if > 0."""
-    days = int(days)
-    if days < 0 or days > 3650:
-        raise ValueError("保留天数必须在 0 到 3650 之间")
-    cfg = retention_config()
-    _save_retention_config(days, cfg["last_prune"])
-    if days > 0:
-        return prune_expired(days=days, vacuum=True)
-    return {"ok": True, "deleted": 0, "freed_bytes": 0, "freed_formatted": "0 B", **storage_stats()}
+def set_retention_days(days: int,*,dry_run=False,snapshot=None) -> dict:
+    """A new retention period may delete records. Preview before confirming in the app."""
+    return prune_expired(days=days,dry_run=dry_run,snapshot=snapshot,_save_days=True)
 
 
 _AUTO_PRUNE_LOCK = threading.Lock()
@@ -1068,19 +1467,25 @@ def maybe_auto_prune() -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
-def delete_review(rid: str) -> dict:
+def delete_review(rid: str, *, discard_draft=False, revision=None) -> dict:
     """Delete a single review record and its artifact directory."""
-    if not rid or not isinstance(rid, str) or len(rid) > 64 or "/" in rid or "\\" in rid or ".." in rid:
-        raise ValueError("无效的记录 ID")
+    artifacts.folder(rid)
     home = agents.home()
     deleted = 0
     if (home / "review.db").is_file():
         with db(True) as con:
-            cur = con.execute("DELETE FROM reviews WHERE id=?", (rid,))
-            deleted = cur.rowcount
-            for table in ("images", "bindings", "structures"):
-                con.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
-    art_dir = home / "artifacts" / rid
-    if art_dir.exists():
-        shutil.rmtree(art_dir, ignore_errors=True)
-    return {"ok": True, "deleted": deleted, **storage_stats()}
+            row = con.execute("SELECT data FROM reviews WHERE id=?", (rid,)).fetchone()
+            if row:
+                if revision is not None and revision!=row_revision(row[0]):
+                    raise ValueError("记录已更新，请刷新后重新确认")
+                s = get(con,rid)
+                if (s.get("delivery") == "sending" or work.rejecting(s) or work.current(s)
+                    or (s.get("preparing_until",0) > time.time() and not discard_draft)):
+                    raise ValueError("这份批注正在处理，请稍后再删除")
+                if discard_draft and (s.get("batch") or s.get("receipt") or s.get("completed")):
+                    return {"ok":False,"deleted":0}
+                deleted = con.execute("DELETE FROM reviews WHERE id=?", (rid,)).rowcount
+                for table in ("images", "bindings", "structures", "claims"):
+                    con.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
+    failed=bool(deleted) and not _remove_artifacts(rid)
+    return {"ok":not failed,"deleted":deleted,"failed_folders":int(failed),**storage_stats()}

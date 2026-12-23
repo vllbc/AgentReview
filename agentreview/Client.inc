@@ -78,10 +78,7 @@
               s.chosen = picked;
               s.connect.enabled = YES;
               s.notice.textColor = NSColor.secondaryLabelColor;
-              s.notice.stringValue = [s.chosen[@"settled"] boolValue]
-                                         ? L(@"发送后将继续这条已结束的 T3 对话",
-                                             @"Sending will resume this settled T3 thread")
-                                         : (s.chosen[@"title"] ?: @"");
+              s.notice.stringValue = arDeliveryNoticeForSession(s.chosen);
               arHaptic(NSHapticFeedbackPatternAlignment);
               NSInteger origTag = [s.sessions indexOfObjectIdenticalTo:picked];
               NSView *doc = s.conversations.documentView;
@@ -283,6 +280,15 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       });
     });
 }
+// Mutations must always finish, even when a view refresh supersedes an older read.
+- (void)performClientAction:(NSDictionary *)payload done:(void (^)(NSDictionary *))done {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:payload];
+        dispatch_async(dispatch_get_main_queue(),^{
+            done(reply ?: @{@"error":L(@"本地服务没有响应，请稍后重试。", @"No response from the local service. Try again.")});
+        });
+    });
+}
 - (void)clientRequest:(NSDictionary *)payload done:(void (^)(NSDictionary *))done {
     NSUInteger generation = ++self.loadID;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -317,7 +323,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     [self clientRequest:@{
         @"client" : @"catalog",
         @"target" : self.target ?: @"",
-        @"force" : @(force)
+        @"force" : @(force),
+        @"manual_only":@(getenv("AR_MANUAL_ONLY")!=NULL)
     }
                    done:^(NSDictionary *data) {
                      self.agentRows = data[@"agents"] ?: @[];
@@ -328,11 +335,12 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                          self.appVersion = data[@"version"];
                      if ([data[@"integrations"] isKindOfClass:NSDictionary.class])
                          self.integrations = data[@"integrations"];
+                     if ([data[@"extras"] isKindOfClass:NSDictionary.class])
+                         self.extrasStatus = data[@"extras"];
                      if ([data[@"storage"] isKindOfClass:NSDictionary.class])
                          self.storageStats = data[@"storage"];
                      if ([data[@"token_savings"] isKindOfClass:NSDictionary.class])
                          self.tokenSavings = data[@"token_savings"];
-                     self.signingStable = [data[@"signing_stable"] boolValue];
                      if (self.showingSettings || self.showingHistory) {
                          [self drawSidebar];
                          return;
@@ -358,22 +366,22 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         iconBadge(side, @"viewfinder", arAccentBlue(), NSMakeRect(16, 40, 26, 26));
     brandBadge.brandStyle = YES;
     brandBadge.cornerRadius = 7.5;
-    NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 110, 20), 14, YES);
+    NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 114, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-    NSString *verTag =
-        [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.6"];
-    ARPillView *verPill = pillBadge(side, verTag, NSMakeRect(sw - 62, 44, 48, 18),
-                                    NSColor.secondaryLabelColor, arSubtleSurface());
-    verPill.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-    verPill.borderColor = arCardBorder();
+    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.6"];
+    NSTextField *verLbl = caption(side, verTag, NSMakeRect(sw - 64, 46, 48, 16), 10.5, NO);
+    verLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    verLbl.textColor = NSColor.tertiaryLabelColor;
+    verLbl.alignment = NSTextAlignmentRight;
 
     NSTextField *small =
         caption(side, L(@"接收批注", @"RECEIVERS"), NSMakeRect(18, 80, 130, 15), 11, YES);
     small.textColor = NSColor.secondaryLabelColor;
     ARActionButton *refresh =
-        actionBtn(side, @"", NSMakeRect(sw - 38, 74, 24, 24), self, @selector(refreshCatalog:),
+        actionBtn(side, @"", NSMakeRect(sw - 38, 76, 22, 22), self, @selector(refreshCatalog:),
                   ARBtnGhost, @"arrow.clockwise");
     refresh.cornerRadius = 6;
+    refresh.symbolPointSize = 11.0;
     refresh.toolTip = L(@"重新检测 Agent 和在线对话", @"Rescan local coding agents");
 
     CGFloat bottomReserved = 108;
@@ -386,6 +394,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         @"t3" : @"bubble.left.and.bubble.right.fill",
         @"claude" : @"sun.max.fill",
         @"codex" : @"terminal.fill",
+        @"opencode" : @"terminal.fill",
         @"pi" : @"command",
         @"agy" : @"paperplane.fill",
         @"manual" : @"doc.on.doc.fill",
@@ -396,23 +405,22 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         NSString *key = item[@"id"];
         BOOL selected =
             !self.showingSettings && !self.showingHistory && [key isEqual:self.selectedAgent[@"id"]];
+        NSString *rowName = [key isEqual:@"manual"] ? L(@"手动复制", @"Manual Copy") : item[@"name"];
         ARRow *row = choiceRow(list.documentView, NSMakeRect(0, n * 42, rowW, 38), self,
-                               @selector(selectAgent:), n, selected, item[@"name"]);
+                               @selector(selectAgent:), n, selected, rowName);
         NSString *sym = symbols[key] ?: @"dot.radiowaves.left.and.right";
         agentIconBadge(row, key, item[@"app"], sym, NSMakeRect(10, 7, 24, 24));
-        NSTextField *name = caption(row, item[@"name"], NSMakeRect(42, 9, rowW - 66, 19), 13,
+        NSTextField *name = caption(row, rowName, NSMakeRect(42, 9, rowW - 66, 19), 13,
                                     selected);
         name.textColor = NSColor.labelColor;
         if ([key isEqual:self.activeAgent]) {
-            NSView *halo = [[NSView alloc] initWithFrame:NSMakeRect(rowW - 22, 12, 14, 14)];
-            halo.wantsLayer = YES;
-            halo.layer.cornerRadius = 7;
-            halo.layer.backgroundColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.22].CGColor;
+            ARDynamicBox *halo = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(rowW - 22, 12, 14, 14)];
+            halo.cornerRadius = 7;
+            halo.bgColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.22];
             [row addSubview:halo];
-            NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(rowW - 18.5, 15.5, 7, 7)];
-            dot.wantsLayer = YES;
-            dot.layer.cornerRadius = 3.5;
-            dot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
+            ARDynamicBox *dot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(rowW - 18.5, 15.5, 7, 7)];
+            dot.cornerRadius = 3.5;
+            dot.bgColor = NSColor.systemGreenColor;
             [row addSubview:dot];
         }
         if (selected)
@@ -463,6 +471,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.selectedAgent = agent;
     self.folder = nil;
     self.chosen = nil;
+    self.sessionSurfaceFilter = 0;
     self.sessions = @[];
     self.filteredSessions = @[];
     self.search = nil;
@@ -471,6 +480,37 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         [self stopLiveSessionsTimer];
     [self drawSidebar];
     [self buildAgentDetailView:@"" reload:YES];
+}
+- (CGFloat)drawGettingStarted:(NSView *)view width:(CGFloat)width padding:(CGFloat)pad {
+    CGFloat w=width-2*pad;
+    ARDynamicBox *card=[[ARDynamicBox alloc] initWithFrame:NSMakeRect(pad,78,w,96)];
+    card.flippedCoords=YES;
+    card.cornerRadius=11.0;
+    card.bgColor=[arAccentBlue() colorWithAlphaComponent:0.065];
+    card.borderColor=[arAccentBlue() colorWithAlphaComponent:0.20];
+    card.borderWidth=1.0;
+    card.identifier=@"gettingStarted";
+    [view addSubview:card];
+    caption(card,L(@"先试一次批注",@"Try your first annotation"),
+        NSMakeRect(16,10,w-80,20),14.5,YES).textColor=NSColor.labelColor;
+    NSString *hint=L(@"练习只在本机进行。截图时再授权，识别控件才需要辅助功能。",
+                     @"Practice stays local. Capture needs screen access. Element snapping is optional.");
+    NSTextField *help=caption(card,hint,NSMakeRect(16,32,w-52,17),11.5,NO);
+    help.toolTip=hint;
+    actionBtn(card,L(@"本地练习",@"Practice"),NSMakeRect(16,56,112,28),self,
+        @selector(practiceCapture:),ARBtnTint,@"play.fill");
+    actionBtn(card,L(@"从剪贴板开始",@"Use clipboard"),NSMakeRect(136,56,144,28),self,
+        @selector(pasteShot:),ARBtnSecondary,@"doc.on.clipboard");
+    ARActionButton *skip=actionBtn(card,@"",NSMakeRect(w-34,8,24,24),self,
+        @selector(dismissGettingStarted:),ARBtnGhost,@"xmark");
+    skip.toolTip=L(@"关闭新手提示",@"Dismiss tips");
+    skip.accessibilityLabel=skip.toolTip;
+    return 184;
+}
+- (void)dismissGettingStarted:(id)sender {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"ARWelcomeDismissed"];
+    self.firstRunHint=NO;
+    [self layoutDetailForSessions];
 }
 - (void)buildAgentDetailView:(NSString *)searchText reload:(BOOL)reload {
     NSDictionary *agent = self.selectedAgent;
@@ -486,6 +526,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         @"t3" : @"bubble.left.and.bubble.right.fill",
         @"claude" : @"sun.max.fill",
         @"codex" : @"terminal.fill",
+        @"opencode" : @"terminal.fill",
         @"pi" : @"command",
         @"agy" : @"paperplane.fill",
         @"manual" : @"doc.on.doc.fill",
@@ -517,12 +558,14 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.connect.keyEquivalent = @"\r";
     self.connect.enabled = NO;
 
-    if (getenv("AR_MANUAL_ONLY")) {
-        self.notice.stringValue = L(@"本次以仅复制模式启动", @"Running in copy-only mode");
-        return;
+    BOOL copyOnly=getenv("AR_MANUAL_ONLY")!=NULL;
+    CGFloat searchY=self.firstRunHint ? [self drawGettingStarted:v width:W padding:pad] : 84;
+    if (copyOnly) {
+        self.notice.stringValue=L(@"仅复制模式 · 不会投递给会话",@"Copy-only mode · no chat delivery");
+        self.connect.hidden=YES;
     }
     if (manual || online) {
-        ARCardView *infoCard = cardBox(v, NSMakeRect(pad, 92, W - pad * 2, manual ? 186 : 128));
+        ARCardView *infoCard = cardBox(v, NSMakeRect(pad, searchY, W - pad * 2, manual && !copyOnly ? 186 : 128));
         caption(infoCard,
                 manual ? L(@"复制到剪贴板（结构化 Markdown / 图片）",
                            @"Copy to Clipboard (Structured Markdown / Image)")
@@ -539,7 +582,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             pillBadge(infoCard, agent[@"mode"], NSMakeRect(20, 92, 240, 22), arAgentTint(key),
                       [arAgentTint(key) colorWithAlphaComponent:0.12]);
         }
-        if (manual) {
+        if (manual && !copyOnly) {
             hairline(infoCard, 20, 128, W - pad * 2 - 40);
             caption(infoCard,
                     L(@"想让 Cursor / Windsurf / Claude Code 原对话直收？复制下面这句发给它：",
@@ -551,21 +594,36 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                 @selector(copyLiveListenPrompt:), ARBtnTint, @"dot.radiowaves.left.and.right");
             lp.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         }
-        self.connect.enabled = YES;
+        self.connect.enabled = !copyOnly;
+        if (manual && !self.firstRunHint) {
+            actionBtn(v,L(@"本地练习",@"Practice"),NSMakeRect(pad,searchY+202,114,30),self,
+                @selector(practiceCapture:),ARBtnTint,@"play.fill");
+            actionBtn(v,L(@"从剪贴板开始",@"Use clipboard"),NSMakeRect(pad+124,searchY+202,150,30),self,
+                @selector(pasteShot:),ARBtnSecondary,@"doc.on.clipboard");
+        }
         return;
     }
     CGFloat rightX = W - pad;
-    if (![key isEqual:@"t3"]) {
+    BOOL canNewChat = self.selectedAgent[@"supports_new_chat"]
+                          ? [self.selectedAgent[@"supports_new_chat"] boolValue]
+                          : ![key isEqual:@"t3"];
+    if (canNewChat) {
         rightX -= 98;
         actionBtn(v, L(@"新对话", @"New Chat"), NSMakeRect(rightX, 31, 98, 28), self,
                   @selector(newClientSession:), ARBtnSecondary, @"plus");
     }
-    if ([key isEqual:@"gemini"]) {
+    BOOL canSidInput = self.selectedAgent[@"supports_session_input"]
+                           ? [self.selectedAgent[@"supports_session_input"] boolValue]
+                           : [key isEqual:@"gemini"];
+    if (canSidInput) {
         rightX -= 108;
         actionBtn(v, L(@"指定会话", @"Session ID"), NSMakeRect(rightX, 31, 100, 28), self,
                   @selector(geminiSession:), ARBtnSecondary, @"number");
     }
-    if ([@[ @"claude", @"codex", @"cursor", @"gemini", @"windsurf", @"opencode" ] containsObject:key]) {
+    BOOL canMcp = self.selectedAgent[@"supports_mcp"]
+                      ? [self.selectedAgent[@"supports_mcp"] boolValue]
+                      : [@[ @"claude", @"codex", @"cursor", @"gemini", @"windsurf", @"opencode" ] containsObject:key];
+    if (canMcp) {
         BOOL connected = [self.integrations[key] boolValue];
         NSString *btnTxt = self.integratingAgent
                                ? L(@"处理中…", @"Working…")
@@ -579,48 +637,14 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                       connected ? ARBtnSecondary : ARBtnTint,
                       connected ? @"link.badge.minus" : @"link.badge.plus");
         mcpBtn.enabled = !self.integratingAgent;
-        CGFloat bw2 = arUseEnglish() ? 78 : 74;
-        rightX -= (bw2 + 8);
-        pillBadge(v, connected ? L(@"MCP 已接入", @"MCP Ready") : L(@"未接入", @"No MCP"),
-                  NSMakeRect(rightX, 35, bw2, 20),
-                  connected ? NSColor.systemGreenColor : NSColor.secondaryLabelColor,
-                  connected ? [NSColor.systemGreenColor colorWithAlphaComponent:0.14]
-                            : arSubtleSurface());
-    }
-
-    CGFloat searchY = 84;
-    BOOL hasScreenPerm = CGPreflightScreenCaptureAccess();
-    BOOL hasAxPerm = AXIsProcessTrusted();
-    if ((!hasScreenPerm || !hasAxPerm) && !getenv("AR_HIDE_PERM_BANNER")) {
-        ARDynamicBox *permBar =
-            [[ARDynamicBox alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2, 38)];
-        permBar.flippedCoords = YES;
-        permBar.cornerRadius = 10;
-        permBar.borderWidth = 1.0;
-        permBar.bgColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.11];
-        permBar.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.32];
-        [v addSubview:permBar];
-        NSString *missingText =
-            (!hasScreenPerm && !hasAxPerm)
-                ? L(@"首次使用需开启「屏幕录制」与「辅助功能」权限",
-                    @"Grant Screen Recording & Accessibility to enable capture & hover-snap")
-                : (!hasScreenPerm
-                       ? L(@"需要开启「屏幕录制」权限才能截图与录屏",
-                           @"Grant Screen Recording permission to capture & record")
-                       : L(@"开启「辅助功能」权限后即可悬停吸附元素并读取网址",
-                           @"Grant Accessibility permission for element hover-snap & URL capture"));
-        NSTextField *pm =
-            caption(permBar, missingText, NSMakeRect(12, 10, W - pad * 2 - 156, 18), 12, YES);
-        pm.textColor = NSColor.labelColor;
-        ARActionButton *goPerm = actionBtn(
-            permBar,
-            !hasScreenPerm ? L(@"开启录屏权限", @"Grant Screen")
-                           : L(@"开启辅助功能", @"Grant Access"),
-            NSMakeRect(W - pad * 2 - 134, 6, 124, 26), self,
-            !hasScreenPerm ? @selector(openScreenSettings:) : @selector(access:), ARBtnSecondary,
-            @"arrow.up.forward.square");
-        goPerm.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-        searchY = 132;
+        if (connected) {
+            CGFloat bw2 = arUseEnglish() ? 80 : 76;
+            rightX -= (bw2 + 8);
+            NSColor *okGreen = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0],
+                                              [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]);
+            pillBadge(v, L(@"MCP 已接入", @"MCP Ready"), NSMakeRect(rightX, 35, bw2, 20),
+                      okGreen, [okGreen colorWithAlphaComponent:0.13]);
+        }
     }
 
     CGFloat folderW = 138;
@@ -645,7 +669,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.folderButton = fb;
 
     CGFloat listTop = searchY + 46;
-    CGFloat listH = MAX(140, footY - listTop - 10);
+    CGFloat listH = MAX(140, footY - listTop - 12);
     self.conversations = scroller(v, NSMakeRect(pad, listTop, W - pad * 2, listH));
     if (reload) {
         self.notice.stringValue = @"正在读取最近对话…";
@@ -697,9 +721,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                    }];
 }
 - (void)updateSessionNoticeWithMatchCount:(NSUInteger)count {
-    NSString *modeStr = [self.selectedAgent[@"id"] isEqual:@"agy"]
-                            ? @"T3 与独立 agy"
-                            : (self.selectedAgent[@"mode"] ?: @"对话列表");
+    NSString *modeStr = self.selectedAgent[@"mode"] ?: L(@"对话列表", @"Conversations");
     self.notice.textColor = NSColor.secondaryLabelColor;
     self.notice.stringValue =
         [NSString stringWithFormat:@"%@ · %lu 个对话 · 双击可直接绑定", modeStr, (unsigned long)count];
@@ -725,6 +747,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
 - (void)controlTextDidChange:(NSNotification *)note {
     if (note.object == self.activeField && self.composeValLabel) {
         self.composeValLabel.stringValue = @"";
+        [self scheduleDraft];
         return;
     }
     if (!self.binding && note.object == self.search) {
@@ -745,6 +768,48 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     arHaptic(NSHapticFeedbackPatternAlignment);
     [self drawSessions];
 }
+static BOOL arSessionIsGuiSurface(NSDictionary *item) {
+    NSString *sf = item[@"surface"] ?: @"";
+    if ([sf hasPrefix:@"gui_"]) return YES;
+    return [item[@"host_badge"] length] > 0 || [item[@"source"] isEqual:@"t3"];
+}
+
+static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
+    if (!item) return @"";
+    NSString *sf = item[@"surface"] ?: @"";
+    NSString *dm = item[@"delivery_mode"] ?: @"";
+    if ([item[@"settled"] boolValue])
+        return L(@"发送后将继续这条已结束的对话", @"Sending will resume this settled thread");
+    if ([sf isEqual:@"tui_live"] || [item[@"live_tty"] length]) {
+        NSString *host = item[@"host"] ?: item[@"surface_label"] ?: L(@"终端", @"Terminal");
+        return [NSString stringWithFormat:
+            L(@"终端直投 · 直接注入当前 %@ 窗口（不新开窗口）", @"Live TUI · Injects directly into %@"), host];
+    }
+    if ([sf isEqual:@"gui_http"])
+        return L(@"GUI 直投 · 通过本地 HTTP 接口直达原窗口", @"Live GUI · Delivers via local HTTP API");
+    if ([sf isEqual:@"gui_t3"] || [item[@"source"] isEqual:@"t3"])
+        return L(@"原对话直投 · 通过本地宿主协议直达原对话", @"Direct IPC · Delivers straight to this host thread");
+    if ([sf isEqual:@"gui_desktop"]) {
+        if ([dm isEqual:@"queue_or_resume"])
+            return L(@"桌面端对话 · 优先队列直投，队列未开启时将新开终端续接",
+                     @"Desktop thread · Queues directly or falls back to terminal resume");
+        return L(@"桌面端无直投接口 · 将新开终端续接（原窗口直收请用 MCP）",
+                 @"Desktop has no inject API · Resumes in terminal (use MCP for in-app)");
+    }
+    if ([sf isEqual:@"gui_ide"])
+        return L(@"IDE 对话 · 优先队列或新开终端续接（原窗口直收请用 MCP）",
+                 @"IDE thread · Queues or resumes in terminal (use MCP for in-app)");
+    if ([sf isEqual:@"tui_history"])
+        return L(@"离线终端历史 · 发送后将在终端自动续接该对话",
+                 @"Offline CLI · Resumes this conversation in terminal");
+    return item[@"title"] ?: @"";
+}
+
+- (void)selectSessionSurfaceFilter:(NSButton *)sender {
+    self.sessionSurfaceFilter = sender.tag;
+    [self drawSessions];
+}
+
 - (void)drawSessions {
     if (!self.conversations)
         return;
@@ -756,20 +821,78 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSFont *monoChipFont = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
     NSFont *tagChipFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
 
+    NSUInteger tuiCount = 0, guiCount = 0;
+    for (NSDictionary *item in self.sessions) {
+        if (arSessionIsGuiSurface(item)) guiCount++;
+        else tuiCount++;
+    }
+    BOOL hasBothSurfaces = (tuiCount > 0 && guiCount > 0);
+    if (!hasBothSurfaces) self.sessionSurfaceFilter = 0;
+
+    // Place GUI/TUI filter strip sticky above the scroll view so it never scrolls away
+    // and keeps documentView.subviews strictly pure ARRow cards.
+    NSView *detail = self.detail;
+    for (NSView *sv in [detail.subviews copy]) {
+        if ([sv.identifier isEqual:@"surfaceFilterBar"])
+            [sv removeFromSuperview];
+    }
+    NSRect convF = self.conversations.frame;
+    CGFloat baseTop = NSMaxY(self.searchBar.frame) + 12.0;
+    CGFloat footY = detail.bounds.size.height - 64.0;
+    if (hasBothSurfaces) {
+        CGFloat segW = 246.0;
+        ARDynamicBox *segTrack = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(convF.origin.x, baseTop, segW, 28)];
+        segTrack.identifier = @"surfaceFilterBar";
+        segTrack.flippedCoords = YES;
+        segTrack.cornerRadius = 8.0;
+        segTrack.bgColor = arSubtleSurface();
+        segTrack.borderColor = arCardBorder();
+        segTrack.borderWidth = 0.85;
+        [detail addSubview:segTrack];
+        NSArray<NSString *> *labels = @[
+            [NSString stringWithFormat:L(@"全部 %lu", @"All %lu"), (unsigned long)(tuiCount + guiCount)],
+            [NSString stringWithFormat:L(@"终端 %lu", @"TUI %lu"), (unsigned long)tuiCount],
+            [NSString stringWithFormat:L(@"GUI %lu", @"GUI %lu"), (unsigned long)guiCount],
+        ];
+        CGFloat eachW = floor((segW - 6.0) / 3.0);
+        for (NSInteger si = 0; si < 3; si++) {
+            BOOL sel = (self.sessionSurfaceFilter == si);
+            ARActionButton *sb = actionBtn(segTrack, labels[si],
+                                           NSMakeRect(3 + si * eachW, 3, eachW, 22), self,
+                                           @selector(selectSessionSurfaceFilter:),
+                                           sel ? ARBtnSubtle : ARBtnGhost, nil);
+            sb.tag = si;
+            sb.activeState = sel;
+            sb.cornerRadius = 5.5;
+            sb.font = [NSFont systemFontOfSize:11.0 weight:sel ? NSFontWeightSemibold : NSFontWeightMedium];
+        }
+        CGFloat newTop = baseTop + 36.0;
+        self.conversations.frame = NSMakeRect(convF.origin.x, newTop, convF.size.width, MAX(120, footY - newTop - 12.0));
+    } else {
+        self.conversations.frame = NSMakeRect(convF.origin.x, baseTop, convF.size.width, MAX(140, footY - baseTop - 12.0));
+    }
+    CGFloat topY = 0;
+
     // Partition into pinned first, then unpinned (preserving recency within each bucket)
     NSMutableArray<NSDictionary *> *pinnedList = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *regularList = [NSMutableArray array];
     NSInteger rawIdx = 0;
     for (NSDictionary *item in self.sessions) {
         NSInteger origTag = rawIdx++;
-        BOOL hosted = [item[@"source"] isEqual:@"t3"];
-        NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
+        BOOL isGui = arSessionIsGuiSurface(item);
+        if (self.sessionSurfaceFilter == 1 && isGui) continue;
+        if (self.sessionSurfaceFilter == 2 && !isGui) continue;
+        NSString *route = [item[@"route_agent"] length]
+                              ? item[@"route_agent"]
+                              : ([item[@"source"] isEqual:@"t3"] ? @"t3" : self.selectedAgent[@"id"]);
         NSString *provider = item[@"provider"] ?: @"";
         NSString *branch = item[@"branch"] ?: @"";
         NSString *host = item[@"host"] ?: @"";
-        NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@ %@", item[@"title"] ?: @"",
+        NSString *surfLbl = item[@"surface_label"] ?: @"";
+        NSString *hostBadge = item[@"host_badge"] ?: @"";
+        NSString *text = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@ %@ %@ %@", item[@"title"] ?: @"",
                                                     item[@"project"] ?: @"", item[@"id"] ?: @"",
-                                                    route, provider, branch, host];
+                                                    route, provider, branch, host, surfLbl, hostBadge];
         if (q.length && ![text localizedCaseInsensitiveContainsString:q])
             continue;
         NSString *pinKey = [NSString stringWithFormat:@"%@::%@", route ?: @"", item[@"id"] ?: @""];
@@ -794,21 +917,27 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         NSString *pinKey = wrap[@"pinKey"];
         NSString *text = wrap[@"text"];
         BOOL hosted = [item[@"source"] isEqual:@"t3"];
-        NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
+        NSString *route = [item[@"route_agent"] length]
+                              ? item[@"route_agent"]
+                              : (hosted ? @"t3" : self.selectedAgent[@"id"]);
         NSString *provider = item[@"provider"] ?: @"";
         NSString *branch = item[@"branch"] ?: @"";
         NSString *host = item[@"host"] ?: @"";
-        BOOL isLive = [item[@"live_tty"] length] > 0;
+        NSString *surface = item[@"surface"] ?: @"";
+        NSString *surfLbl = item[@"surface_label"] ?: @"";
+        BOOL isLiveTui = [item[@"live_tty"] length] > 0 || [surface isEqual:@"tui_live"];
+        BOOL isLiveGui = [surface isEqual:@"gui_http"];
+        BOOL isLive = isLiveTui || isLiveGui;
         BOOL active = [self.activeAgent isEqual:route] && [self.activeSession isEqual:item[@"id"]];
         BOOL chosenRow = [self.chosen isEqual:item];
         BOOL isPinned = arIsSessionPinned(pinKey);
-        ARRow *r = choiceRow(doc, NSMakeRect(0, n * 74, rowW, 66), self, @selector(selectSession:),
+        ARRow *r = choiceRow(doc, NSMakeRect(0, topY + n * 74, rowW, 66), self, @selector(selectSession:),
                              tag, chosenRow, item[@"title"]);
         r.cardStyle = YES;
         r.doubleAction = @selector(bindClient:);
 
         NSString *timeStr = isLive ? @"" : relativeTimeText([item[@"updated_at"] doubleValue]);
-        CGFloat rightReserve = (active ? 88 : (isLive ? 88 : (timeStr.length ? 98 : 20))) + 26 +
+        CGFloat rightReserve = (active ? 88 : (isLive ? 96 : (timeStr.length ? 98 : 20))) + 26 +
                                (active ? 0 : 24);
         caption(r, item[@"title"] ?: L(@"未命名", @"Untitled"),
                 NSMakeRect(15, 11, rowW - rightReserve - 18, 20), 13.5, YES);
@@ -826,6 +955,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         pinBtn.contentTintColor =
             isPinned ? [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0]
                      : NSColor.tertiaryLabelColor;
+        pinBtn.alphaValue = isPinned ? 1.0 : 0.42;
         pinBtn.identifier = pinKey;
         pinBtn.target = self;
         pinBtn.action = @selector(togglePinSession:);
@@ -833,36 +963,24 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         [r addSubview:pinBtn];
         rx -= 24;
 
+        NSColor *aaGreen = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0],
+                                          [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]);
         if (active) {
-            ARPillView *actPill =
-                pillBadge(r, L(@"● 使用中", @"● Active"), NSMakeRect(rx - 64, 11, 64, 20),
-                          NSColor.systemGreenColor,
-                          [NSColor.systemGreenColor colorWithAlphaComponent:0.13]);
-            actPill.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.28];
+            pillBadge(r, L(@"● 使用中", @"● Active"), NSMakeRect(rx - 64, 11, 64, 20),
+                      aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
         } else {
-            NSImageSymbolConfiguration *cCfg =
-                [NSImageSymbolConfiguration configurationWithPointSize:13.5
-                                                                weight:NSFontWeightSemibold];
-            NSImageView *chk = [NSImageView
-                imageViewWithImage:[[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill"
-                                              accessibilityDescription:nil]
-                                       imageWithSymbolConfiguration:cCfg]];
-            chk.frame = NSMakeRect(rx - 16, 13, 16, 16);
-            chk.contentTintColor = arAccentBlue();
-            chk.tag = 901;
-            chk.hidden = !chosenRow;
-            [r addSubview:chk];
-            if (isLive) {
-                NSColor *liveGreen = [NSColor colorWithRed:0.063 green:0.682 blue:0.420 alpha:1.0];
-                CGFloat lx = chosenRow ? (rx - 86) : (rx - 64);
+            if (isLiveGui) {
                 ARPillView *livePill =
-                    pillBadge(r, L(@"● 运行中", @"● LIVE"), NSMakeRect(lx, 11, 64, 20),
-                              liveGreen, [liveGreen colorWithAlphaComponent:0.13]);
-                livePill.borderColor = [liveGreen colorWithAlphaComponent:0.30];
+                    pillBadge(r, L(@"● GUI 在线", @"● GUI Live"), NSMakeRect(rx - 76, 11, 76, 20),
+                              aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
+                livePill.identifier = @"rightMeta";
+            } else if (isLiveTui) {
+                ARPillView *livePill =
+                    pillBadge(r, L(@"● 终端直投", @"● TUI Live"), NSMakeRect(rx - 76, 11, 76, 20),
+                              aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
                 livePill.identifier = @"rightMeta";
             } else if (timeStr.length) {
-                CGFloat tx = chosenRow ? (rx - 104) : (rx - 80);
-                NSTextField *tLbl = caption(r, timeStr, NSMakeRect(tx, 13.5, 80, 16), 11.5, NO);
+                NSTextField *tLbl = caption(r, timeStr, NSMakeRect(rx - 80, 13.5, 80, 16), 11.5, NO);
                 tLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
                 tLbl.textColor = NSColor.tertiaryLabelColor;
                 tLbl.alignment = NSTextAlignmentRight;
@@ -870,82 +988,102 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             }
         }
 
-        // Structured inline metadata chips (monospace ID + tinted branch/host + project path)
+        // Clean borderless metadata row: Project path first -> surface/host/branch tag -> subtle inline ID
         CGFloat mx = 15;
-        CGFloat chipY = 36;
-        NSString *sid = item[@"id"] ?: @"";
-        NSString *shortID =
-            [sid hasPrefix:@"live-tty:"]
-                ? [sid substringFromIndex:9].lastPathComponent
-                : [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
-        if (shortID.length) {
-            CGFloat idW = ceil([shortID sizeWithAttributes:@{NSFontAttributeName : monoChipFont}].width) + 12;
-            ARPillView *idChip =
-                pillBadge(r, shortID, NSMakeRect(mx, chipY, idW, 19), NSColor.secondaryLabelColor,
-                          arSubtleSurface());
-            idChip.font = monoChipFont;
-            idChip.radius = 5.5;
-            idChip.borderColor = arCardBorder();
-            mx += idW + 6;
+        CGFloat chipY = 37;
+        NSString *rawProj = item[@"project"] ?: @"";
+        NSString *tail = ([route isEqual:@"agy"] && !isLiveTui)
+                             ? L(@"独立 agy · 发送前选目录", @"Standalone agy")
+                             : (rawProj.length ? [rawProj stringByAbbreviatingWithTildeInPath] : @"");
+        if (tail.length) {
+            NSFont *pf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+            CGFloat maxProjW = MIN(rowW - 210, MAX(110, ceil([tail sizeWithAttributes:@{NSFontAttributeName : pf}].width) + 4));
+            NSTextField *projLbl = caption(r, tail, NSMakeRect(mx, chipY + 1, maxProjW, 17), 11.5, NO);
+            projLbl.textColor = NSColor.secondaryLabelColor;
+            mx += maxProjW + 8;
         }
-        if (host.length && mx < rowW - 140) {
-            CGFloat hw = MIN(150, ceil([host sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 38);
-            NSColor *hTint = [NSColor colorWithRed:0.055 green:0.588 blue:0.463 alpha:1.0];
-            ARPillView *hChip = pillBadge(r, host, NSMakeRect(mx, chipY, hw, 19), hTint,
-                                          [hTint colorWithAlphaComponent:0.12]);
+        if (host.length && mx < rowW - 120) {
+            CGFloat hw = MIN(140, ceil([host sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 34);
+            ARPillView *hChip = pillBadge(r, host, NSMakeRect(mx, chipY, hw, 18), aaGreen,
+                                          [aaGreen colorWithAlphaComponent:0.11]);
             hChip.symbolName = @"terminal.fill";
             hChip.font = tagChipFont;
             hChip.radius = 5.5;
-            hChip.borderColor = [hTint colorWithAlphaComponent:0.26];
             mx += hw + 6;
-        } else if (branch.length && mx < rowW - 140) {
-            CGFloat bw = MIN(160, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 32);
+        } else if (([surface isEqual:@"gui_desktop"] || [surface isEqual:@"gui_http"] || [surface isEqual:@"gui_ide"]) && surfLbl.length && mx < rowW - 120) {
+            NSColor *sTint = [surface isEqual:@"gui_http"] ? arAccentBlue()
+                           : ([surface isEqual:@"gui_desktop"] ? arBranchIndigo() : NSColor.secondaryLabelColor);
+            NSString *sSym = [surface isEqual:@"gui_ide"] ? @"chevron.left.forwardslash.chevron.right" : @"macwindow";
+            CGFloat sw = MIN(148, ceil([surfLbl sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 32);
+            ARPillView *sChip = pillBadge(r, surfLbl, NSMakeRect(mx, chipY, sw, 18), sTint,
+                                          [sTint colorWithAlphaComponent:0.11]);
+            sChip.symbolName = sSym;
+            sChip.font = tagChipFont;
+            sChip.radius = 5.5;
+            mx += sw + 6;
+        } else if (hasBothSurfaces && [surface isEqual:@"tui_history"] && mx < rowW - 120) {
+            NSString *cliLbl = L(@"CLI 历史", @"CLI");
+            CGFloat cw = ceil([cliLbl sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 30;
+            ARPillView *cChip = pillBadge(r, cliLbl, NSMakeRect(mx, chipY, cw, 18),
+                                          NSColor.secondaryLabelColor, arSubtleSurface());
+            cChip.symbolName = @"terminal";
+            cChip.font = tagChipFont;
+            cChip.radius = 5.5;
+            mx += cw + 6;
+        }
+        if (branch.length && !host.length && mx < rowW - 110) {
+            CGFloat bw = MIN(140, ceil([branch sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 28);
             NSColor *bTint = arBranchIndigo();
-            ARPillView *bChip = pillBadge(r, branch, NSMakeRect(mx, chipY, bw, 19), bTint,
-                                          [bTint colorWithAlphaComponent:0.12]);
+            ARPillView *bChip = pillBadge(r, branch, NSMakeRect(mx, chipY, bw, 18), bTint,
+                                          [bTint colorWithAlphaComponent:0.11]);
             bChip.symbolName = @"arrow.triangle.branch";
             bChip.font = tagChipFont;
             bChip.radius = 5.5;
-            bChip.borderColor = [bTint colorWithAlphaComponent:0.24];
             mx += bw + 6;
         }
-        if (hosted && mx < rowW - 120) {
-            NSString *provTag = provider.length ? [NSString stringWithFormat:@"T3 · %@", provider] : @"T3";
+        NSString *hostBadge = item[@"host_badge"] ?: @"";
+        if (!hostBadge.length && hosted) {
+            hostBadge = provider.length ? [NSString stringWithFormat:@"T3 · %@", provider] : @"T3";
             if ([item[@"settled"] boolValue])
-                provTag = [provTag stringByAppendingString:L(@" · 已结束", @" · Settled")];
-            CGFloat pw = MIN(150, ceil([provTag sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 14);
-            ARPillView *pChip = pillBadge(r, provTag, NSMakeRect(mx, chipY, pw, 19),
+                hostBadge = [hostBadge stringByAppendingString:L(@" · 已结束", @" · Settled")];
+        } else if (hostBadge.length && arUseEnglish() && [hostBadge hasSuffix:@" · 已结束"]) {
+            hostBadge = [[hostBadge substringToIndex:hostBadge.length - 6] stringByAppendingString:@" · Settled"];
+        }
+        if (hostBadge.length && mx < rowW - 100) {
+            CGFloat pw = MIN(145, ceil([hostBadge sizeWithAttributes:@{NSFontAttributeName : tagChipFont}].width) + 14);
+            ARPillView *pChip = pillBadge(r, hostBadge, NSMakeRect(mx, chipY, pw, 18),
                                           arAccentBlue(), [arAccentBlue() colorWithAlphaComponent:0.10]);
             pChip.font = tagChipFont;
             pChip.radius = 5.5;
             mx += pw + 6;
         }
-        NSString *rawProj = item[@"project"] ?: @"";
-        NSString *tail = [route isEqual:@"agy"]
-                             ? L(@"独立 agy · 发送前选目录", @"Standalone agy")
-                             : (rawProj.length ? [rawProj stringByAbbreviatingWithTildeInPath] : @"");
-        if (tail.length && mx < rowW - 36) {
-            NSTextField *projLbl = caption(r, tail, NSMakeRect(mx + 2, chipY + 1, rowW - mx - 18, 17),
-                                           11.5, NO);
-            projLbl.textColor = NSColor.secondaryLabelColor;
+        NSString *sid = item[@"id"] ?: @"";
+        NSString *shortID =
+            [sid hasPrefix:@"live-tty:"]
+                ? [[sid substringFromIndex:9].lastPathComponent componentsSeparatedByString:@"#"].firstObject
+                : [sid substringFromIndex:sid.length > 8 ? sid.length - 8 : 0];
+        if (shortID.length && mx < rowW - 56) {
+            NSTextField *idLbl = caption(r, shortID, NSMakeRect(mx + 2, chipY + 1.5, rowW - mx - 18, 16), 10.5, NO);
+            idLbl.font = monoChipFont;
+            idLbl.textColor = NSColor.tertiaryLabelColor;
         }
         r.toolTip = text;
         n++;
     }
     self.filteredSessions = visibleItems;
-    CGFloat extraH = 6;
+    CGFloat extraH = 14;
     if (ordered.count > renderCount) {
         NSUInteger rem = ordered.count - renderCount;
         ARActionButton *moreBtn = actionBtn(
             doc,
             [NSString stringWithFormat:L(@"显示更多对话 (剩余 %lu 条)", @"Show More (%lu remaining)"),
                                        (unsigned long)rem],
-            NSMakeRect((rowW - 210) * 0.5, n * 74 + 6, 210, 30), self,
+            NSMakeRect((rowW - 210) * 0.5, topY + n * 74 + 6, 210, 30), self,
             @selector(showMoreSessions:), ARBtnSecondary, @"chevron.down");
         moreBtn.cornerRadius = 8;
         extraH = 48;
     }
-    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, n * 74 + extraH));
+    doc.frame = NSMakeRect(0, 0, listW, MAX(self.conversations.bounds.size.height, topY + n * 74 + extraH));
     if (!self.chosen)
         [self updateSessionNoticeWithMatchCount:ordered.count];
     if (!n)
@@ -979,9 +1117,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.chosen = self.sessions[sender.tag];
     self.connect.enabled = YES;
     self.notice.textColor = NSColor.secondaryLabelColor;
-    self.notice.stringValue = [self.chosen[@"settled"] boolValue]
-                                  ? @"发送后将继续这条已结束的 T3 对话"
-                                  : (self.chosen[@"title"] ?: @"");
+    self.notice.stringValue = arDeliveryNoticeForSession(self.chosen);
     // O(1) in-place row selection update (0.05ms vs 220ms full 172-row teardown/rebuild)
     NSView *doc = self.conversations.documentView;
     BOOL matched = NO;
@@ -1069,7 +1205,11 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     if (self.binding || !self.connect.enabled)
         return;
     NSString *folder = self.chosen[@"project"] ?: @"";
-    if ([self.selectedAgent[@"id"] isEqual:@"agy"] && ![self.chosen[@"source"] isEqual:@"t3"]) {
+    BOOL isLiveAgy = [self.chosen[@"live_tty"] length] > 0 || [self.chosen[@"surface"] isEqual:@"tui_live"];
+    BOOL needsProj = self.chosen[@"needs_project_pick"]
+                         ? [self.chosen[@"needs_project_pick"] boolValue]
+                         : ([self.selectedAgent[@"id"] isEqual:@"agy"] && ![self.chosen[@"source"] isEqual:@"t3"] && !isLiveAgy);
+    if (needsProj) {
         folder = self.folder ?: [self chooseProject];
         if (!folder)
             return;
@@ -1079,28 +1219,31 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
 - (void)applyReceiver:(NSString *)folder session:(NSString *)session {
     if (self.sending || self.busy || self.recSession || getenv("AR_MANUAL_ONLY"))
         return;
-    if (self.queue.count) {
-        NSAlert *a = [NSAlert new];
-        a.messageText =
-            [NSString stringWithFormat:@"将 %lu 条待发批注一起切换到 %@？",
-                                       (unsigned long)self.queue.count, self.selectedAgent[@"name"]];
-        a.informativeText = @"确认后只切换接收者，仍需手动发送。";
-        [a addButtonWithTitle:@"切换"];
-        [a addButtonWithTitle:@"取消"];
-        if ([a runModal] != NSAlertFirstButtonReturn)
-            return;
-    }
     self.loadID++;
+    self.receiverGeneration++;
     self.binding = YES;
     self.search.enabled = NO;
     self.connect.enabled = NO;
     self.notice.stringValue = @"正在连接…";
     self.notice.textColor = NSColor.secondaryLabelColor;
-    BOOL hosted =
-        session.length && [self.chosen[@"id"] isEqual:session] && [self.chosen[@"source"] isEqual:@"t3"];
-    NSString *route = hosted ? @"t3" : self.selectedAgent[@"id"];
-    NSDictionary *payload =
-        @{@"client" : @"bind", @"agent" : route, @"folder" : folder, @"session" : session};
+    NSString *route = self.selectedAgent[@"id"];
+    if (session.length && [self.chosen[@"id"] isEqual:session]) {
+        if ([self.chosen[@"route_agent"] length])
+            route = self.chosen[@"route_agent"];
+        else if ([self.chosen[@"source"] isEqual:@"t3"])
+            route = @"t3";
+    }
+    NSMutableDictionary *payload = [@{
+        @"client" : @"bind",
+        @"agent" : route,
+        @"folder" : folder,
+        @"session" : session,
+    } mutableCopy];
+    if (session.length && [self.chosen[@"id"] isEqual:session]) {
+        if ([self.chosen[@"surface"] length]) payload[@"surface"] = self.chosen[@"surface"];
+        if ([self.chosen[@"surface_label"] length]) payload[@"surface_label"] = self.chosen[@"surface_label"];
+        if ([self.chosen[@"server_url"] length]) payload[@"server_url"] = self.chosen[@"server_url"];
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *reply = [self bridge:payload];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -1113,14 +1256,13 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             self.notice.textColor = NSColor.systemRedColor;
             return;
         }
+        if (![reply[@"target"] isEqual:[self currentDestination]]) self.lastSentMarkdown=nil;
         self.target = reply[@"target"];
         self.label = reply[@"label"];
         if (self.target.length && self.label.length)
             arRecordRecentReceiver(self.target, self.label, route, session, folder);
         arHaptic(NSHapticFeedbackPatternGeneric);
-        for (NSMutableDictionary *entry in self.queue)
-            entry[@"target"] = self.target;
-        [self saveQueueToDisk];
+
         [self updateLabel];
         self.activeAgent = route;
         self.activeSession = session;
@@ -1151,7 +1293,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         self.notice = caption(v, L(@"正在加载最近批注记录…", @"Loading recent batches…"),
                               NSMakeRect(28, 60, W - 56, 20), 13, NO);
     }
-    [self clientRequest:@{@"client" : @"history", @"limit" : @30}
+    [self clientRequest:@{@"client" : @"history", @"limit" : @100}
                    done:^(NSDictionary *reply) {
                      NSArray *fresh = reply[@"items"] ?: @[];
                      if (self.historyItems.count && [self.historyItems isEqualToArray:fresh] &&
@@ -1202,58 +1344,82 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     CGFloat W = v.bounds.size.width, H = v.bounds.size.height, pad = 28;
     v.subviews = @[];
 
-    actionBtn(v, L(@"返回", @"Back"), NSMakeRect(pad, 30, 74, 30), self,
-              @selector(backToHistoryList:), ARBtnSecondary, @"chevron.left");
+    actionBtn(v, L(@"返回", @"Back"), NSMakeRect(pad - 4, 28, 66, 28), self,
+              @selector(backToHistoryList:), ARBtnGhost, @"chevron.left");
 
+    BOOL canVerify = [item[@"can_verify"] boolValue];
     CGFloat btnRight = W - pad;
-    ARActionButton *cpBtn =
-        actionBtn(v, L(@"复制 MD", @"Copy MD"),
-                  NSMakeRect(btnRight - 96, 30, 96, 30), self, @selector(copyHistoryRow:),
-                  ARBtnPrimary, @"doc.on.doc");
-    cpBtn.tag = idx;
-    cpBtn.identifier = @"copyBtn";
-    btnRight -= 104;
-
-    if ([item[@"can_verify"] boolValue]) {
+    if (canVerify) {
         ARActionButton *verBtn =
             actionBtn(v, L(@"验收对比", @"Verify"),
-                      NSMakeRect(btnRight - 92, 30, 92, 30), self, @selector(verifyHistoryRow:),
-                      ARBtnSecondary, @"slider.horizontal.below.rectangle");
+                      NSMakeRect(btnRight - 96, 28, 96, 28), self, @selector(verifyHistoryRow:),
+                      ARBtnPrimary, @"slider.horizontal.below.rectangle");
         verBtn.tag = idx;
         verBtn.toolTip = L(@"重拍原区域并与修改前做 Before/After 像素对比",
                            @"Recapture region and run Before/After pixel-diff verification");
-        btnRight -= 100;
+        btnRight -= 104;
     }
 
+    ARActionButton *cpBtn =
+        actionBtn(v, L(@"复制 MD", @"Copy MD"),
+                  NSMakeRect(btnRight - 92, 28, 92, 28), self, @selector(copyHistoryRow:),
+                  canVerify ? ARBtnSecondary : ARBtnPrimary, @"doc.on.doc");
+    cpBtn.tag = idx;
+    cpBtn.enabled=![item[@"status"] isEqual:@"transferred"] && ![item[@"status"] isEqual:@"returned"];
+    cpBtn.identifier = @"copyBtn";
+    btnRight -= 100;
+
+    NSDictionary *lease = [item[@"lease"] isKindOfClass:NSDictionary.class] ? item[@"lease"] : nil;
+    BOOL claimed = [lease[@"worker"] length] && [lease[@"expires"] doubleValue] > NSDate.date.timeIntervalSince1970;
     BOOL hasTarget = self.target.length > 0;
     ARActionButton *resendBtn =
         actionBtn(v, L(@"重发", @"Resend"),
-                  NSMakeRect(btnRight - 78, 30, 78, 30), self, @selector(resendHistoryRow:),
+                  NSMakeRect(btnRight - 76, 28, 76, 28), self, @selector(resendHistoryRow:),
                   ARBtnTint, @"paperplane.fill");
     resendBtn.tag = idx;
-    resendBtn.enabled = hasTarget;
+    resendBtn.enabled = hasTarget && ![item[@"status"] isEqual:@"transferred"] && ![item[@"status"] isEqual:@"returned"];
     resendBtn.toolTip = hasTarget
                             ? [NSString stringWithFormat:L(@"重新发给 %@", @"Resend to %@"),
                                                          self.label ?: @""]
                             : L(@"先绑定接收者后再重发", @"Select an active receiver first");
-    btnRight -= 86;
+    if (claimed) {
+        resendBtn.title = L(@"收回", @"Recall");
+        resendBtn.action = @selector(releaseHistoryWork:);
+        resendBtn.symbolName = @"arrow.uturn.backward";
+        resendBtn.enabled = YES;
+        resendBtn.toolTip = L(@"结束当前领取，允许重新分派", @"End this claim before reassigning");
+    }
+    btnRight -= 82;
+
+    ARActionButton *refBtn =
+        actionBtn(v, @"", NSMakeRect(btnRight - 28, 28, 28, 28), self,
+                  @selector(refreshHistoryWork:), ARBtnGhost, @"arrow.clockwise");
+    refBtn.toolTip = L(@"刷新状态", @"Refresh status");
+    btnRight -= 36;
 
     ARActionButton *delBtn =
-        actionBtn(v, @"", NSMakeRect(btnRight - 32, 30, 32, 30), self, @selector(deleteHistoryRow:),
-                  ARBtnDanger, @"trash");
+        actionBtn(v, @"", NSMakeRect(btnRight - 28, 28, 28, 28), self, @selector(deleteHistoryRow:),
+                  ARBtnGhost, @"trash");
     delBtn.tag = idx;
+    delBtn.enabled = !claimed && ![item[@"retention"][@"state"] isEqual:@"active"];
     delBtn.toolTip = L(@"删除这条历史记录", @"Delete this history item");
-    btnRight -= 40;
+    btnRight -= 36;
 
     NSString *title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
-    CGFloat titleX = pad + 84;
+    CGFloat titleX = pad + 68;
     NSTextField *dtTitle =
-        caption(v, title, NSMakeRect(titleX, 31, MAX(80, btnRight - titleX - 4), 26), 18, YES);
-    dtTitle.font = [NSFont systemFontOfSize:18 weight:NSFontWeightBold];
+        caption(v, title, NSMakeRect(titleX, 26, MAX(80, btnRight - titleX - 4), 24), 17.5, YES);
+    dtTitle.font = [NSFont systemFontOfSize:17.5 weight:NSFontWeightBold];
 
     NSMutableArray *meta = [NSMutableArray array];
-    if ([item[@"agent"] length])
-        [meta addObject:item[@"agent"]];
+    if (claimed) {
+        NSInteger minutes = MAX(1,(NSInteger)ceil(([lease[@"expires"] doubleValue] - NSDate.date.timeIntervalSince1970) / 60.0));
+        [meta addObject:[NSString stringWithFormat:L(@"%@ 已领取 · 剩余 %ld 分钟", @"Claimed by %@ · %ld min left"), lease[@"worker"], (long)minutes]];
+    } else if ([item[@"tracked"] boolValue]) {
+        [meta addObject:L(@"等待重新领取", @"Awaiting pickup")];
+    }
+    if ([item[@"agent"] length] && ![item[@"agent"] isEqual:lease[@"worker"]])
+        [meta addObject:item[@"receiver_label"] ?: item[@"agent"]];
     NSInteger shots = [item[@"shot_count"] integerValue];
     NSInteger recs = [item[@"rec_count"] integerValue];
     if (shots > 0)
@@ -1276,21 +1442,54 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *tStr = relativeTimeText([item[@"created"] doubleValue]);
     if (tStr.length)
         [meta addObject:tStr];
-    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(pad, 65, W - pad * 2, 17),
+    caption(v, [meta componentsJoinedByString:@" · "], NSMakeRect(titleX, 52, W - titleX - pad, 17),
             12, NO);
 
-    CGFloat listH = MAX(160, H - 104);
-    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 92, W - pad * 2, listH));
+    CGFloat listH = MAX(160, H - 96);
+    NSScrollView *scroll = scroller(v, NSMakeRect(pad, 84, W - pad * 2, listH));
     NSView *doc = scroll.documentView;
     CGFloat cardW = W - pad * 2;
     CGFloat y = 4;
+
+    NSDictionary *retention = item[@"retention"];
+    if (retention) {
+        NSString *state = retention[@"state"];
+        NSString *reason;
+        if ([state isEqual:@"active"])
+            reason = L(@"任务正在处理，暂时无法清理", @"Protected while work is in progress");
+        else if ([state isEqual:@"pending"])
+            reason = L(@"仍有待处理事项，自动清理会跳过", @"Pending work is skipped by auto-cleanup");
+        else if ([state isEqual:@"scheduled"]) {
+            NSDate *eligible = [NSDate dateWithTimeIntervalSince1970:[retention[@"eligible_at"] doubleValue]];
+            NSString *date = [NSDateFormatter localizedStringFromDate:eligible dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
+            reason = [NSString stringWithFormat:L(@"预计 %@ 后自动清理", @"Eligible for cleanup after %@"), date];
+        } else
+            reason = L(@"不会自动清理", @"Auto-cleanup is off for this record");
+        NSString *project = item[@"project"];
+        if (project.length) {
+            ARActionButton *clear = actionBtn(doc,L(@"清理此项目…",@"Clean project…"),
+                NSMakeRect(cardW-147,y,147,26),self,@selector(clearHistoryProject:),ARBtnSecondary,@"folder");
+            clear.enabled = !self.pruningStorage;
+            clear.identifier = project;
+            clear.toolTip = project;
+            reason = [NSString stringWithFormat:@"%@ · %@",reason,project.lastPathComponent];
+        }
+        NSTextField *privacy = caption(doc,reason,NSMakeRect(2,y+3,cardW-(project.length ? 158 : 4),20),12,NO);
+        privacy.toolTip = reason;
+        y += 36;
+    }
 
     NSArray *entries = [item[@"entries"] isKindOfClass:NSArray.class] ? item[@"entries"] : @[];
     NSInteger num = 1;
     for (NSDictionary *entry in entries) {
         BOOL isRec = [entry[@"type"] isEqual:@"recording"];
         NSString *noteText = entry[@"text"] ?: @"";
+        if ([entry[@"progress"] length]) {
+            NSDictionary *states = @{@"received":L(@"已领取",@"Received"), @"working":L(@"处理中",@"Working"), @"question":L(@"需要确认",@"Question"), @"failed":L(@"失败",@"Failed"), @"ready":L(@"已处理",@"Ready")};
+            noteText = [NSString stringWithFormat:@"%@ · %@  %@", states[entry[@"progress"]] ?: @"", entry[@"reply"] ?: @"", noteText];
+        }
         NSString *ctx = entry[@"context"] ?: @"";
+        if ([entry[@"source_label"] length]) ctx=ctx.length ? [NSString stringWithFormat:@"%@ · %@",entry[@"source_label"],ctx] : entry[@"source_label"];
         NSString *ocr = entry[@"ocr_text"] ?: @"";
         NSString *cropPath = entry[@"crop_path"] ?: @"";
         NSString *videoPath = entry[@"video_path"] ?: @"";
@@ -1370,6 +1569,18 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             openImg.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
             openImg.identifier = cropPath;
             rightBtnX -= 94;
+        }
+        BOOL canAnswer = [entry[@"progress"] isEqual:@"question"];
+        if ([entry[@"comment_id"] length] && ([item[@"kind"] isEqual:@"desktop"] || canAnswer)) {
+            BOOL done = [entry[@"status"] isEqual:@"accepted"];
+            BOOL follow = [entry[@"follow_up"] length] > 0;
+            ARActionButton *review = actionBtn(card, done ? L(@"已通过", @"Accepted") : follow ? L(@"已打回", @"Reopened") : L(@"验收", @"Verify"),
+                NSMakeRect(rightBtnX - 90, innerY - 1, 86, 24), self, @selector(reviewSingleEntry:), ARBtnSecondary, @"checkmark.circle");
+            if ([item[@"status"] isEqual:@"transferred"]) review.title=L(@"已转交",@"Moved");
+            else if (canAnswer) { review.title = L(@"回复",@"Reply"); review.symbolName=@"arrowshape.turn.up.left"; }
+            review.identifier = entry[@"comment_id"];
+            review.enabled = ![item[@"status"] isEqual:@"transferred"] && !done && !follow && (canAnswer || ![item[@"tracked"] boolValue]);
+            rightBtnX -= 96;
         }
         if (ctx.length && rightBtnX > ctxX + 40) {
             caption(card, ctx, NSMakeRect(ctxX, innerY + 3, rightBtnX - ctxX - 6, 18), 11.5, NO);
@@ -1456,9 +1667,60 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         num++;
     }
 
-    if (!entries.count) {
-        caption(doc, L(@"该记录暂无明细内容。", @"No detailed items found."),
-                NSMakeRect(12, 24, cardW - 24, 22), 13, NO);
+    NSArray *activities = [item[@"activity"] isKindOfClass:NSArray.class] ? item[@"activity"] : @[];
+    if (activities.count) {
+        caption(doc,L(@"处理记录",@"Activity"),NSMakeRect(2,y+6,cardW-4,22),14,YES);
+        y += 36;
+        NSDictionary *labels = @{
+            @"transferred":L(@"已转交新会话",@"Transferred"),
+            @"submitted":L(@"已提交",@"Submitted"), @"retry":L(@"重试投递",@"Retried"),
+            @"claimed":L(@"已领取",@"Claimed"), @"received":L(@"已读",@"Received"),
+            @"renewed":L(@"延长处理时间",@"Renewed"), @"expired":L(@"领取到期",@"Expired"),
+            @"released":L(@"用户已收回",@"Recalled"), @"handback":L(@"已交回",@"Handed back"),
+            @"reassigned":L(@"重新分派",@"Reassigned"), @"superseded":L(@"原批次已结束",@"Superseded"),
+            @"working":L(@"处理中",@"Working"), @"question":L(@"提问",@"Question"), @"answer":L(@"回复",@"Reply"),
+            @"failed":L(@"处理失败",@"Failed"), @"ready":L(@"已处理",@"Ready"), @"verified":L(@"已对比",@"Compared"),
+            @"completed":L(@"处理完成",@"Completed"), @"revision":L(@"已交付修订",@"Revised"),
+            @"accepted":L(@"已通过",@"Accepted"), @"rejected":L(@"已打回",@"Rejected"), @"reopened":L(@"重新打开",@"Reopened"),
+            @"delivery_sent":L(@"已投递",@"Sent"), @"delivery_launched":L(@"已启动接收程序",@"Launched"),
+            @"delivery_blocked":L(@"未发出",@"Blocked"), @"delivery_uncertain":L(@"待确认投递",@"Check delivery")
+        };
+        for (NSDictionary *event in activities.reverseObjectEnumerator) {
+            NSString *action = event[@"action"];
+            NSMutableArray *parts = [NSMutableArray arrayWithObject:relativeTimeText([event[@"at"] doubleValue]) ?: @""];
+            if ([event[@"actor"] length]) [parts addObject:event[@"actor"]];
+            if ([event[@"comment_id"] length]) {
+                NSInteger pos = 1;
+                for (NSDictionary *entry in entries) {
+                    if ([entry[@"comment_id"] isEqual:event[@"comment_id"]]) {
+                        [parts addObject:[NSString stringWithFormat:@"#%ld",(long)pos]];
+                        break;
+                    }
+                    pos++;
+                }
+            }
+            [parts addObject:labels[action] ?: action ?: @""];
+            caption(doc,[parts componentsJoinedByString:@" · "],NSMakeRect(2,y,cardW-4,20),12,NO);
+            y += 23;
+            if ([event[@"message"] length]) {
+                NSTextField *msg = [NSTextField wrappingLabelWithString:event[@"message"]];
+                msg.font = [NSFont systemFontOfSize:13];
+                msg.selectable = YES;
+                CGFloat mh = [msg.cell cellSizeForBounds:NSMakeRect(0,0,cardW-24,CGFLOAT_MAX)].height + 4;
+                msg.frame = NSMakeRect(12,y,cardW-24,MAX(20,mh));
+                [doc addSubview:msg];
+                y += NSHeight(msg.frame)+4;
+            }
+        }
+    }
+    if (!entries.count && !activities.count) {
+        ARCardView *emptyCard = cardBox(doc, NSMakeRect(0, y + 12, cardW, 118));
+        iconBadge(emptyCard, @"doc.text", NSColor.secondaryLabelColor,
+                  NSMakeRect(floor((cardW - 34) * 0.5), 22, 34, 34));
+        NSTextField *el = caption(emptyCard, L(@"该记录暂无明细内容", @"No detailed items found"),
+                                  NSMakeRect(20, 68, cardW - 40, 20), 13.5, NO);
+        el.alignment = NSTextAlignmentCenter;
+        y += 140;
     }
     doc.frame = NSMakeRect(0, 0, W - pad * 2, MAX(listH, y + 12));
 }
@@ -1480,14 +1742,37 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         caption(v, L(@"最近发送", @"History"), NSMakeRect(pad + 42, 26, 260, 26), 20, YES);
     hTitle.font = [NSFont systemFontOfSize:20 weight:NSFontWeightBold];
     caption(v,
-            L(@"点击任意记录查看全部截图、录屏与批注详情，或一键重发 / 复制 Markdown",
-              @"Click any batch to view screenshots & notes, resend to another agent, or copy Markdown"),
+            L(@"查看历史截图、录屏批次，支持重发或复制 Markdown",
+              @"Browse sent batches, inspect captures, resend, or copy Markdown"),
             NSMakeRect(pad + 42, 52, W - pad * 2 - 140, 17), 12, NO);
-    actionBtn(v, L(@"刷新", @"Refresh"), NSMakeRect(W - pad - 82, 31, 82, 28), self,
-              @selector(showHistory:), ARBtnSecondary, @"arrow.clockwise");
+    actionBtn(v, L(@"刷新", @"Refresh"), NSMakeRect(W - pad - 80, 31, 80, 28), self,
+              @selector(showHistory:), ARBtnSubtle, @"arrow.clockwise");
 
+    // Bespoke Craft segmented pill bar (high-contrast active pill in both Light & Dark)
+    CGFloat segW = 248.0;
+    ARDynamicBox *segTrack = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(W - pad - segW, 85, segW, 32)];
+    segTrack.flippedCoords = YES;
+    segTrack.cornerRadius = 9.0;
+    segTrack.bgColor = arSubtleSurface();
+    segTrack.borderColor = arCardBorder();
+    segTrack.borderWidth = 0.85;
+    [v addSubview:segTrack];
+    NSArray<NSString *> *segLabels = @[ L(@"全部", @"All"), L(@"处理中", @"Active"),
+                                        L(@"待验收", @"Verify"), L(@"已通过", @"Done") ];
+    CGFloat eachW = floor((segW - 6.0) / 4.0);
+    for (NSInteger si = 0; si < 4; si++) {
+        BOOL sel = (self.historyFilter == si);
+        ARActionButton *sb = actionBtn(segTrack, segLabels[si],
+                                       NSMakeRect(3 + si * eachW, 3, eachW, 26), self,
+                                       @selector(selectHistoryFilterBtn:),
+                                       sel ? ARBtnSubtle : ARBtnGhost, nil);
+        sb.tag = si;
+        sb.activeState = sel;
+        sb.cornerRadius = 6.5;
+        sb.font = [NSFont systemFontOfSize:11.5 weight:sel ? NSFontWeightSemibold : NSFontWeightMedium];
+    }
     ARSearchBar *hsb =
-        [[ARSearchBar alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2, 34)];
+        [[ARSearchBar alloc] initWithFrame:NSMakeRect(pad, 84, W - pad * 2 - segW - 10, 34)];
     hsb.field.placeholderString =
         L(@"搜索历史批注内容、应用或 Agent", @"Search history notes, apps, or agents");
     hsb.field.stringValue = savedQ;
@@ -1502,6 +1787,14 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     self.historyScroll = scroller(v, NSMakeRect(pad, listTop, W - pad * 2, listH));
     [self drawHistoryListRows];
 }
+- (void)selectHistoryFilterBtn:(NSButton *)sender {
+    self.historyFilter = sender.tag;
+    [self drawHistory];
+}
+- (void)filterHistory:(NSSegmentedControl *)sender {
+    self.historyFilter = sender.selectedSegment;
+    [self drawHistoryListRows];
+}
 - (void)drawHistoryListRows {
     if (!self.historyScroll)
         return;
@@ -1513,6 +1806,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSInteger n = 0;
     for (NSInteger rawIdx = 0; rawIdx < (NSInteger)self.historyItems.count; rawIdx++) {
         NSDictionary *item = self.historyItems[rawIdx];
+        NSInteger state = [item[@"status"] isEqual:@"transferred"] ? 0 : [item[@"status"] isEqual:@"approved"] ? 3 : [item[@"completed"] boolValue] ? 2 : 1;
+        if (self.historyFilter && state != self.historyFilter) continue;
         if (q.length) {
             NSString *hay = [NSString stringWithFormat:@"%@ %@ %@ %@",
                                                        item[@"preview"] ?: @"",
@@ -1530,20 +1825,37 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                         [NSFileManager.defaultManager isReadableFileAtPath:thumbPath];
         CGFloat textX = 14;
         if (hasThumb) {
-            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 11, 78, 52)];
-            iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-            iv.wantsLayer = YES;
-            iv.layer.cornerRadius = 7;
-            iv.layer.backgroundColor = arStageBg().CGColor;
-            iv.layer.masksToBounds = YES;
-            iv.layer.borderWidth = 0.8;
-            iv.layer.borderColor = arCardBorder().CGColor;
-            [r addSubview:iv];
+            ARDynamicBox *stage=[[ARDynamicBox alloc] initWithFrame:NSMakeRect(12,11,78,52)];
+            stage.cornerRadius=7;
+            stage.bgColor=arStageBg();
+            stage.borderWidth=.8;
+            stage.borderColor=arCardBorder();
+            stage.wantsLayer=YES;
+            stage.layer.cornerRadius=7;
+            stage.layer.masksToBounds=YES;
+            [r addSubview:stage];
+            NSImageView *iv=[[NSImageView alloc] initWithFrame:NSInsetRect(stage.bounds,2,2)];
+            iv.imageScaling=NSImageScaleProportionallyUpOrDown;
+            iv.wantsLayer=YES;
+            iv.layer.cornerRadius=5;
+            iv.layer.masksToBounds=YES;
+            [stage addSubview:iv];
             __weak NSImageView *weakIv = iv;
             arLoadThumbAsync(thumbPath, 180, ^(NSImage *img) {
               weakIv.image = img;
             });
             textX = 102;
+        } else {
+            NSString *agRaw = [(item[@"agent"] ?: @"") lowercaseString];
+            NSString *agKey = [agRaw containsString:@"claude"] ? @"claude"
+                            : ([agRaw containsString:@"codex"] ? @"codex"
+                            : ([agRaw containsString:@"opencode"] ? @"opencode"
+                            : ([agRaw containsString:@"t3"] ? @"t3"
+                            : ([agRaw containsString:@"gemini"] ? @"gemini"
+                            : ([agRaw containsString:@"agy"] ? @"agy"
+                            : ([agRaw containsString:@"pi"] ? @"pi" : @"manual"))))));
+            agentIconBadge(r, agKey, nil, @"doc.text", NSMakeRect(14, 21, 32, 32));
+            textX = 56;
         }
 
         NSString *title = item[@"preview"];
@@ -1551,28 +1863,48 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             title = item[@"name"] ?: L(@"桌面批注", @"Desktop Annotation");
         caption(r, title, NSMakeRect(textX, 13, rowW - textX - 196, 20), 13.5, YES);
 
+        NSColor *aaGreen = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0],
+                                          [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]);
+        NSColor *aaAmber = arDynamicColor([NSColor colorWithRed:0.706 green:0.325 blue:0.035 alpha:1.0],
+                                          [NSColor colorWithRed:0.984 green:0.749 blue:0.141 alpha:1.0]);
         NSString *statusLabel = L(@"已记录", @"Saved");
         NSColor *statusColor = NSColor.secondaryLabelColor;
-        if ([item[@"completed"] boolValue]) {
-            statusLabel = L(@"已完成", @"Done");
-            statusColor = NSColor.systemGreenColor;
-        } else if ([item[@"delivery"] isEqual:@"sent"] || [item[@"delivery"] isEqual:@"launched"]) {
-            statusLabel = L(@"已送达", @"Sent");
+        if ([item[@"status"] isEqual:@"returned"]) {
+            statusLabel=L(@"已打回",@"Returned");
+        } else if (state==0) {
+            statusLabel=L(@"已转交",@"Moved");
+        } else if (state == 3) {
+            statusLabel = L(@"已通过", @"Done");
+            statusColor = aaGreen;
+        } else if (state == 2) {
+            statusLabel = L(@"待验收", @"Verify");
+            statusColor = aaGreen;
+        } else if ([item[@"lease"] isKindOfClass:NSDictionary.class] && [item[@"lease"][@"worker"] length]) {
+            statusLabel = L(@"已领取", @"Claimed");
+            statusColor = arAccentBlue();
+        } else if ([item[@"tracked"] boolValue]) {
+            statusLabel = L(@"待领取", @"Open");
+            statusColor = aaAmber;
+        } else if ([item[@"delivery"] isEqual:@"launched"]) {
+            statusLabel = L(@"已启动", @"Started");
+        } else if ([item[@"delivery"] isEqual:@"sent"]) {
+            statusLabel = L(@"已发出", @"Sent");
             statusColor = arAccentBlue();
         } else if ([item[@"delivery"] isEqual:@"local"]) {
-            statusLabel = L(@"已复制", @"Copied");
+            statusLabel = L(@"本地", @"Local");
             statusColor = NSColor.secondaryLabelColor;
         } else if ([item[@"delivery"] isEqual:@"blocked"] || [item[@"delivery"] isEqual:@"uncertain"]) {
             statusLabel = L(@"待确认", @"Pending");
-            statusColor = NSColor.systemOrangeColor;
+            statusColor = aaAmber;
         }
         pillBadge(r, statusLabel, NSMakeRect(rowW - 196, 27, 58, 20), statusColor,
                   [statusColor colorWithAlphaComponent:0.13]);
         ARActionButton *cpBtn =
-            actionBtn(r, L(@"复制 MD", @"Copy MD"), NSMakeRect(rowW - 130, 24, 96, 26), self,
-                      @selector(copyHistoryRow:), ARBtnSecondary, @"doc.on.doc");
+            actionBtn(r, L(@"复制 MD", @"Copy MD"), NSMakeRect(rowW - 130, 24, 94, 26), self,
+                      @selector(copyHistoryRow:), ARBtnSubtle, @"doc.on.doc");
         cpBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         cpBtn.tag = rawIdx;
+        cpBtn.enabled=state!=0;
         cpBtn.identifier = @"copyBtn";
         NSImageView *chev = [NSImageView
             imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right"
@@ -1583,7 +1915,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
 
         NSMutableArray *meta = [NSMutableArray array];
         if ([item[@"agent"] length])
-            [meta addObject:item[@"agent"]];
+            [meta addObject:item[@"receiver_label"] ?: item[@"agent"]];
         NSInteger shots = [item[@"shot_count"] integerValue];
         NSInteger recs = [item[@"rec_count"] integerValue];
         if (shots > 0)
@@ -1633,32 +1965,74 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         L(@"将同时清理对应的本地截图和录屏缓存，且无法恢复。",
           @"This permanently removes its saved screenshots and recordings.");
     confirm.alertStyle = NSAlertStyleWarning;
-    [confirm addButtonWithTitle:L(@"删除", @"Delete")];
     [confirm addButtonWithTitle:L(@"取消", @"Cancel")];
-    if ([confirm runModal] != NSAlertFirstButtonReturn)
+    [confirm addButtonWithTitle:L(@"删除", @"Delete")].hasDestructiveAction = YES;
+    if ([confirm runModal] != NSAlertSecondButtonReturn)
         return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"delete_history", @"id" : rid}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
-            self.storageStats = reply;
-            NSMutableArray *updated = [self.historyItems mutableCopy];
-            if (sender.tag < (NSInteger)updated.count)
-                [updated removeObjectAtIndex:sender.tag];
-            self.historyItems = updated;
-            self.selectedHistoryIndex = -1;
-            if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-                self.pendingVerifyInfo = nil;
-                [self layoutFloatingDock];
-                [self syncFloatingDock];
-            }
-            arHaptic(NSHapticFeedbackPatternGeneric);
-            [self drawHistory];
-        } else {
-            alert(L(@"删除失败", @"Delete Failed"), reply[@"error"] ?: @"");
+    NSMutableDictionary *command = [@{@"client":@"delete_history",@"id":rid} mutableCopy];
+    if (item[@"revision"]) command[@"revision"] = item[@"revision"];
+    [self performClientAction:command done:^(NSDictionary *reply){
+        if (reply[@"error"]) {
+            alert(L(@"删除失败", @"Delete Failed"), reply[@"error"]);
+            return;
         }
-      });
-    });
+        self.storageStats = reply;
+        // An asynchronous refresh can move the row or open a different review.
+        NSMutableArray *updated = [self.historyItems mutableCopy];
+        for (NSUInteger i=0;i<updated.count;i++) {
+            if (![updated[i][@"id"] isEqual:rid]) continue;
+            [updated removeObjectAtIndex:i];
+            if (self.selectedHistoryIndex==(NSInteger)i)
+                self.selectedHistoryIndex=-1;
+            else if (self.selectedHistoryIndex>(NSInteger)i)
+                self.selectedHistoryIndex--;
+            break;
+        }
+        self.historyItems = updated;
+        if ([self.pendingVerifyInfo[@"id"] isEqual:rid]) {
+            self.pendingVerifyInfo = nil;
+            [self layoutFloatingDock];
+            [self syncFloatingDock];
+        }
+        if ([reply[@"failed_folders"] integerValue])
+            alert(L(@"部分附件未移除",@"Some files remain"),
+                L(@"记录已删除。请检查磁盘权限，再到设置中预览并清理剩余附件。",
+                  @"The record was removed. Check disk permissions and retry cleanup in Settings."));
+        else arHaptic(NSHapticFeedbackPatternGeneric);
+        if (self.showingHistory) [self drawHistory];
+    }];
+}
+- (void)refreshHistoryWork:(id)sender {
+    if (self.selectedHistoryIndex < 0 || self.selectedHistoryIndex >= (NSInteger)self.historyItems.count) return;
+    NSString *rid = self.historyItems[self.selectedHistoryIndex][@"id"];
+    [self clientRequest:@{@"client":@"history",@"limit":@100} done:^(NSDictionary *reply){
+        if (!self.showingHistory || self.selectedHistoryIndex < 0 ||
+            self.selectedHistoryIndex >= (NSInteger)self.historyItems.count ||
+            ![self.historyItems[self.selectedHistoryIndex][@"id"] isEqual:rid]) return;
+        if (reply[@"error"]) { alert(@"AgentReview",reply[@"error"]); return; }
+        self.historyItems = reply[@"items"] ?: @[];
+        self.selectedHistoryIndex = -1;
+        for (NSInteger n=0; n<(NSInteger)self.historyItems.count; n++) {
+            if ([self.historyItems[n][@"id"] isEqual:rid]) { self.selectedHistoryIndex=n; break; }
+        }
+        [self drawHistory];
+    }];
+}
+- (void)releaseHistoryWork:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count) return;
+    NSDictionary *item = self.historyItems[sender.tag];
+    NSAlert *prompt = [NSAlert new];
+    prompt.messageText = L(@"收回这批反馈？",@"Recall this batch?");
+    prompt.informativeText = L(@"旧处理者将无法再提交结果。已开始的文件编辑仍可能继续，请先确认对方已经停止。",
+                               @"The previous worker can no longer submit. Confirm they stopped editing any files first.");
+    [prompt addButtonWithTitle:L(@"取消",@"Cancel")];
+    [prompt addButtonWithTitle:L(@"收回",@"Recall")];
+    if ([prompt runModal] != NSAlertSecondButtonReturn) return;
+    [self performClientAction:@{@"client":@"release_work",@"id":item[@"id"],@"batch":item[@"batch"],@"claim_id":item[@"lease"][@"claim_id"] ?: @""}
+        done:^(NSDictionary *reply){
+            if (reply[@"error"]) alert(@"AgentReview",reply[@"error"]);
+            [self refreshHistoryWork:nil];
+        }];
 }
 - (void)resendHistoryRow:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
@@ -1667,49 +2041,57 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *rid = item[@"id"] ?: @"";
     if (!rid.length || !self.target.length)
         return;
-    sender.enabled = NO;
-    NSString *prevTitle = sender.title;
-    sender.title = L(@"发送中…", @"Sending…");
-    [sender setNeedsDisplay:YES];
-    NSString *target = self.target;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply =
-          [self bridge:@{@"client" : @"resend_history", @"id" : rid, @"target" : target}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        sender.enabled = YES;
-        if ([reply[@"ok"] boolValue]) {
-            arHaptic(NSHapticFeedbackPatternGeneric);
-            NSMutableArray *updated = [self.historyItems mutableCopy];
-            if (sender.tag >= 0 && sender.tag < (NSInteger)updated.count) {
-                NSMutableDictionary *patched = [updated[sender.tag] mutableCopy];
-                patched[@"delivery"] = reply[@"delivery"] ?: @"sent";
-                if ([reply[@"agent"] length])
-                    patched[@"agent"] = reply[@"agent"];
-                patched[@"delivery_error"] = @"";
-                updated[sender.tag] = patched;
-                self.historyItems = updated;
+    NSString *target=[self currentDestination];
+    if (!target.length || self.sending || [item[@"status"] isEqual:@"transferred"]) return;
+    BOOL same=[item[@"receiver_hash"] isEqual:arImageDigest([target dataUsingEncoding:NSUTF8StringEncoding])];
+    NSAlert *confirm = [NSAlert new];
+    confirm.messageText=[NSString stringWithFormat:same ? L(@"重新发给 %@？",@"Resend to %@?") :
+        L(@"转交给 %@？",@"Transfer to %@?"),self.label ?: @""];
+    NSString *scope=[item[@"remaining"] integerValue]>0 ?
+        L(@"只发未完成的意见和附件。",@"Only pending notes and attachments will be sent.") :
+        L(@"已完成的意见会重新打开。",@"Finished notes will be reopened.");
+    NSString *handling=same ?
+        L(@"会保留讨论记录。请先确认原会话是否已收到。",@"Discussion stays attached. Check whether it already arrived.") :
+        L(@"新会话会得到独立副本，不含原讨论、窗口文字、OCR 和源码候选。原批次将停止接收进度。",
+          @"A separate copy omits prior discussion, window text, OCR and source hints. The previous batch will stop receiving updates.");
+    NSString *files=[item[@"kind"] isEqual:@"document"] ?
+        L(@"\n\n修订文档需要附上当前完整文件，包括未标注的页面。",
+          @"\n\nRevision includes the entire current file, including unmarked pages.") :
+        L(@"\n\n请检查截图和录屏本身是否含有隐私信息。",@"\n\nCheck the images and recordings for private content.");
+    confirm.informativeText=[NSString stringWithFormat:@"%@ %@%@",scope,handling,files];
+    [confirm addButtonWithTitle:L(@"取消",@"Cancel")];
+    [confirm addButtonWithTitle:same ? L(@"重发",@"Resend") : L(@"转交",@"Transfer")];
+    if ([confirm runModal]!=NSAlertSecondButtonReturn || ![target isEqual:[self currentDestination]]) return;
+    self.sending=YES;
+    sender.enabled=NO;
+    NSString *title=sender.title;
+    sender.title=L(@"发送中…",@"Sending…");
+    [self updateBadgeTitle];
+    [self performClientAction:@{@"client":@"resend_history",@"id":rid,@"target":target,@"revision":item[@"revision"] ?: @""}
+        done:^(NSDictionary *reply) {
+            self.sending=NO;
+            [self updateBadgeTitle];
+            sender.enabled=YES;
+            sender.title=title;
+            if (self.showingHistory) [self refreshHistoryWork:nil];
+            if (reply[@"error"]) {
+                alert(L(@"没有重发",@"Could not resend"),reply[@"error"]);
+            } else if (![reply[@"ok"] boolValue]) {
+                alert(L(@"投递未确认",@"Check delivery"),reply[@"delivery_error"] ?:
+                    L(@"请在最近发送中查看结果。",@"See History for the result."));
+            } else if ([reply[@"delivery"] isEqual:@"launched"]) {
+                [self flashDockToast:L(@"已启动终端，等待接收",@"Terminal opened. Awaiting receipt.")];
+            } else {
+                arHaptic(NSHapticFeedbackPatternGeneric);
+                [self flashDockToast:same ? L(@"✓ 已重发",@"✓ Resent") : L(@"✓ 已转交，请查看新记录",@"✓ Transferred. See the new record.")];
             }
-            sender.title = L(@"已重发 ✓", @"Sent ✓");
-            [self flashDockToast:L(@"✓ 已重发", @"✓ Resent")];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.8 * NSEC_PER_SEC),
-                           dispatch_get_main_queue(), ^{
-                             sender.title = prevTitle;
-                             [sender setNeedsDisplay:YES];
-                           });
-        } else {
-            sender.title = prevTitle;
-            alert(L(@"重发未送达", @"Resend Failed"),
-                  reply[@"delivery_error"] ?: reply[@"error"]
-                      ?: L(@"请检查目标 Agent 是否在线。", @"Check if target agent is reachable."));
-        }
-        [sender setNeedsDisplay:YES];
-      });
-    });
+        }];
 }
 - (void)copyHistoryRow:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
         return;
     NSDictionary *item = self.historyItems[sender.tag];
+    if ([item[@"status"] isEqual:@"transferred"] || [item[@"status"] isEqual:@"returned"]) return;
     NSString *md = item[@"markdown"] ?: item[@"message"] ?: @"";
     if (!md.length)
         return;
@@ -1734,12 +2116,74 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
           targetBtn.title = prevTitle ?: L(@"复制 MD", @"Copy MD");
     });
 }
+- (void)showPairedBrowsers:(NSArray<NSDictionary *> *)sessions {
+    if (!sessions.count) {
+        alert(L(@"暂无浏览器连接", @"No browser connections"),
+              L(@"用 agentreview browser 打开审阅后，可在这里断开访问。",
+                @"Open a review with agentreview browser to manage its access here."));
+        return;
+    }
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = [NSString stringWithFormat:L(@"已配对的浏览器（%lu）", @"Browser connections (%lu)"),
+                         (unsigned long)sessions.count];
+    sheet.informativeText = L(@"选择要断开的连接。断开后需要重新配对，已下载的副本会保留。",
+        @"Disconnect a window to require a new pairing. Downloaded copies remain on that device.");
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,386,28) pullsDown:NO];
+    picker.identifier=@"pairedBrowsers";
+    [picker setAccessibilityLabel:L(@"浏览器、访问范围和到期时间", @"Browser, access and expiry")];
+    NSDateFormatter *fmt=[NSDateFormatter new];
+    fmt.dateStyle=NSDateFormatterShortStyle;
+    fmt.timeStyle=NSDateFormatterShortStyle;
+    for (NSDictionary *item in sessions) {
+        NSString *scope = item[@"scope"], *key = item[@"id"];
+        NSString *name = [scope isEqual:@"*"] ? L(@"全部审阅", @"All reviews") :
+            [NSString stringWithFormat:L(@"审阅 %@", @"Review %@"), [scope substringToIndex:MIN(scope.length,8)]];
+        NSDate *expiry=[NSDate dateWithTimeIntervalSince1970:[item[@"expires"] doubleValue]];
+        NSString *title=[NSString stringWithFormat:L(@"%@ · %@ · %@ 到期 · %@", @"%@ · %@ · until %@ · %@"),
+            item[@"browser"], name, [fmt stringFromDate:expiry], [key substringToIndex:MIN(key.length,6)]];
+        NSMenuItem *choice=[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        choice.representedObject=key;
+        [picker.menu addItem:choice];
+    }
+    [picker selectItemAtIndex:0];
+    sheet.accessoryView=picker;
+    [sheet addButtonWithTitle:L(@"取消", @"Cancel")];
+    [sheet addButtonWithTitle:L(@"断开所选", @"Disconnect")];
+    if (sessions.count>1) [sheet addButtonWithTitle:L(@"断开列表全部", @"Disconnect listed")];
+    NSModalResponse answer=[sheet runModal];
+    if (answer!=NSAlertSecondButtonReturn && answer!=NSAlertThirdButtonReturn) return;
+    NSArray *ids=answer==NSAlertThirdButtonReturn ? [sessions valueForKey:@"id"] : @[picker.selectedItem.representedObject];
+    [self performClientAction:@{@"client":@"revoke_browser",@"ids":ids} done:^(NSDictionary *reply){
+        if (reply[@"error"]) {
+            alert(L(@"无法断开连接", @"Could not disconnect"),reply[@"error"]);
+            return;
+        }
+        NSInteger count=[reply[@"revoked"] integerValue];
+        [self showFloatingHudToast:count ? [NSString stringWithFormat:L(@"已断开 %ld 个连接", @"Disconnected %ld connection(s)"),(long)count]
+             : L(@"连接已经失效", @"Connection already expired")];
+    }];
+}
+- (void)manageBrowsers:(NSButton *)sender {
+    sender.enabled=NO;
+    [self performClientAction:@{@"client":@"browser_sessions"} done:^(NSDictionary *result){
+        sender.enabled=YES;
+        if (!self.client.isVisible || !self.showingSettings) return;
+        if (result[@"error"]) alert(L(@"无法读取浏览器连接", @"Could not list connections"),result[@"error"]);
+        else [self showPairedBrowsers:result[@"sessions"]];
+    }];
+}
 - (void)general:(id)sender {
     if (self.binding)
         return;
     if (self.agentRows.count)
         self.loadID++;
     [self stopLiveSessionsTimer];
+    CGFloat savedY=0;
+    if (self.showingSettings) {
+        for (NSView *view in self.detail.subviews)
+            if ([view.identifier isEqual:@"settingsScroll"])
+                savedY=((NSScrollView *)view).contentView.bounds.origin.y;
+    }
     self.showingSettings = YES;
     self.showingHistory = NO;
     [self drawSidebar];
@@ -1757,116 +2201,136 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
 
     CGFloat footY = H - 64;
     NSScrollView *scroll = scroller(v, NSMakeRect(0, 78, W, MAX(120, footY - 82)));
+    scroll.identifier=@"settingsScroll";
     NSView *body = scroll.documentView;
     CGFloat bw = W - pad * 2;
     CGFloat y = 6;
     CGFloat ip = 16; // inner card horizontal padding
 
     // Card 1: Floating Dock
-    caption(body, L(@"悬浮条", @"FLOATING DOCK"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
+    caption(body, L(@"悬浮条", @"FLOATING DOCK"), NSMakeRect(pad + 4, y, 260, 15), 11, YES)
         .textColor = NSColor.tertiaryLabelColor;
-    y += 22;
+    y += 20;
     NSUInteger hiddenCnt = arHiddenDockApps().count;
-    CGFloat dockH = hiddenCnt > 0 ? 142 : 98;
+    CGFloat dockH = hiddenCnt > 0 ? 132 : 88;
     ARCardView *dockCard = cardBox(body, NSMakeRect(pad, y, bw, dockH));
-    NSSwitch *toggle = [[NSSwitch alloc] initWithFrame:NSMakeRect(bw - ip - 42, 13, 42, 24)];
+    NSSwitch *toggle = [[NSSwitch alloc] initWithFrame:NSMakeRect(bw - ip - 42, 10, 42, 24)];
     toggle.state =
         self.dockEnabled && !self.dockDismissed ? NSControlStateValueOn : NSControlStateValueOff;
     toggle.target = self;
     toggle.action = @selector(toggleDockEnabled:);
     [dockCard addSubview:toggle];
     caption(dockCard, L(@"自动显示在当前应用上方", @"Auto-show floating dock on active windows"),
-            NSMakeRect(ip, 15, bw - ip * 2 - 54, 19), 13, NO)
+            NSMakeRect(ip, 12, bw - ip * 2 - 54, 19), 13, NO)
         .textColor = NSColor.labelColor;
-    hairline(dockCard, ip, 49, bw - ip * 2);
+    hairline(dockCard, ip, 44, bw - ip * 2);
     caption(dockCard,
             L(@"拖动左侧六个点调整位置 · 右键可按应用屏蔽",
               @"Drag the six dots to move · right-click dock to hide per app"),
-            NSMakeRect(ip, 64, bw - ip * 2 - 134, 18), 12.5, NO);
+            NSMakeRect(ip, 57, bw - ip * 2 - 134, 18), 12.0, NO);
     actionBtn(dockCard, L(@"恢复默认位置", @"Reset Position"),
-              NSMakeRect(bw - ip - 118, 59, 118, 28), self, @selector(resetPlacement:),
+              NSMakeRect(bw - ip - 118, 52, 118, 28), self, @selector(resetPlacement:),
               ARBtnSecondary, @"arrow.counterclockwise");
     if (hiddenCnt > 0) {
-        hairline(dockCard, ip, 97, bw - ip * 2);
+        hairline(dockCard, ip, 88, bw - ip * 2);
         caption(dockCard,
                 [NSString stringWithFormat:L(@"已屏蔽 %lu 个应用的悬浮条",
                                              @"Dock hidden in %lu app(s)"),
                                            (unsigned long)hiddenCnt],
-                NSMakeRect(ip, 111, bw - ip * 2 - 140, 18), 12.5, NO);
+                NSMakeRect(ip, 101, bw - ip * 2 - 140, 18), 12.0, NO);
         actionBtn(dockCard, L(@"清除屏蔽", @"Clear Hidden"),
-                  NSMakeRect(bw - ip - 118, 106, 118, 28), self, @selector(clearHiddenDockApps:),
+                  NSMakeRect(bw - ip - 118, 96, 118, 28), self, @selector(clearHiddenDockApps:),
                   ARBtnSubtle, @"eye");
     }
-    y += dockH + 18;
+    y += dockH + 14;
 
-    // Card 2: Permissions & Signing
-    caption(body, L(@"系统权限与签名", @"PERMISSIONS & SIGNING"), NSMakeRect(pad + 4, y, 280, 16),
+    // Card 2: Permissions & Signing (unified Apple Settings Title + inline status pill + Subtitle)
+    caption(body, L(@"系统权限与签名", @"PERMISSIONS & SIGNING"), NSMakeRect(pad + 4, y, 280, 15),
             11, YES)
         .textColor = NSColor.tertiaryLabelColor;
-    y += 22;
-    ARCardView *permCard = cardBox(body, NSMakeRect(pad, y, bw, 148));
+    y += 20;
+    self.lastScreenGrant = CGPreflightScreenCaptureAccess();
+    self.lastAXGrant = AXIsProcessTrusted();
+    NSColor *aaGreen = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0],
+                                      [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]);
+    NSColor *aaAmber = arDynamicColor([NSColor colorWithRed:0.706 green:0.325 blue:0.035 alpha:1.0],
+                                      [NSColor colorWithRed:0.984 green:0.749 blue:0.141 alpha:1.0]);
+    ARCardView *permCard = cardBox(body, NSMakeRect(pad, y, bw, 156));
     for (int i = 0; i < 2; i++) {
-        CGFloat ry = i * 49;
-        BOOL ok = i ? AXIsProcessTrusted() : CGPreflightScreenCaptureAccess();
-        caption(permCard,
-                i ? L(@"辅助功能 · 识别元素、层级与窗口", @"Accessibility · Element & URL inspection")
-                  : L(@"屏幕录制 · 截图、OCR 与选区录屏", @"Screen Recording · Capture, OCR & video"),
-                NSMakeRect(ip, ry + 15, bw - ip * 2 - 200, 19), 13, NO)
-            .textColor = NSColor.labelColor;
+        CGFloat ry = i * 52;
+        BOOL ok = i ? self.lastAXGrant : self.lastScreenGrant;
+        NSString *rTitle = i ? L(@"辅助功能", @"Accessibility") : L(@"屏幕录制", @"Screen Recording");
+        NSString *rSub = i ? L(@"悬停元素吸附与滚屏穿透（可选）", @"Element snapping & scroll passthrough (optional)")
+                           : L(@"桌面截图、标注与选区录屏必需", @"Required for screenshots, markup, and recordings");
+        caption(permCard, rTitle, NSMakeRect(ip, ry + 8, 140, 18), 13, YES).textColor = NSColor.labelColor;
+        if (!ok) {
+            CGFloat tW = ceil([rTitle sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width);
+            pillBadge(permCard, L(@"未授权", @"Off"), NSMakeRect(ip + tW + 8, ry + 8, 48, 18),
+                      aaAmber, [aaAmber colorWithAlphaComponent:0.14]);
+        }
+        caption(permCard, rSub, NSMakeRect(ip, ry + 27, bw - ip * 2 - 216, 16), 11.5, NO);
         if (ok) {
-            pillBadge(permCard, L(@"已授权", @"Granted"), NSMakeRect(bw - ip - 68, ry + 15, 68, 20),
-                      NSColor.systemGreenColor,
-                      [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
+            pillBadge(permCard, L(@"● 已授权", @"● Granted"), NSMakeRect(bw - ip - 74, ry + 16, 74, 20),
+                      aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
         } else {
-            pillBadge(permCard, L(@"未授权", @"Missing"),
-                      NSMakeRect(bw - ip - 210, ry + 15, 66, 20), NSColor.systemOrangeColor,
-                      [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
+            ARActionButton *repair = actionBtn(permCard, L(@"修复", @"Fix"),
+                NSMakeRect(bw - ip - 208, ry + 12, 66, 28), self,
+                @selector(repairPermission:), ARBtnGhost, @"arrow.clockwise");
+            repair.tag = i;
+            repair.toolTip = L(@"系统开关已打开却未生效？", @"Already enabled but still unavailable?");
             actionBtn(permCard, L(@"打开系统设置", @"Open Settings"),
-                      NSMakeRect(bw - ip - 136, ry + 11, 136, 28), self,
+                      NSMakeRect(bw - ip - 136, ry + 12, 136, 28), self,
                       i ? @selector(access:) : @selector(openScreenSettings:), ARBtnSecondary,
                       @"arrow.up.forward.square");
         }
-        hairline(permCard, ip, ry + 49, bw - ip * 2);
+        hairline(permCard, ip, ry + 52, bw - ip * 2);
     }
-    caption(permCard,
-            L(@"本地代码签名 · 更新重编后保留权限",
-              @"Code Signing · Keeps TCC permissions across rebuilds"),
-            NSMakeRect(ip, 113, bw - ip * 2 - 220, 19), 13, NO)
+    NSString *sigTitle = L(@"本地签名", @"Local Signing");
+    caption(permCard, sigTitle, NSMakeRect(ip, 112, 140, 18), 13, YES)
         .textColor = NSColor.labelColor;
-    if (self.signingStable) {
-        pillBadge(permCard, L(@"持久化签名", @"Persistent"), NSMakeRect(bw - ip - 82, 113, 82, 20),
-                  NSColor.systemGreenColor,
-                  [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
+    if (!self.signingStable && !self.signingNeedsRestart) {
+        CGFloat stW = ceil([sigTitle sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width);
+        pillBadge(permCard, L(@"临时签名", @"Ad-hoc"), NSMakeRect(ip + stW + 8, 112, 62, 18),
+                  aaAmber, [aaAmber colorWithAlphaComponent:0.14]);
+    }
+    caption(permCard, L(@"建议在授权前设置，更新应用后保留系统权限",
+                        @"Keep macOS permissions across app rebuilds"),
+            NSMakeRect(ip, 131, bw - ip * 2 - 150, 16), 11.5, NO);
+    if (self.signingNeedsRestart) {
+        actionBtn(permCard, L(@"重启生效", @"Restart"), NSMakeRect(bw - ip - 136, 116, 136, 28),
+                  self, @selector(relaunch:), ARBtnPrimary, @"arrow.clockwise");
+    } else if (self.signingStable) {
+        pillBadge(permCard, L(@"● 持久化签名", @"● Persistent"), NSMakeRect(bw - ip - 94, 120, 94, 20),
+                  aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
     } else {
-        pillBadge(permCard, L(@"临时签名", @"Ad-hoc"), NSMakeRect(bw - ip - 210, 113, 66, 20),
-                  NSColor.systemOrangeColor,
-                  [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
         ARActionButton *sigBtn =
             actionBtn(permCard,
                       self.settingUpSigning ? L(@"配置中…", @"Setting up…")
                                             : L(@"开启持久化签名", @"Enable Signing"),
-                      NSMakeRect(bw - ip - 136, 109, 136, 28), self, @selector(setupSigningNow:),
+                      NSMakeRect(bw - ip - 136, 116, 136, 28), self, @selector(setupSigningNow:),
                       ARBtnPrimary, @"checkmark.seal.fill");
         sigBtn.enabled = !self.settingUpSigning;
     }
-    y += 148 + 18;
+    y += 156 + 14;
 
-    // Card 3: Global Shortcuts
-    caption(body, L(@"快捷键（点击按钮可自定义）", @"GLOBAL SHORTCUTS (CLICK TO RECORD)"),
-            NSMakeRect(pad + 4, y, 360, 16), 11, YES)
+    // Card 3: Global Shortcuts (clean stacked Apple Settings rows)
+    caption(body, L(@"快捷键（点击右侧按键可自定义）", @"GLOBAL SHORTCUTS (CLICK KEYCAP TO RECORD)"),
+            NSMakeRect(pad + 4, y, 360, 15), 11, YES)
         .textColor = NSColor.tertiaryLabelColor;
-    y += 22;
-    ARCardView *hkCard = cardBox(body, NSMakeRect(pad, y, bw, 89));
+    actionBtn(body, L(@"恢复默认", @"Reset"), NSMakeRect(pad + bw - 84, y - 4, 84, 22), self,
+              @selector(resetHotkeys:), ARBtnGhost, @"arrow.counterclockwise");
+    y += 20;
+    ARCardView *hkCard = cardBox(body, NSMakeRect(pad, y, bw, 122));
     uint32_t codeA = kVK_ANSI_A, modsA = optionKey | shiftKey;
     uint32_t codeR = kVK_ANSI_R, modsR = optionKey | shiftKey;
     arLoadHotkey(ARHotkeyAnnotateKey, kVK_ANSI_A, optionKey | shiftKey, &codeA, &modsA);
     arLoadHotkey(ARHotkeyRecordKey, kVK_ANSI_R, optionKey | shiftKey, &codeR, &modsR);
 
     __weak Desk *weakSelf = self;
-    caption(hkCard, L(@"点选 / 框选", @"Annotate"), NSMakeRect(ip, 15, 86, 19), 13, NO).textColor =
-        NSColor.labelColor;
+    caption(hkCard, L(@"点选 / 框选批注", @"Annotate Region"), NSMakeRect(ip, 12, bw - ip * 2 - 120, 19), 13, NO)
+        .textColor = NSColor.labelColor;
     ARHotkeyRecorderButton *recA =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 84, 11, 90, 28)];
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(bw - ip - 96, 8, 96, 27)];
     recA.currentKeyCode = codeA;
     recA.currentMods = modsA;
     [recA refreshTitle];
@@ -1880,11 +2344,12 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       [weakSelf refreshPermissionMenu];
     };
     [hkCard addSubview:recA];
+    hairline(hkCard, ip, 44, bw - ip * 2);
 
-    caption(hkCard, L(@"选区录屏", @"Record"), NSMakeRect(ip + 194, 15, 68, 19), 13, NO).textColor =
-        NSColor.labelColor;
+    caption(hkCard, L(@"选区录屏", @"Record Region"), NSMakeRect(ip, 56, bw - ip * 2 - 120, 19), 13, NO)
+        .textColor = NSColor.labelColor;
     ARHotkeyRecorderButton *recR =
-        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(ip + 260, 11, 90, 28)];
+        [[ARHotkeyRecorderButton alloc] initWithFrame:NSMakeRect(bw - ip - 96, 52, 96, 27)];
     recR.currentKeyCode = codeR;
     recR.currentMods = modsR;
     [recR refreshTitle];
@@ -1894,14 +2359,12 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       [weakSelf refreshPermissionMenu];
     };
     [hkCard addSubview:recR];
-    actionBtn(hkCard, L(@"恢复默认", @"Reset"), NSMakeRect(bw - ip - 102, 11, 102, 28), self,
-              @selector(resetHotkeys:), ARBtnSecondary, @"arrow.counterclockwise");
-    hairline(hkCard, ip, 49, bw - ip * 2);
+    hairline(hkCard, ip, 88, bw - ip * 2);
     caption(hkCard,
-            L(@"框选时按 Tab / ↑ 或滚轮扩大到父容器 · Space 选整窗 · C 复制取色 · Esc 取消",
-              @"Capture: Tab / ↑ / scroll expands parent · Space snaps window · C copies #HEX · Esc cancels"),
-            NSMakeRect(ip, 60, bw - ip * 2, 18), 11.5, NO);
-    y += 89 + 18;
+            L(@"悬停单击选元素 · Tab 换层 · 拖拽框选 · 滚动翻页 · F 冻结 · Esc 退出",
+              @"Click element · Tab layers · Drag region · Scroll · F freeze · Esc exit"),
+            NSMakeRect(ip, 97, bw - ip * 2, 16), 11.5, NO);
+    y += 122 + 16;
 
     // Card 4: Language & Startup
     caption(body, L(@"语言与启动", @"LANGUAGE & STARTUP"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
@@ -1969,13 +2432,13 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     vmSeg.frame = NSMakeRect(bw - ip - 256, 14, 256, 22);
     [tokCard addSubview:vmSeg];
     hairline(tokCard, ip, 49, bw - ip * 2);
-    NSString *savedFmt = self.tokenSavings[@"tokens_saved_formatted"] ?: @"0";
+    NSString *savedFmt = self.tokenSavings[@"estimated_visual_savings"] ?: @"0";
     caption(tokCard,
-            L(@"智能缩图省 60% 视觉 Token · 录屏去重 · 源码反查",
-              @"~60% fewer vision tokens · dedup frames · instant locate"),
+            L(@"智能缩图 · 估算视觉 Token · 录屏去重 · 源码反查",
+              @"Estimates based on image size · deduplicated frames"),
             NSMakeRect(ip, 64, bw - ip * 2 - 172, 18), 11.5, NO);
     NSString *savedBadgeTxt =
-        [NSString stringWithFormat:L(@"⚡ 已省 %@ Tokens", @"⚡ Saved %@ tok"), savedFmt];
+        [NSString stringWithFormat:L(@"预计省 %@ Tokens", @"Est. −%@ tok"), savedFmt];
     pillBadge(tokCard, savedBadgeTxt, NSMakeRect(bw - ip - 160, 62, 160, 22),
               NSColor.systemGreenColor, [NSColor.systemGreenColor colorWithAlphaComponent:0.13]);
     y += 98 + 18;
@@ -1985,7 +2448,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
             11, YES)
         .textColor = NSColor.tertiaryLabelColor;
     y += 22;
-    ARCardView *stoCard = cardBox(body, NSMakeRect(pad, y, bw, 98));
+    ARCardView *stoCard = cardBox(body, NSMakeRect(pad, y, bw, 171));
     NSString *usedStr = self.storageStats[@"formatted_size"] ?: @"--";
     NSInteger recCnt = [self.storageStats[@"review_count"] integerValue];
     NSInteger retDays =
@@ -1994,17 +2457,17 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *storageLine = [NSString
         stringWithFormat:L(@"本地缓存：%@ · %ld 条历史记录", @"Local storage: %@ · %ld record(s)"),
                          usedStr, (long)recCnt];
-    caption(stoCard, storageLine, NSMakeRect(ip, 15, bw - ip * 2 - 208, 19), 13, NO).textColor =
+    caption(stoCard, storageLine, NSMakeRect(ip, 15, bw - ip * 2 - 234, 19), 13, NO).textColor =
         NSColor.labelColor;
     ARActionButton *clearAllBtn =
-        actionBtn(stoCard, L(@"清空全部", @"Clear All"), NSMakeRect(bw - ip - 86, 11, 86, 26), self,
+        actionBtn(stoCard, L(@"清理全部…", @"Clear all…"), NSMakeRect(bw - ip - 108, 11, 108, 26), self,
                   @selector(clearAllHistoryNow:), ARBtnDanger, @"trash");
-    clearAllBtn.enabled = !self.pruningStorage && recCnt > 0;
+    clearAllBtn.enabled = !self.pruningStorage;
     ARActionButton *pruneBtn =
         actionBtn(stoCard,
                   self.pruningStorage ? L(@"清理中…", @"Cleaning…")
-                                      : L(@"立即清理", @"Clean Expired"),
-                  NSMakeRect(bw - ip - 190, 11, 98, 26), self, @selector(pruneExpiredNow:),
+                                      : L(@"清理过期…", @"Expired…"),
+                  NSMakeRect(bw - ip - 226, 11, 112, 26), self, @selector(pruneExpiredNow:),
                   ARBtnSecondary, @"sparkles");
     pruneBtn.enabled = !self.pruningStorage;
     hairline(stoCard, ip, 49, bw - ip * 2);
@@ -2035,7 +2498,14 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     retSeg.selectedSegment = retIdx;
     retSeg.frame = NSMakeRect(bw - ip - 244, 63, 244, 22);
     [stoCard addSubview:retSeg];
-    y += 98 + 18;
+    caption(stoCard,L(@"从最近处理时间起算。待处理、待验收的任务会保留。", @"From the last activity. Pending work and verification are kept."),
+            NSMakeRect(ip,92,bw-ip*2,20),11.5,NO);
+    hairline(stoCard, ip, 122, bw - ip * 2);
+    caption(stoCard, L(@"浏览器访问 · 配对后 8 小时有效", @"Browser access · 8 hours per pairing"),
+            NSMakeRect(ip, 137, bw - ip * 2 - 164, 19), 13, NO).textColor = NSColor.labelColor;
+    actionBtn(stoCard, L(@"管理连接…", @"Manage access…"), NSMakeRect(bw - ip - 152, 132, 152, 27),
+              self, @selector(manageBrowsers:), ARBtnSecondary, @"network");
+    y += 171 + 18;
 
     // Card 5.5: 1-Click MCP Integrations (covers Cursor, Windsurf, OpenCode + CLI agents)
     caption(body, L(@"MCP 一键接入（支持 Cursor / Windsurf / OpenCode 等）",
@@ -2073,6 +2543,55 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     }
     y += 94 + 18;
 
+    // Card 5.6: Optional Extensions ([docs] PDF/PPTX, [web] HTML/Live Web)
+    caption(body, L(@"可选扩展（核心桌面批注零重依赖，按需一键安装）",
+                    @"OPTIONAL EXTENSIONS (INSTALL ON DEMAND)"),
+            NSMakeRect(pad + 4, y, 440, 16), 11, YES)
+        .textColor = NSColor.secondaryLabelColor;
+    y += 22;
+    ARCardView *extCard = cardBox(body, NSMakeRect(pad, y, bw, 98));
+    NSArray<NSDictionary *> *extDefs = @[
+        @{
+            @"key" : @"docs",
+            @"title" : L(@"文档审阅扩展 [docs]", @"Document Review Extra [docs]"),
+            @"sub" : L(@"PDF 渲染与 PPTX / DOCX 结构解析（pypdfium2 + python-pptx）",
+                       @"PDF rasterization & PPTX/DOCX parsing (pypdfium2 + python-pptx)"),
+        },
+        @{
+            @"key" : @"web",
+            @"title" : L(@"动态网页扩展 [web]", @"Live Web Extra [web]"),
+            @"sub" : L(@"静态 HTML 报告与独立 Chrome 网页批注（playwright）",
+                       @"Static HTML reports & standalone Chrome web annotations (playwright)"),
+        },
+    ];
+    for (NSUInteger i = 0; i < extDefs.count; i++) {
+        NSDictionary *ed = extDefs[i];
+        NSString *ek = ed[@"key"];
+        BOOL installed = [self.extrasStatus[ek] boolValue];
+        BOOL busyThis = [self.installingExtra isEqualToString:ek];
+        CGFloat ry = i * 49.0;
+        if (i > 0)
+            hairline(extCard, ip, ry, bw - ip * 2);
+        caption(extCard, ed[@"title"], NSMakeRect(ip, ry + 8, bw - ip * 2 - 126, 17), 12.5, YES)
+            .textColor = NSColor.labelColor;
+        caption(extCard, ed[@"sub"], NSMakeRect(ip, ry + 26, bw - ip * 2 - 126, 15), 11, NO);
+        if (installed) {
+            pillBadge(extCard, L(@"已安装", @"Installed"),
+                      NSMakeRect(bw - ip - 72, ry + 14, 72, 20), NSColor.systemGreenColor,
+                      [NSColor.systemGreenColor colorWithAlphaComponent:0.14]);
+        } else {
+            ARActionButton *ib = actionBtn(
+                extCard,
+                busyThis ? L(@"安装中…", @"Installing…") : L(@"一键安装", @"Install"),
+                NSMakeRect(bw - ip - 96, ry + 11, 96, 26), self, @selector(installExtraNow:),
+                ARBtnTint, @"arrow.down.circle");
+            ib.identifier = ek;
+            ib.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+            ib.enabled = (self.installingExtra.length == 0);
+        }
+    }
+    y += 98 + 18;
+
     // Card 6: Version & Updates
     caption(body, L(@"版本与更新", @"VERSION & UPDATES"), NSMakeRect(pad + 4, y, 260, 16), 11, YES)
         .textColor = NSColor.tertiaryLabelColor;
@@ -2081,7 +2600,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.6.2";
+            ?: @"0.7.0";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
@@ -2150,6 +2669,10 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     caption(updCard, updHint, NSMakeRect(ip, 59, bw - ip * 2, 18), 11.5, NO);
     y += 88 + 20;
     body.frame = NSMakeRect(0, 0, W, MAX(scroll.bounds.size.height, y));
+    if (savedY>0) {
+        [scroll.contentView scrollToPoint:NSMakePoint(0,MIN(savedY,MAX(0,NSHeight(body.bounds)-NSHeight(scroll.contentView.bounds))))];
+        [scroll reflectScrolledClipView:scroll.contentView];
+    }
 
     ARDynamicBox *footBar = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, footY, W, 64)];
     footBar.flippedCoords = YES;
@@ -2161,7 +2684,8 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
                            @"FFmpeg: %@ · Relaunch after changing macOS permissions"),
                          self.hasFfmpeg ? L(@"已就绪", @"Ready")
                                         : L(@"未安装（录屏将保存为 .mov）", @"Not installed")];
-    caption(footBar, envInfo, NSMakeRect(pad, 22, bw - 134, 20), 12.5, NO);
+    NSTextField *envLbl = caption(footBar, envInfo, NSMakeRect(pad, 22, bw - 134, 20), 12.0, NO);
+    envLbl.textColor = NSColor.secondaryLabelColor;
     actionBtn(footBar, L(@"重启应用", @"Relaunch"), NSMakeRect(W - pad - 116, 16, 116, 30), self,
               @selector(relaunch:), ARBtnSecondary, @"arrow.triangle.2.circlepath");
 }
@@ -2254,6 +2778,34 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       });
     });
 }
+- (void)installExtraNow:(NSButton *)sender {
+    NSString *key = sender.identifier;
+    if (self.installingExtra.length || !key.length)
+        return;
+    self.installingExtra = key;
+    if (self.showingSettings)
+        [self general:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"install_extras", @"extra" : key}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self.installingExtra = nil;
+        if ([reply[@"extras"] isKindOfClass:NSDictionary.class])
+            self.extrasStatus = reply[@"extras"];
+        if ([reply[@"ok"] boolValue]) {
+            arHaptic(NSHapticFeedbackPatternGeneric);
+            [self flashDockToast:[NSString
+                                     stringWithFormat:L(@"✓ [%@] 扩展已安装", @"✓ [%@] Installed"),
+                                                      key]];
+        } else {
+            alert(L(@"安装可选扩展失败", @"Extension Install Failed"),
+                  reply[@"error"] ?: L(@"请在终端运行 agentreview install-extras 重试。",
+                                       @"Please retry with `agentreview install-extras` in terminal."));
+        }
+        if (self.showingSettings)
+            [self general:nil];
+      });
+    });
+}
 - (void)openReleasePage:(id)sender {
     NSString *urlStr = self.updateInfo[@"release_url"]
                            ?: @"https://github.com/vllbc/AgentReview/releases";
@@ -2280,8 +2832,22 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
         [self general:nil];
 }
 - (void)setupSigningNow:(id)sender {
-    if (self.settingUpSigning)
+    if (self.settingUpSigning || self.signingNeedsRestart)
         return;
+    if (self.sending || self.binding || self.recSession || self.queue.count) {
+        alert(L(@"暂时无法重启", @"Cannot restart yet"),
+              L(@"请先完成录制和待发批注。", @"Finish recording and pending feedback first."));
+        return;
+    }
+    if (sender) {
+        NSAlert *a = [NSAlert new];
+        a.messageText = L(@"设置本地签名并重启？", @"Set up signing and restart?");
+        a.informativeText = L(@"将在登录钥匙串创建或复用本地证书。重启后请检查已有授权。若开关已打开却未生效，可点相应权限旁的「修复」。",
+                              @"Creates or reuses a login keychain certificate. After restarting, use Fix if a permission is enabled but unavailable.");
+        [a addButtonWithTitle:L(@"取消", @"Cancel")].keyEquivalent = @"\e";
+        [a addButtonWithTitle:L(@"继续并重启", @"Continue & Restart")];
+        if ([a runModal] != NSAlertSecondButtonReturn) return;
+    }
     self.settingUpSigning = YES;
     if (self.showingSettings)
         [self general:nil];
@@ -2290,10 +2856,9 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       dispatch_async(dispatch_get_main_queue(), ^{
         self.settingUpSigning = NO;
         if ([reply[@"ok"] boolValue]) {
-            self.signingStable = YES;
-            alert(L(@"持久化签名已开启", @"Persistent Signing Enabled"),
-                  reply[@"next"] ?: L(@"后续更新将自动保留录屏与辅助功能权限。",
-                                      @"Future rebuilds will preserve macOS permissions."));
+            self.signingNeedsRestart = YES;
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ARContinueWithTemporarySignature"];
+            [self relaunch:nil];
         } else {
             alert(L(@"配置签名失败", @"Signing Setup Failed"),
                   reply[@"error"] ?: L(@"请重试或在终端运行 agentreview setup-signing。",
@@ -2373,6 +2938,44 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
       });
     });
 }
+- (void)reviewSingleEntry:(NSButton *)sender {
+    if (self.selectedHistoryIndex < 0 || self.selectedHistoryIndex >= (NSInteger)self.historyItems.count) return;
+    NSDictionary *item = self.historyItems[self.selectedHistoryIndex];
+    for (NSDictionary *entry in item[@"entries"]) {
+        if (![entry[@"comment_id"] isEqual:sender.identifier]) continue;
+        if ([entry[@"progress"] isEqual:@"question"]) {
+            NSAlert *dialog = [NSAlert new];
+            dialog.messageText = entry[@"reply"] ?: @"";
+            dialog.informativeText = L(@"回复保存在本条反馈中，Agent 下次读取时可见。", @"The agent can read your reply on its next feedback check.");
+            NSTextField *answer = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,320,26)];
+            dialog.accessoryView = answer;
+            [dialog addButtonWithTitle:L(@"保存回复",@"Save reply")];
+            [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
+            if ([dialog runModal] == NSAlertFirstButtonReturn) {
+                [self performClientAction:@{@"client":@"answer_question",@"id":item[@"id"],@"comment_id":sender.identifier,@"answer":answer.stringValue,@"expected":[entry[@"thread"] lastObject][@"seq"] ?: @0}
+                    done:^(NSDictionary *response) {
+                        if (response[@"error"]) alert(@"AgentReview", response[@"error"]);
+                        else [self refreshHistoryWork:nil];
+                    }];
+            }
+        } else if ([entry[@"screen_rect"] count] == 4) {
+            NSMutableDictionary *anchor=[entry mutableCopy];
+            anchor[@"id"]=item[@"id"];
+            self.pendingVerifyInfo=anchor;
+            [self triggerPendingVerify:nil];
+        } else {
+            NSAlert *a = [NSAlert new];
+            a.messageText = L(@"仅通过这一条？", @"Accept this item only?");
+            a.informativeText = entry[@"text"] ?: @"";
+            [a addButtonWithTitle:L(@"通过", @"Accept")]; [a addButtonWithTitle:L(@"取消", @"Cancel")];
+            if ([a runModal] == NSAlertFirstButtonReturn) {
+                self.verifyReport = @{@"id":item[@"id"], @"comment_id":sender.identifier};
+                [self acceptVerifyNow:nil];
+            }
+        }
+        return;
+    }
+}
 - (void)verifyHistoryRow:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
         return;
@@ -2381,89 +2984,118 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     NSArray *rect = [item[@"screen_rect"] isKindOfClass:NSArray.class] ? item[@"screen_rect"] : nil;
     if (!rid.length || rect.count != 4)
         return;
-    [self captureAndVerifyReviewId:rid screenRect:rect];
+    for (NSDictionary *entry in item[@"entries"]) {
+        if (![entry[@"comment_id"] isEqual:item[@"comment_id"]]) continue;
+        NSMutableDictionary *anchor=[entry mutableCopy];
+        anchor[@"id"]=rid;
+        self.pendingVerifyInfo=anchor;
+        [self triggerPendingVerify:nil];
+        break;
+    }
 }
-- (void)retentionChanged:(NSSegmentedControl *)seg {
-    static const NSInteger kDays[] = {7, 14, 30, 90, 0};
-    NSInteger idx = seg.selectedSegment;
-    if (idx < 0 || idx > 4 || self.pruningStorage)
-        return;
-    NSInteger days = kDays[idx];
-    self.pruningStorage = YES;
-    if (self.showingSettings)
-        [self general:nil];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"set_retention", @"days" : @(days)}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        self.pruningStorage = NO;
-        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
-            self.storageStats = reply;
-        } else if (reply[@"error"]) {
-            alert(L(@"更新保留周期失败", @"Retention Update Failed"), reply[@"error"]);
+- (void)finishCleanupPreview {
+    self.pruningStorage = NO;
+    if (self.showingSettings) [self general:nil];
+    else if (self.showingHistory) [self drawHistory];
+}
+- (void)previewCleanup:(NSDictionary *)command {
+    if (self.pruningStorage) return;
+    self.pruningStorage=YES;
+    if (self.showingSettings) [self general:nil];
+    else if (self.showingHistory) [self drawHistory];
+    NSMutableDictionary *preview=[command mutableCopy];
+    preview[@"dry_run"]=@YES;
+    [self performClientAction:preview done:^(NSDictionary *plan){
+        if (plan[@"error"] || ![plan[@"snapshot"] length]) {
+            [self finishCleanupPreview];
+            alert(L(@"无法预览清理",@"Could not preview cleanup"),
+                plan[@"error"] ?: L(@"请重启 AgentReview 后重试。",@"Relaunch AgentReview and try again."));
+            return;
         }
-        if (self.showingSettings)
-            [self general:nil];
-      });
-    });
-}
-- (void)pruneExpiredNow:(id)sender {
-    if (self.pruningStorage)
-        return;
-    self.pruningStorage = YES;
-    if (self.showingSettings)
-        [self general:nil];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"prune_history", @"clear_all" : @NO}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        self.pruningStorage = NO;
-        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
-            self.storageStats = reply;
-            NSInteger del = [reply[@"deleted"] integerValue];
-            NSString *freed = reply[@"freed_formatted"] ?: @"0 B";
-            alert(L(@"清理完成", @"Cleanup Complete"),
-                  del > 0 ? [NSString
-                                stringWithFormat:L(@"已清理 %ld 条过时记录，释放 %@ 空间。",
-                                                   @"Deleted %ld expired record(s), freed %@."),
-                                                 (long)del, freed]
-                          : L(@"当前没有超出保留期的过时记录。", @"No expired records to delete."));
+        BOOL setting=command[@"days"]!=nil;
+        NSString *project=command[@"project"];
+        NSInteger records=[plan[@"would_delete"] integerValue];
+        NSInteger protectedCount=[plan[@"protected"] integerValue];
+        NSInteger files=[plan[@"file_count"] integerValue];
+        NSInteger orphanCount=[plan[@"orphan_count"] integerValue];
+        if (!records && !orphanCount && !setting) {
+            [self finishCleanupPreview];
+            NSString *note = [NSString stringWithFormat:L(@"没有可清理的记录。已跳过 %ld 条受保护的任务。",
+                @"Nothing to clean up. Skipped %ld protected review(s)."),(long)protectedCount];
+            if (![plan[@"retention_days"] integerValue] && ![command[@"clear_all"] boolValue])
+                note=L(@"自动清理已关闭。选择保留天数后，才能按期限清理。",
+                       @"Auto-cleanup is off. Choose a retention period to remove expired records.");
+            alert(L(@"本地存储",@"Local storage"),note);
+            return;
         }
-        if (self.showingSettings)
-            [self general:nil];
-      });
-    });
-}
-- (void)clearAllHistoryNow:(id)sender {
-    if (self.pruningStorage)
-        return;
-    NSAlert *confirm = [NSAlert new];
-    confirm.messageText = L(@"清空全部历史记录？", @"Clear All History?");
-    confirm.informativeText =
-        L(@"这将永久删除所有历史批注、本地截图和录屏缓存，且无法恢复。",
-          @"This permanently deletes all saved batches, screenshots, and recordings.");
-    confirm.alertStyle = NSAlertStyleWarning;
-    [confirm addButtonWithTitle:L(@"清空全部", @"Clear All")];
-    [confirm addButtonWithTitle:L(@"取消", @"Cancel")];
-    if ([confirm runModal] != NSAlertFirstButtonReturn)
-        return;
-    self.pruningStorage = YES;
-    if (self.showingSettings)
-        [self general:nil];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"prune_history", @"clear_all" : @YES}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        self.pruningStorage = NO;
-        if ([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]) {
-            self.storageStats = reply;
-            self.historyItems = @[];
-            self.selectedHistoryIndex = -1;
-            if (self.pendingVerifyInfo) {
-                self.pendingVerifyInfo = nil;
+        if (records || orphanCount) {
+            NSAlert *dialog=[NSAlert new];
+            dialog.alertStyle=NSAlertStyleWarning;
+            dialog.messageText=project.length ? L(@"清理此项目的本地记录？",@"Remove this project’s local history?") :
+                setting ? [NSString stringWithFormat:L(@"改为保留 %@ 天并清理？",@"Keep %@ days and clean up?"),command[@"days"]] :
+                [command[@"clear_all"] boolValue] ? L(@"清理全部可删除的记录？",@"Clear all eligible history?") :
+                L(@"清理已过期的记录？",@"Clean up expired records?");
+            NSString *impact=[NSString stringWithFormat:L(
+                @"将永久删除 %ld 条记录和 %ld 个本地附件，跳过 %ld 条受保护的任务。",
+                @"Permanently remove %ld review(s) and %ld local file(s). %ld protected review(s) will be skipped."),
+                (long)records,(long)files,(long)protectedCount];
+            NSString *scope=project.length ? [project stringByAppendingString:@"\n\n"] : @"";
+            NSString *warning=[command[@"clear_all"] boolValue] ?
+                L(@"可能包含未验收的记录。待发队列和已复制到其他应用的内容不受影响。",
+                  @"This may include unverified work. Queued notes and copies in other apps are unaffected.") :
+                L(@"待处理和待验收的任务会保留。已发送给其他应用的副本不会被撤回。",
+                  @"Pending work and verification are kept. Copies sent to other apps cannot be recalled.");
+            dialog.informativeText=[NSString stringWithFormat:@"%@%@\n\n%@",scope,impact,warning];
+            [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
+            [dialog addButtonWithTitle:L(@"永久删除",@"Delete permanently")].hasDestructiveAction=YES;
+            if ([dialog runModal]!=NSAlertSecondButtonReturn) {
+                [self finishCleanupPreview];
+                return;
+            }
+        }
+        NSMutableDictionary *confirmed=[command mutableCopy];
+        confirmed[@"snapshot"]=plan[@"snapshot"];
+        if (self.pendingVerifyInfo[@"id"]) confirmed[@"pending_id"]=self.pendingVerifyInfo[@"id"];
+        [self performClientAction:confirmed done:^(NSDictionary *result){
+            if (result[@"error"]) {
+                [self finishCleanupPreview];
+                alert(L(@"清理未完成",@"Cleanup did not finish"),result[@"error"]);
+                return;
+            }
+            self.storageStats=result;
+            if ([self.pendingVerifyInfo[@"id"] isEqual:result[@"removed_pending"]]) {
+                self.pendingVerifyInfo=nil;
                 [self layoutFloatingDock];
                 [self syncFloatingDock];
             }
-        }
-        if (self.showingSettings)
-            [self general:nil];
-      });
-    });
+            self.pruningStorage=NO;
+            if (self.showingSettings) [self general:nil];
+            if (self.showingHistory) [self showHistory:nil];
+            else self.historyItems=nil;
+            if ([result[@"failed_folders"] integerValue])
+                alert(L(@"部分附件未移除",@"Some files remain"),
+                    L(@"请检查磁盘权限，再到设置中预览并清理剩余附件。",
+                      @"Check disk permissions and retry cleanup in Settings."));
+            else if (!setting || records || orphanCount)
+                alert(L(@"清理完成",@"Cleanup complete"),[NSString stringWithFormat:
+                    L(@"已删除 %@ 条记录，释放 %@。保留 %@ 条受保护的任务。",
+                      @"Removed %@ review(s), freed %@. Kept %@ protected review(s)."),
+                    result[@"deleted"],result[@"freed_formatted"],result[@"protected"]]);
+        }];
+    }];
+}
+- (void)retentionChanged:(NSSegmentedControl *)seg {
+    static const NSInteger days[] = {7,14,30,90,0};
+    NSInteger idx = seg.selectedSegment;
+    if (idx>=0 && idx<5)
+        [self previewCleanup:@{@"client":@"set_retention",@"days":@(days[idx])}];
+}
+- (void)pruneExpiredNow:(id)sender {
+    [self previewCleanup:@{@"client":@"prune_history",@"clear_all":@NO}];
+}
+- (void)clearAllHistoryNow:(id)sender {
+    [self previewCleanup:@{@"client":@"prune_history",@"clear_all":@YES}];
+}
+- (void)clearHistoryProject:(NSButton *)sender {
+    if (sender.identifier.length) [self previewCleanup:@{@"client":@"prune_history",@"clear_all":@YES,@"project":sender.identifier}];
 }

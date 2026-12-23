@@ -2,6 +2,15 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.7.0] - 2026-12-23
+
+- Open deliverables in native macOS apps with a review dock bound to the source session. Keep the local reader as an optional fallback.
+- Select text, controls and chart elements, scroll during annotation, preview context, mask recordings and recover queued notes after restart.
+- Separate GUI and terminal destinations. Add task claiming, progress, replies and per-item verification.
+- Use source snapshots for document comparisons where available. Hide unavailable verification prompts after failed positioning.
+- Add local CLI `revision --overwrite` for a separate revised file and an unchanged prior source. Internal review snapshots remain until cleanup.
+- Isolate local browser sessions, protect existing installations and retain optional extras during upgrades.
+
 ## [0.6.2] - 2026-12-22
 
 ### Added

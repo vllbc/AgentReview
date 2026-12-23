@@ -17,19 +17,20 @@ import uuid
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import messages, t3
+from . import messages, providers, t3
 from .install import _executable_path, atomic_write
 
 CLIENTS = {
     "codex": "Codex",
     "claude": "Claude Code",
+    "opencode": "OpenCode",
     "gemini": "Gemini CLI",
     "pi": "Pi",
     "agy": "Antigravity CLI",
 }
 LABELS = {
-    "auto": "自动（当前 T3 会话，否则复制）",
-    "t3": "T3 Code · 启动时的会话",
+    "auto": "自动（识别当前对话，否则复制）",
+    "t3": "T3 Code · 当前对话",
     **CLIENTS,
     "manual": "复制给 AI",
 }
@@ -75,6 +76,8 @@ def _save_sessions(data: dict):
 
 def session_key(cfg: dict) -> str:
     key = f"{cfg['agent']}:{cfg.get('project', '')}"
+    if cfg.get("instance"):
+        return f'{key}:new:{cfg["instance"]}'
     return key + (":" + cfg["session_id"] if cfg.get("session_id") else "")
 
 
@@ -165,18 +168,37 @@ def available():
     return {name: installed(name) for name in CLIENTS}
 
 
+def _valid_loopback_url(url: str | None) -> str | None:
+    if not url or not isinstance(url, str):
+        return None
+    from urllib.parse import urlsplit
+
+    cleaned = url.strip().rstrip("/")
+    parts = urlsplit(cleaned)
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost"):
+        return None
+    return cleaned
+
+
 def validate(cfg):
     name = cfg["agent"]
     if name not in CLIENTS:
         raise ValueError("未知 Agent")
-    binary = Path(cfg.get("binary", ""))
+    binary_str = str(cfg.get("binary", "") or "")
+    is_http_gui = (
+        name == "opencode"
+        and cfg.get("surface") == "gui_http"
+        and bool(_valid_loopback_url(cfg.get("server_url")))
+    )
+    if not is_http_gui:
+        binary = Path(binary_str)
+        if (
+            not binary.is_absolute()
+            or not binary.is_file()
+            or not os.access(binary, os.X_OK)
+        ):
+            raise ValueError(f"{name} 不可用，请重新绑定")
     project = Path(cfg.get("project", ""))
-    if (
-        not binary.is_absolute()
-        or not binary.is_file()
-        or not os.access(binary, os.X_OK)
-    ):
-        raise ValueError(f"{name} 不可用，请重新绑定")
     if (
         not project.is_absolute()
         or not project.is_dir()
@@ -192,6 +214,11 @@ def configure(
     continue_existing=True,
     session_id=None,
     reset=False,
+    instance=None,
+    expected_target=None,
+    surface=None,
+    surface_label=None,
+    server_url=None,
 ):
     if session_id and (
         str(session_id).strip().startswith("-")
@@ -209,12 +236,30 @@ def configure(
             project=str(Path(project).expanduser().resolve(strict=True)),
             continue_existing=bool(continue_existing),
         )
+        if surface and isinstance(surface, str):
+            cfg["surface"] = surface.strip()[:32]
+        if surface_label and isinstance(surface_label, str):
+            cfg["surface_label"] = surface_label.strip()[:48]
+        safe_url = _valid_loopback_url(server_url)
+        if safe_url:
+            cfg["server_url"] = safe_url
         if session_id and str(session_id).strip():
             cfg["session_id"] = str(session_id).strip()
+        elif instance:
+            cfg["instance"]=uuid.UUID(instance).hex
+        elif reset:
+            # Two explicit “new chat” choices in the same directory are distinct
+            # recipients. Restoring a recent selection must not reset either.
+            cfg["instance"]=uuid.uuid4().hex
         validate(cfg)
+        if cfg.get("session_id","").startswith("live-tty:"):
+            from .terminal_bridge import validate_live_binding
+            validate_live_binding(name,cfg["project"],cfg["session_id"])
     elif name == "t3":
         tid = session_id or os.getenv("T3CODE_THREAD_ID", "")
-        t3.inspect_thread(tid)
+        inspected=t3.inspect_thread(tid) or {}
+        project=(inspected.get("worktreePath") or inspected.get("workspacePath")
+                 or inspected.get("projectPath") or inspected.get("cwd") or project)
         if session_id:
             cfg["session_id"] = tid
         if project:
@@ -223,10 +268,31 @@ def configure(
                 if p.is_dir():
                     cfg["project"] = str(p)
     home().mkdir(mode=0o700, parents=True, exist_ok=True)
-    atomic_write(home() / "agent.json", json.dumps(cfg, ensure_ascii=False))
+    if expected_target is not None and (resolve(cfg=cfg) or "")!=expected_target:
+        raise ValueError("接收程序或项目已变化，请重新选择会话")
     if reset and name in CLIENTS:
         reset_session(cfg)
+    atomic_write(home() / "agent.json", json.dumps(cfg, ensure_ascii=False))
     return cfg
+
+
+def restore_receiver(target,folder=None):
+    """Rebuild a recent target from trusted local state before making it active."""
+    if not isinstance(target,str):
+        raise TypeError("接收者信息无效，请重新选择")
+    if not target:
+        return configure("manual")
+    if not is_cli(target):
+        return configure("t3",project=folder,session_id=target,expected_target=target)
+    old=json.loads(target)
+    if (not isinstance(old,dict) or old.get("agent") not in CLIENTS or
+        not isinstance(old.get("project"),str) or not Path(old["project"]).is_absolute()):
+        raise ValueError("接收者不可用，请重新选择")
+    # Re-locate the executable instead of trusting a path in a menu preference.
+    return configure(old["agent"],old["project"],session_id=old.get("session_id"),
+        continue_existing=old.get("continue_existing",True),instance=old.get("instance"),
+        expected_target=target,surface=old.get("surface"),
+        surface_label=old.get("surface_label"),server_url=old.get("server_url"))
 
 
 def pick_folder_gui() -> str | None:
@@ -254,7 +320,7 @@ def choose():
     ]
     if not sys.stdin.isatty():
         raise ValueError(
-            "请使用 agentreview init --agent auto|t3|codex|claude|gemini|manual"
+            "请使用 agentreview init --agent auto|claude|codex|opencode|gemini|pi|agy|manual"
         )
     for i, key in enumerate(options, 1):
         print(f"{i}. {LABELS[key]}")
@@ -288,8 +354,74 @@ def resolve(local=False, cfg=None):
     return tid or None
 
 
+def resolve_caller(*, local: bool = False, use_configured: bool = False):
+    """Resolve the receiver for an agent-initiated deliverable review.
+
+    Always prefers the live calling conversation (T3CODE_THREAD_ID or ancestor live TUI)
+    over a previously manually-selected daily receiver in agent.json, without mutating
+    agent.json. Pass use_configured=True to explicitly use the saved default instead.
+    """
+    if local:
+        return None
+    if not use_configured:
+        host_caller = providers.detect_host_caller()
+        if host_caller and host_caller.get("target"):
+            return host_caller["target"]
+        allow_tui = not (
+            os.getenv("PYTEST_CURRENT_TEST")
+            and os.getenv("AGENTREVIEW_ALLOW_CALLER_TUI", "").strip() not in ("1", "true", "yes")
+        )
+        if allow_tui:
+            from . import terminal_bridge
+
+            caller = terminal_bridge.detect_caller_agent()
+            if caller and caller.get("agent") in CLIENTS:
+                binary = installed(caller["agent"])
+                if binary:
+                    with suppress(OSError, ValueError):
+                        proj = str(Path(caller["project"]).expanduser().resolve(strict=True))
+                        cfg = {
+                            "agent": caller["agent"],
+                            "binary": binary,
+                            "project": proj,
+                            "continue_existing": True,
+                            "session_id": caller["session_id"],
+                        }
+                        validate(cfg)
+                        return json.dumps(cfg, sort_keys=True)
+    return resolve(local=local)
+
+
+def target_display_label(target):
+    """Human-friendly receiver badge label (includes T3 thread title when available)."""
+    if not target:
+        return label(target)
+    if not is_cli(target):
+        with suppress(OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            info = t3.inspect_thread(target) or {}
+            title = " ".join(str(info.get("title") or "").split()).strip()
+            if title:
+                short = title[:26] + ("…" if len(title) > 26 else "")
+                return f"T3 · {short}"
+    return desktop_label(target)
+
+
 def is_cli(target):
     return bool(target and target.startswith("{"))
+
+
+def target_agent(target) -> str:
+    """Identify the logical agent/host ID for any serialized target."""
+    if not target:
+        return "manual"
+    if is_cli(target):
+        with suppress(ValueError, TypeError):
+            cfg = json.loads(target)
+            if isinstance(cfg, dict) and cfg.get("agent"):
+                if cfg["agent"] == "inbox" and cfg.get("session_id"):
+                    return "online:" + str(cfg["session_id"])
+                return str(cfg["agent"])
+    return "t3"
 
 
 def label(target):
@@ -304,10 +436,12 @@ def label(target):
 def desktop_label(target):
     if not target:
         return label(target)
-    sid = json.loads(target).get("session_id") if is_cli(target) else target
+    cfg=json.loads(target) if is_cli(target) else {}
+    sid = (cfg.get("session_id") or cfg.get("instance")) if cfg else target
     if isinstance(sid, str) and sid.startswith("live-tty:"):
-        return f"{label(target)} · {Path(sid[9:]).name}"
-    return label(target) + (f" · {sid[-6:]}" if sid else "")
+        return f"{label(target)} · {Path(sid[9:].partition('#')[0]).name}"
+    project=Path(cfg.get("project","")).name if cfg.get("instance") else ""
+    return label(target) + (f" · {sid[-6:]}" if sid else "") + (f" · {project[:18]}" if project else "")
 
 
 def check(target):
@@ -349,6 +483,12 @@ def build_cli_argv(cfg: dict, prompt: str, session: dict) -> list[str]:
 
     if agent == "pi":
         return [binary, "--session-id", sid or str(uuid.uuid4()), prompt]
+    if agent == "opencode":
+        if cfg_sid:
+            return [binary, "--session", cfg_sid, prompt]
+        if turns > 0:
+            raise ValueError("请先选择具体的 OpenCode 对话")
+        return [binary, prompt]
     if agent == "agy":
         if cfg_sid:
             return [
@@ -408,6 +548,36 @@ def _try_codex_queue(cfg: dict, prompt: str) -> bool:
     return False
 
 
+def _try_opencode_http(cfg: dict, prompt: str) -> bool:
+    """Deliver directly into an active OpenCode Desktop / local HTTP server session."""
+    if cfg.get("agent") != "opencode":
+        return False
+    sid = cfg.get("session_id")
+    if not sid or str(sid).startswith("live-tty:"):
+        return False
+    base = _valid_loopback_url(cfg.get("server_url"))
+    if not base and cfg.get("surface") == "gui_http":
+        from . import discovery
+
+        base = discovery.opencode_server_url()
+    if not base:
+        return False
+    from urllib.parse import quote
+
+    import httpx
+
+    payload = {"parts": [{"type": "text", "text": prompt}]}
+    with suppress(OSError, ValueError, httpx.HTTPError):
+        res = httpx.post(
+            f"{base}/session/{quote(str(sid), safe='')}/prompt_async",
+            json=payload,
+            timeout=4.0,
+        )
+        if 200 <= res.status_code < 300:
+            return True
+    return False
+
+
 def _pi_socket_key(sid: str) -> str:
     try:
         return "pi-" + uuid.UUID(str(sid)).hex
@@ -427,24 +597,31 @@ def launch_terminal(cfg, prompt):
 
     raw_sid = cfg.get("session_id")
     preferred_tty = (
-        raw_sid[9:] if isinstance(raw_sid, str) and raw_sid.startswith("live-tty:") else None
+        raw_sid[9:].partition("#")[0] if isinstance(raw_sid, str) and raw_sid.startswith("live-tty:") else None
     )
 
     if not preferred_tty and _try_codex_queue(cfg, prompt):
         record_turn(cfg, session.get("session_id"))
         return "sent"
 
+    if not preferred_tty and cfg["agent"] == "opencode":
+        if _try_opencode_http(cfg, prompt):
+            record_turn(cfg, session.get("session_id"))
+            return "sent"
+        if cfg.get("surface") == "gui_http":
+            raise ValueError("OpenCode GUI 本地服务未响应，请确认 OpenCode 已打开或重新选择会话")
+
     # Try safe exact-match in-place TUI delivery (tmux / Ghostty / WezTerm / Kitty / iTerm2 / Terminal)
     from . import terminal_bridge
 
-    if terminal_bridge.deliver_live_terminal(
-        cfg["agent"],
-        project,
-        prompt,
-        session_id=session.get("session_id"),
-        preferred_tty=preferred_tty,
-    ):
-        record_turn(cfg, session.get("session_id"))
+    try:
+        sent=terminal_bridge.deliver_live_terminal(
+            cfg["agent"],project,prompt,session_id=session.get("session_id"),preferred_tty=preferred_tty,
+        )
+    except terminal_bridge.DeliveryUnconfirmed:
+        return "uncertain"
+    if sent:
+        record_turn(cfg,session.get("session_id"))
         return "sent"
 
     if preferred_tty:

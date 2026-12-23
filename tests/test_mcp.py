@@ -10,6 +10,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image
 
+from agentreview import access
+
 
 def test_mcp(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
@@ -61,7 +63,7 @@ def test_mcp(tmp_path, monkeypatch):
             info = (await call("present", path=str(path))).structuredContent
             assert info["linked"] is False
             rid = info["id"]
-            with httpx.Client(headers={"X-Review": "1"}, trust_env=False) as c:
+            with access.client(port) as c:
                 c.post(
                     base + "/" + rid + "/comments",
                     json={
@@ -82,6 +84,14 @@ def test_mcp(tmp_path, monkeypatch):
             note = feedback["comments"][0]
             assert Path(feedback["editable_path"]).read_bytes() == path.read_bytes()
             assert feedback["batch"]
+            job={"id":rid,"batch":feedback["batch"]}
+            ticket=(await call("claim",worker="MCP test",**job)).structuredContent["ticket"]
+            assert (await call("renew",ticket=ticket,**job)).structuredContent["worker"]=="MCP test"
+            await call("handback",ticket=ticket,reason="handover",**job)
+            events=(await call("activity",id=rid)).structuredContent["events"]
+            assert events[-1]["action"]=="handback"
+            ticket=(await call("claim",worker="Replacement",**job)).structuredContent["ticket"]
+            await call("progress",comment_id=note["id"],state="ready",ticket=ticket,**job)
             stale = await session.call_tool(
                 "review_submit_revision",
                 {"id": rid, "version": 1, "path": str(path), "batch": "stale"},
@@ -96,10 +106,10 @@ def test_mcp(tmp_path, monkeypatch):
                     id=rid,
                     version=1,
                     path=str(path),
-                    batch=feedback["batch"],
+                    batch=feedback["batch"],ticket=ticket,
                 )
             ).structuredContent["version"] == 2
-            with httpx.Client(headers={"X-Review": "1"}, trust_env=False) as c:
+            with access.client(port) as c:
                 c.post(
                     base + "/" + rid + "/comments/" + note["id"],
                     json={"version": 2, "status": "accepted", "reply": "done"},
@@ -120,17 +130,20 @@ def test_mcp(tmp_path, monkeypatch):
         [
             sys.executable,
             "-m",
-            "uvicorn",
-            "agentreview.server:app",
-            "--port",
-            str(port),
+            "agentreview.cli",
+            "serve",
         ],
         env=env,
     )
     try:
         for _ in range(100):
             try:
-                if httpx.get(base, trust_env=False).status_code == 200:
+                if (
+                    httpx.get(
+                        f"http://127.0.0.1:{port}/api/health", trust_env=False
+                    ).status_code
+                    == 200
+                ):
                     break
             except httpx.ConnectError:
                 time.sleep(0.1)

@@ -115,7 +115,7 @@ def test_desktop_recording_fallback_and_cleanup(client, tmp_path, monkeypatch): 
         None,
     )
     assert res["count"] == 1
-    assert not fake_mov.exists()
+    assert fake_mov.exists()  # imported originals belong to the caller
     fb = client.get(f"/api/reviews/{res['id']}/feedback").json()
     rec = fb["recordings"][0]
     assert rec["file_path"].endswith(".mov")
@@ -183,6 +183,21 @@ def test_desktop_recording_odd_dimensions_ffmpeg_keyframes(client, tmp_path, mon
     fb = client.get(f"/api/reviews/{res['id']}/feedback").json()
     rec = fb["recordings"][0]
     assert rec["file_path"].endswith(".mp4")
+    edited = desktop.send(
+        {
+            "video_path": str(odd_mov),
+            "duration_ms": 3200,
+            "trim_start": 0.4,
+            "trim_end": 1.8,
+            "mute": True,
+        },
+        None,
+    )
+    edited_video = client.get(f"/api/reviews/{edited['id']}/feedback").json()[
+        "recordings"
+    ][0]
+    assert 1200 <= edited_video["duration_ms"] <= 1600
+    assert odd_mov.exists()
     assert len(rec["keyframe_paths"]) >= 3
     for kf in rec["keyframe_paths"]:
         assert Path(kf).is_file()
@@ -326,3 +341,16 @@ def test_integration_connect_disconnect_and_clean_uninstall(tmp_path, monkeypatc
     u2 = installer.uninstall(purge=True, remove_app=False)
     assert u2["ok"] is True and u2["data_preserved"] is False
     assert not ar_home.exists()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_signing_requires_verified_result(monkeypatch, tmp_path, existing):
+    binary = tmp_path / "AgentReview.app/Contents/MacOS/AgentReview"
+    monkeypatch.setattr(desktop, "build", lambda force: binary)
+    monkeypatch.setattr(desktop, "has_stable_signing", lambda: False)
+    with pytest.raises(RuntimeError, match="临时签名"):
+        desktop._finish_local_signing(existing=existing)
+    monkeypatch.setattr(desktop, "has_stable_signing", lambda: True)
+    result = desktop._finish_local_signing(existing=existing)
+    assert result["already_configured"] is existing
+    assert "重启" in result["next"] and "修复" in result["next"]

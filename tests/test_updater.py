@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -149,55 +152,94 @@ def test_apply_update_rejects_bad_tag_and_dirty_repo(monkeypatch):
         updater.apply_update("v0.4.2")
 
 
-def test_apply_update_git_checkout_and_uv_tool(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
-    monkeypatch.setattr(updater, "current_version", lambda: "0.4.1")
-    monkeypatch.setattr(updater.sys, "platform", "linux")
-    ran = []
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    root = tmp_path / "releases"
+    root.mkdir()
+    def git(*args):
+        return updater._git(root,*args)
+    git("init","-b","main")
+    git("config","user.email","qa@example.invalid")
+    git("config","user.name","AgentReview QA")
+    git("config","commit.gpgsign","false")
+    (root / ".gitignore").write_text(".venv/\n")
+    for version in ("0.4.1","0.4.2","0.4.3"):
+        (root / "pyproject.toml").write_text(f'[project]\nname="agentreview-local"\nversion="{version}"\n')
+        git("add",".")
+        git("commit","-m",version)
+        git("tag","v"+version)
+    clone = tmp_path / "test checkout"
+    subprocess.run(["git","clone","--depth","1","--branch","v0.4.1",root.as_uri(),str(clone)],check=True,capture_output=True)
+    env = clone / ".venv"
+    py = env / ("Scripts/python.exe" if sys.platform=="win32" else "bin/python")
+    py.parent.mkdir(parents=True)
+    py.write_text("original")
+    monkeypatch.setenv("AGENTREVIEW_HOME",str(tmp_path / "home"))
+    monkeypatch.setattr(updater,"detect_install",lambda: {"install_kind":"git_checkout","repo_dir":str(clone),"dirty":False})
+    monkeypatch.setattr(updater,"current_version",lambda:"0.4.1")
+    monkeypatch.setattr(updater.sys,"prefix",str(env))
+    monkeypatch.setattr(updater,"_check_origin",lambda repo, slug: None)
+    monkeypatch.setattr(updater,"_installed_extras",lambda:["docs","web"])
+    return clone,py
 
-    def fake_run(cmd, **kwargs):
-        ran.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(updater.subprocess, "run", fake_run)
-    monkeypatch.setattr(updater.shutil, "which", lambda name: f"/usr/bin/{name}")
+@pytest.mark.parametrize("fail",["sync","compile",None])
+def test_exact_release_and_recovery(checkout,monkeypatch,fail):
+    clone, py = checkout
+    def sync(repo,extras,python):
+        assert extras == ["docs","web"] and python == py
+        assert '0.4.2' in (clone/"pyproject.toml").read_text()
+        py.write_text("new")
+        if fail=="sync":
+            raise OSError("no space")
+    def verify(python, version, extras):
+        assert version=="0.4.2"
+        if fail=="compile":
+            raise RuntimeError("signature")
+        return True
+    monkeypatch.setattr(updater,"_sync_checkout",sync)
+    monkeypatch.setattr(updater,"_check_new_install",verify)
+    if fail:
+        with pytest.raises(RuntimeError,match="已恢复"):
+            updater.apply_update("v0.4.2")
+        assert py.read_text()=="original"
+        assert '0.4.1' in (clone / "pyproject.toml").read_text()
+    else:
+        result = updater.apply_update("v0.4.2")
+        assert result["rebuilt_app"] and result["retained_extras"]==["docs","web"]
+        assert py.read_text()=="new"
+        assert '0.4.2' in (clone/"pyproject.toml").read_text()
+    assert not list(clone.parent.glob(".agentreview-rollback-*"))
 
-    # 1. Clean git checkout path
-    monkeypatch.setattr(
-        updater,
-        "detect_install",
-        lambda: {
-            "install_kind": "git_checkout",
-            "repo_dir": str(tmp_path),
-            "dirty": False,
-            "can_auto_update": True,
-        },
-    )
-    res = updater.apply_update("v0.4.2")
-    assert res["ok"] is True and res["updated_to"] == "0.4.2"
-    assert any("fetch" in c for c in ran)
-    assert any("pull" in c for c in ran)
-    assert any("sync" in c for c in ran)
 
-    # 2. uv tool path
-    ran.clear()
-    monkeypatch.setattr(
-        updater,
-        "detect_install",
-        lambda: {
-            "install_kind": "uv_tool",
-            "repo_dir": "",
-            "dirty": False,
-            "can_auto_update": True,
-        },
-    )
-    res2 = updater.apply_update("v0.4.3")
-    assert res2["ok"] is True and res2["updated_to"] == "0.4.3"
-    assert ran[0][:4] == ["/usr/bin/uv", "tool", "install", "--force"]
-    assert ran[0][4].endswith("@v0.4.3")
+def test_unexpected_origin_rejected(tmp_path,monkeypatch):
+    monkeypatch.setattr(updater,"_git",lambda *args:"https://github.com/user/other.git")
+    with pytest.raises(RuntimeError,match="更新源"):
+        updater._check_origin(tmp_path,"vllbc/AgentReview")
 
-    # Verify cache file was cleaned up if present
-    cache = tmp_path / "update_cache.json"
-    cache.write_text(json.dumps({"latest": "0.4.3"}), encoding="utf-8")
-    updater.apply_update("v0.4.3")
-    assert not cache.exists()
+
+def test_update_lock(monkeypatch,tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_HOME",str(tmp_path))
+    with updater._update_lock(), pytest.raises(RuntimeError,match="其他更新"):
+        updater.apply_update("v1.0.0")
+
+
+def test_uv_tool_and_checkout_keep_optional_modules(monkeypatch,tmp_path):
+    monkeypatch.setenv("AGENTREVIEW_HOME",str(tmp_path))
+    monkeypatch.setattr(updater,"current_version",lambda:"0.4.1")
+    monkeypatch.setattr(updater,"detect_install",lambda: {"install_kind":"uv_tool"})
+    monkeypatch.setattr(updater,"_installed_extras",lambda:["docs","web"])
+    monkeypatch.setattr(updater.install,"_find_uv_binary",lambda:"/usr/bin/uv")
+    calls=[]
+    def run(cmd,**kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(updater.subprocess,"run",run)
+    monkeypatch.setattr(updater,"_check_new_install",lambda *args:False)
+    cache=tmp_path/"update_cache.json"
+    cache.write_text(json.dumps({"latest":"0.4.3"}))
+    assert updater.apply_update("v0.4.3")["ok"] and not cache.exists()
+    assert calls[0][:4]==["/usr/bin/uv","tool","install","--force"]
+    assert "[docs,web]" in calls[0][4] and calls[0][4].endswith("@v0.4.3")
+    updater._sync_checkout(tmp_path,["docs","web"],Path(sys.executable))
+    assert calls[-1][1:8]==["sync","--frozen","--no-dev","--extra","docs","--extra","web"]

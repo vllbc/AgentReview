@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
@@ -6,10 +7,126 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Vision/Vision.h>
+#import <Security/Security.h>
 #import <signal.h>
 #import <sys/file.h>
 #import <sys/stat.h>
+#import <sys/socket.h>
+#import <sys/un.h>
+#import <unistd.h>
+#import <errno.h>
+#import <CommonCrypto/CommonDigest.h>
 #import "Client.h"
+#import "Regions.h"
+#import "VisualRegions.h"
+
+// Keep the server warm, while keeping screenshots and credentials off the browser port.
+// Each request has its own socket so a slow encode cannot stall the history window.
+static BOOL arWriteAll(int fd, NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        ssize_t n = send(fd, bytes + offset, data.length - offset, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return NO;
+        offset += n;
+    }
+    return YES;
+}
+
+static NSString *arHomeScopeTag(void) {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSString *home = [env[@"AGENTREVIEW_HOME"] stringByExpandingTildeInPath] ?:
+        [NSHomeDirectory() stringByAppendingPathComponent:@".agentreview"];
+    NSString *resolved = [home stringByResolvingSymlinksInPath] ?: home;
+    NSData *utf8 = [resolved dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:16];
+    for (int i = 0; i < 8; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+static NSDictionary *arLocalRPC(NSData *body, NSInteger timeout, BOOL *transmitted) {
+    *transmitted = NO;
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSString *home = [env[@"AGENTREVIEW_HOME"] stringByExpandingTildeInPath] ?:
+        [NSHomeDirectory() stringByAppendingPathComponent:@".agentreview"];
+    NSInteger port = [env[@"AGENTREVIEW_PORT"] integerValue];
+    if (port <= 0 || port > 65535)
+        port = 7823;
+    NSString *pathFile = [home stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"service-%ld.path", (long)port]];
+    NSString *path = [NSString stringWithContentsOfFile:pathFile encoding:NSUTF8StringEncoding error:nil];
+    if (!path.isAbsolutePath)
+        return nil;
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    addr.sun_len = sizeof(addr);
+    if (![path getFileSystemRepresentation:addr.sun_path maxLength:sizeof(addr.sun_path)])
+        return nil;
+    struct stat st;
+    if (lstat(path.stringByDeletingLastPathComponent.fileSystemRepresentation, &st) ||
+        !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())
+        return nil;
+    NSString *keyFile = [home stringByAppendingPathComponent:@"rpc.key"];
+    if (lstat(keyFile.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 0077) || st.st_size != 64)
+        return nil;
+    NSString *key = [NSString stringWithContentsOfFile:keyFile encoding:NSUTF8StringEncoding error:nil];
+    if (key.length != 64 || [key rangeOfCharacterFromSet:
+         [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location != NSNotFound)
+        return nil;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return nil;
+    @try {
+        struct timeval limit = {.tv_sec = timeout};
+        int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+        uid_t uid;
+        gid_t gid;
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+            getpeereid(fd, &uid, &gid) || uid != getuid())
+            return nil;
+        NSString *headers = [NSString stringWithFormat:
+            @"POST /api/client/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+             "Content-Type: application/json\r\nX-Review: 1\r\nX-AgentReview-Key: %@\r\n"
+             "Content-Length: %lu\r\n\r\n", key, (unsigned long)body.length];
+        if (!arWriteAll(fd, [headers dataUsingEncoding:NSUTF8StringEncoding]) || !arWriteAll(fd, body))
+            return nil;
+        *transmitted = YES;
+        NSMutableData *reply = [NSMutableData data];
+        uint8_t buffer[16384];
+        while (reply.length <= 32 * 1024 * 1024) {
+            ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0)
+                return nil;
+            if (!n)
+                break;
+            [reply appendBytes:buffer length:n];
+        }
+        if (reply.length < 16 || memcmp(reply.bytes, "HTTP/1.1 200 ", 13))
+            return nil;
+        NSRange cut = [reply rangeOfData:[@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding]
+                                  options:0 range:NSMakeRange(0, MIN(reply.length, 16384))];
+        if (cut.location == NSNotFound)
+            return nil;
+        NSData *json = [reply subdataWithRange:NSMakeRange(NSMaxRange(cut), reply.length - NSMaxRange(cut))];
+        id result = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        return [result isKindOfClass:NSDictionary.class] ? result : nil;
+    } @finally {
+        close(fd);
+    }
+}
 
 static id axAttr(AXUIElementRef element, CFStringRef key) {
     CFTypeRef value = NULL;
@@ -141,6 +258,48 @@ static BOOL isSensitiveRole(NSString *role) {
            [role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXComboBox"];
 }
 
+static NSString *axFindPageStatusText(AXUIElementRef root) {
+    if (!root) return nil;
+    NSRegularExpression *rx = [NSRegularExpression
+        regularExpressionWithPattern:@"(?i)(?:page|slide|p\\.)\\s*\\d{1,4}\\s*(?:of|/)\\s*\\d{1,4}|第\\s*\\d{1,4}\\s*[页张]|(?:幻灯片|投影片)\\s*\\d{1,4}"
+                             options:0
+                               error:nil];
+    if (!rx) return nil;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)root];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    NSUInteger visited = 0;
+    while (queue.count && visited < 48) {
+        id obj = queue.firstObject;
+        NSInteger depth = depths.firstObject.integerValue;
+        [queue removeObjectAtIndex:0];
+        [depths removeObjectAtIndex:0];
+        visited++;
+        AXUIElementRef el = (__bridge AXUIElementRef)obj;
+        for (NSString *attr in @[(__bridge NSString *)kAXTitleAttribute,
+                                 (__bridge NSString *)kAXValueAttribute,
+                                 (__bridge NSString *)kAXDescriptionAttribute]) {
+            id v = axAttr(el, (__bridge CFStringRef)attr);
+            if ([v isKindOfClass:NSString.class]) {
+                NSString *s = (NSString *)v;
+                if (s.length > 0 && s.length <= 160 &&
+                    [rx firstMatchInString:s options:0 range:NSMakeRange(0, s.length)]) {
+                    return s;
+                }
+            }
+        }
+        if (depth >= 4) continue;
+        NSArray *children = axAttr(el, kAXChildrenAttribute);
+        if ([children isKindOfClass:NSArray.class]) {
+            NSUInteger limit = MIN(children.count, (NSUInteger)12);
+            for (NSUInteger i = 0; i < limit; i++) {
+                [queue addObject:children[i]];
+                [depths addObject:@(depth + 1)];
+            }
+        }
+    }
+    return nil;
+}
+
 static NSMutableDictionary *contextForApp(NSRunningApplication *targetApp) {
     NSRunningApplication *front = targetApp ?: NSWorkspace.sharedWorkspace.frontmostApplication;
     NSMutableDictionary *info =
@@ -174,6 +333,9 @@ static NSMutableDictionary *contextForApp(NSRunningApplication *targetApp) {
                 if (u.length)
                     info[@"url"] = u;
             }
+            NSString *pageText = axFindPageStatusText(winEl);
+            if (pageText.length)
+                info[@"native_page_text"] = pageText;
         }
         CFRelease(app);
     }
@@ -388,6 +550,9 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     BOOL imeActive = [self.firstResponder isKindOfClass:NSTextView.class] &&
                      [(NSTextView *)self.firstResponder hasMarkedText];
+    if (imeActive && (event.keyCode == kVK_Escape || event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter))
+        return NO;
+    if (event.keyCode==kVK_Escape && self.onCancelOverride && self.onCancelOverride()) return YES;
     if (mods == NSEventModifierFlagCommand) {
         if ((event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) && !imeActive) {
             [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
@@ -532,18 +697,22 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 
 @interface ARDockCapsuleView : NSView
 @property BOOL recordingGlow;
+@property BOOL reviewMode;
+@property BOOL revisionHighlight;
+@property CGFloat topDividerY;
+@property CGFloat permDividerY;
 @end
 @implementation ARDockCapsuleView
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
-    CGFloat r = b.size.height * 0.5;
+    CGFloat r = MIN(19.0, b.size.height * 0.5);
     NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:b xRadius:r yRadius:r];
     NSGradient *grad = [[NSGradient alloc]
         initWithStartingColor:[NSColor colorWithRed:0.118 green:0.133 blue:0.173 alpha:0.96]
                   endingColor:[NSColor colorWithRed:0.075 green:0.086 blue:0.114 alpha:0.97]];
     [grad drawInBezierPath:bp angle:-90.0];
 
-    // Subtle inner top specular rim
+    // Subtle inner top specular rim & row dividers
     [NSGraphicsContext saveGraphicsState];
     [bp addClip];
     NSBezierPath *sheen = [NSBezierPath bezierPath];
@@ -552,11 +721,31 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
     [sheen lineToPoint:NSMakePoint(NSMaxX(b) - r * 0.85, NSMaxY(b) - 0.5)];
     [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
     [sheen stroke];
+    if (self.topDividerY > 1.0) {
+        NSBezierPath *div = [NSBezierPath bezierPath];
+        div.lineWidth = 0.8;
+        [div moveToPoint:NSMakePoint(10.0, self.topDividerY)];
+        [div lineToPoint:NSMakePoint(NSMaxX(b) - 10.0, self.topDividerY)];
+        [[NSColor colorWithWhite:1.0 alpha:0.11] setStroke];
+        [div stroke];
+    }
+    if (self.permDividerY > 1.0) {
+        NSRect permBand = NSMakeRect(0, self.topDividerY, NSWidth(self.bounds), self.permDividerY - self.topDividerY);
+        [[NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.11] setFill];
+        NSRectFillUsingOperation(permBand, NSCompositingOperationSourceOver);
+        NSBezierPath *pdiv = [NSBezierPath bezierPath];
+        pdiv.lineWidth = 0.8;
+        [pdiv moveToPoint:NSMakePoint(10.0, self.permDividerY)];
+        [pdiv lineToPoint:NSMakePoint(NSMaxX(b) - 10.0, self.permDividerY)];
+        [[NSColor colorWithRed:0.988 green:0.827 blue:0.302 alpha:0.22] setStroke];
+        [pdiv stroke];
+    }
     [NSGraphicsContext restoreGraphicsState];
 
     bp.lineWidth = 1.0;
-    [(self.recordingGlow ? [NSColor colorWithRed:0.961 green:0.267 blue:0.267 alpha:0.92]
-                         : [NSColor colorWithWhite:1.0 alpha:0.18]) setStroke];
+    // Neutral translucent obsidian rim (avoid neon colored perimeter strokes)
+    NSColor *strokeCol = [NSColor colorWithWhite:1.0 alpha:0.16];
+    [strokeCol setStroke];
     [bp stroke];
 }
 @end
@@ -571,6 +760,7 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 @property(strong) NSColor *symbolColor;
 @property BOOL isMonospace;
 @property BOOL hovered;
+- (CGFloat)fittingWidth;
 @end
 @implementation DockPillButton
 - (void)updateTrackingAreas {
@@ -592,6 +782,26 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
 - (void)mouseExited:(NSEvent *)event {
     self.hovered = NO;
     [self setNeedsDisplay:YES];
+}
+- (CGFloat)fittingWidth {
+    NSString *text = self.pillTitle ?: @"";
+    NSFont *font = self.isMonospace
+                       ? [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold]
+                       : [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    CGFloat textW = text.length ? ceil([text sizeWithAttributes:@{NSFontAttributeName : font}].width) : 0.0;
+    CGFloat iconW = 0.0;
+    if (self.symbolName.length) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:text.length ? 11.5 : 10.5
+                                                            weight:NSFontWeightSemibold];
+        NSImage *raw = [[NSImage imageWithSystemSymbolName:self.symbolName
+                                  accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+        if (raw)
+            iconW = ceil(raw.size.width);
+    }
+    CGFloat padX = text.length ? 9.0 : 5.0;
+    CGFloat gap = (iconW > 0.0 && text.length) ? 4.5 : 0.0;
+    return ceil(padX * 2.0 + iconW + gap + textW + 6.0);
 }
 - (void)drawRect:(NSRect)dirtyRect {
     NSColor *bg = self.hovered ? (self.hoverColor ?: self.fillColor) : self.fillColor;
@@ -981,6 +1191,9 @@ static NSImage *statusIcon(void) {
 @property(strong) NSPanel *toastPanel;
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
+@property(strong) NSDictionary *extrasStatus;
+@property(copy) NSString *installingExtra;
+@property BOOL firstRunHint;
 @property(strong) NSDictionary *storageStats;
 @property(strong) NSDictionary *tokenSavings;
 @property(weak) ARActionButton *composeSourceBtn;
@@ -991,22 +1204,30 @@ static NSImage *statusIcon(void) {
 @property(strong) NSTextField *verifyRejectField;
 @property(strong) NSDictionary *verifyReport;
 @property(strong) NSDictionary *pendingVerifyInfo;
+@property BOOL verifyUnavailable;
 @property(strong) NSTimer *verifyTimer;
 @property(strong) NSTimer *liveSessionsTimer;
 @property(copy) NSString *lastNotifiedVerifyId;
 @property BOOL hasUnverifiedDesktopBatch;
 @property(strong) NSMutableDictionary<NSString *, NSArray *> *sessionMemCache;
 @property NSUInteger sessionPageLimit;
-@property(strong) NSURLSession *rpcSession;
+@property NSInteger sessionSurfaceFilter;
 @property(strong) dispatch_queue_t axQueue;
 @property(strong) dispatch_queue_t hoverAxQueue;
 @property BOOL axFetchInFlight;
 @property(copy) NSString *appVersion;
+@property BOOL signingNeedsRestart, lastScreenGrant, lastAXGrant;
 @property BOOL checkingUpdate, updatingApp, signingStable, settingUpSigning, integratingAgent,
     pruningStorage;
 @property EventHotKeyRef hotKeyRefA, hotKeyRefR;
-@property(strong) NSArray<NSValue *> *pendingSecretRects;
+@property(strong) NSArray<NSValue *> *pendingSecretRects, *detectedSecretRects;
 @property(weak) NSView *secretBanner;
+@property BOOL scanningSecrets;
+@property BOOL verifying;
+@property BOOL verifyRestoreClient;
+@property(copy) NSString *verifySavedReason;
+@property(strong) NSPanel *referencePanel;
+@property NSInteger historyFilter;
 @property(weak) NSTextField *secretLabel;
 @property(strong) NSWindow *client;
 @property(strong) ARSidebar *sidebar;
@@ -1021,17 +1242,38 @@ static NSImage *statusIcon(void) {
 @property(strong) NSScrollView *conversations;
 @property(strong) NSButton *connect, *folderButton;
 @property BOOL showingSettings, showingHistory, binding, hasFfmpeg;
-@property NSUInteger loadID;
+@property NSUInteger loadID, receiverGeneration;
 - (NSDictionary *)bridge:(NSDictionary *)payload;
 @property(strong) NSMutableArray<NSMutableDictionary *> *queue;
+@property(copy) NSSet<NSString *> *persistedQueueFiles;
+@property(copy) NSString *recoveryDirectory;
+@property BOOL queueReadOnly;
+@property(copy) NSDictionary *queueReceipts;
+@property(copy) NSDictionary *queueEditBefore;
+@property(weak) NSMutableDictionary *queueEdited;
 @property(strong) NSRunningApplication *lastTargetApp;
 @property(strong) DockPanel *dockPanel;
 @property(strong) DockGrip *grip;
 @property(strong) DockPillButton *dockPickBtn;
 @property(strong) DockPillButton *dockRecBtn;
+@property(strong) DockPillButton *dockQueueBtn;
 @property(strong) DockPillButton *dockSendBtn;
 @property(strong) DockPillButton *dockVerifyBtn;
 @property(strong) DockPillButton *dockCloseBtn;
+@property(strong) NSTextField *dockReviewTitle;
+@property(strong) DockPillButton *dockReviewAgentBtn;
+@property(strong) DockPillButton *dockRevisionBtn;
+@property(strong) DockPillButton *dockExitReviewBtn;
+@property(strong) NSTextField *dockPermLabel;
+@property(strong) DockPillButton *dockPermGrantBtn;
+@property(strong) DockPillButton *dockPermWebBtn;
+@property(strong) NSDictionary *activeReview;
+@property(copy) NSString *lastSeenReviewId;
+@property NSInteger lastSeenReviewVersion;
+@property double lastSeenRevisionAt;
+@property BOOL reviewHasNewRevision;
+@property NSInteger testScreenPermOverride;
+@property(strong) NSTimer *reviewPollTimer;
 @property(strong) NSTimer *dockTimer;
 @property(strong) NSWindow *recBorderWindow;
 @property(strong) AVCaptureSession *recSession;
@@ -1054,7 +1296,50 @@ static NSImage *statusIcon(void) {
 @property BOOL dockDismissed;
 @property BOOL busy;
 @property BOOL sending;
+@property BOOL continuousAnnotating;
+@property BOOL liveDragging;
+@property BOOL liveProbeBusy, liveCapturing;
+@property NSUInteger liveEpoch, liveDepth;
+@property pid_t livePID;
+@property NSPoint livePoint;
+@property NSRect liveWindow, liveViewport;
+@property CFTimeInterval liveProbeTime, liveVisualTime, liveResumeAt;
+@property(strong) NSTimer *liveTimer;
+@property(copy) NSArray *liveCandidates, *liveVisuals;
+@property(strong) NSValue *liveClick;
+@property(copy) NSDictionary *livePressed;
+- (void)tickLiveSelection;
+- (void)invalidateLiveSelection;
+- (void)paintLiveSelection;
+- (NSRunningApplication *)liveTarget;
+@property NSPoint liveDragStartQuartz;
+@property NSPoint liveDragCurQuartz;
+@property CFMachPortRef liveEventTap;
+@property CFRunLoopSourceRef liveTapSource;
+@property(strong) NSMutableArray<NSWindow *> *liveOverlayWindows;
+@property(strong) NSMutableArray *liveOverlayViews;
+@property(strong) NSPanel *quickNotePanel;
+@property(weak) NSTextField *quickNoteField;
+@property(weak) ARDynamicBox *quickNoteFieldBox;
+@property(weak) NSImageView *quickNoteThumbView;
+@property(weak) NSTextField *quickNoteSecretBadge;
+@property(weak) ARActionButton *quickNoteRedactBtn;
+@property(strong) NSArray<NSValue *> *quickNoteSecretRects;
+@property(strong) NSImage *quickNoteImage;
+@property(strong) NSMutableDictionary *quickNoteInfo;
+@property BOOL recPrepActive;
+@property NSRect recPrepAppRect;
+@property(strong) NSWindow *recPrepFrameWindow;
+@property(strong) NSMutableArray<NSWindow *> *recPrepHandles;
+@property(strong) NSPanel *recPrepMoveStrip;
+@property(strong) NSPanel *recPrepBar;
+@property(weak) NSTextField *recPrepDimLabel;
+@property(strong) id recPrepKeyMonitor;
+@property(strong) NSRunningApplication *recPrepTargetApp;
+- (CGEventRef)handleLiveTapEvent:(CGEventRef)event type:(CGEventType)type;
 @end
+
+#include "LiveCapture.inc"
 
 static NSString *pythonFromCliScript(NSString *cliPath) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1127,6 +1412,40 @@ static NSString *supportDir(void) {
                                              attributes:@{NSFilePosixPermissions : @(0700)}
                                                   error:nil];
     return dir;
+}
+
+static NSString *arImageDigest(NSData *data) {
+    if (!data.length || data.length>128*1024*1024) return nil;
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes,(CC_LONG)data.length,hash);
+    char hex[2*CC_SHA256_DIGEST_LENGTH+1];
+    for (int i=0;i<CC_SHA256_DIGEST_LENGTH;i++) snprintf(hex+i*2,3,"%02x",hash[i]);
+    return @(hex);
+}
+static NSString *arQueueImagePath(NSDictionary *entry,BOOL baseline) {
+    NSString *uuid=entry[baseline ? @"baseline_id" : @"media_id"];
+    if (![uuid isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:uuid]) return nil;
+    NSString *dir=[supportDir() stringByAppendingPathComponent:@"queue-media"];
+    return [dir stringByAppendingPathComponent:[uuid stringByAppendingString:@".png"]];
+}
+static BOOL arPrivateDirectory(NSString *path) {
+    struct stat st;
+    return path.length && !lstat(path.fileSystemRepresentation,&st) && S_ISDIR(st.st_mode) &&
+           st.st_uid==geteuid() && !(st.st_mode & 0022);
+}
+static BOOL arPrivateFile(NSString *path, off_t limit) {
+    struct stat st;
+    return path.length && !lstat(path.fileSystemRepresentation,&st) && S_ISREG(st.st_mode) &&
+           st.st_uid==geteuid() && st.st_nlink==1 && !(st.st_mode & 0022) && st.st_size<=limit;
+}
+static NSData *arReadQueueImage(NSDictionary *entry,BOOL baseline) {
+    NSString *path=arQueueImagePath(entry,baseline);
+    NSString *digest=entry[baseline ? @"baseline_digest":@"image_digest"];
+    if (![digest isKindOfClass:NSString.class] || digest.length!=64 ||
+        !arPrivateDirectory(supportDir()) || !arPrivateDirectory(path.stringByDeletingLastPathComponent) ||
+        !arPrivateFile(path,128*1024*1024)) return nil;
+    NSData *data=[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    return [arImageDigest(data) isEqual:digest] ? data : nil;
 }
 
 static NSString *queueStorePath(void) {
@@ -1220,10 +1539,10 @@ static NSData *pngForAIImage(NSImage *img, NSString *visionMode, NSSize *outOrig
         maxSide = 0;
     if (maxSide > 0 && (NSInteger)MAX(pw, ph) > maxSide) {
         double ratio = (double)maxSide / (double)MAX(pw, ph);
-        NSInteger rawW = MAX(28, (NSInteger)llround((double)pw * ratio));
-        NSInteger rawH = MAX(28, (NSInteger)llround((double)ph * ratio));
-        size_t nw = (size_t)(rawW >= 84 ? MAX(28, (rawW / 28) * 28) : rawW);
-        size_t nh = (size_t)(rawH >= 84 ? MAX(28, (rawH / 28) * 28) : rawH);
+        NSInteger rawW = MAX(1, (NSInteger)llround((double)pw * ratio));
+        NSInteger rawH = MAX(1, (NSInteger)llround((double)ph * ratio));
+        size_t nw = (size_t)(rawW/28*28 >= rawW*0.98 ? rawW/28*28 : rawW);
+        size_t nh = (size_t)(rawH/28*28 >= rawH*0.98 ? rawH/28*28 : rawH);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, nw * 4, cs,
                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
@@ -1266,6 +1585,21 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     return b;
 }
 
+// Inspect the running process. A replacement on disk may already have another signature.
+static BOOL arCertificateSigned(void) {
+    SecCodeRef code = NULL;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &code) != errSecSuccess) return NO;
+    CFDictionaryRef info = NULL;
+    OSStatus status = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
+    CFRelease(code);
+    NSDictionary *attributes = CFBridgingRelease(info);
+    return status == errSecSuccess && [attributes[(__bridge NSString *)kSecCodeInfoCertificates] count] > 0;
+}
+
+static NSArray<NSString *> *arPermissionResetArguments(BOOL accessibility) {
+    return @[@"reset", accessibility ? @"Accessibility" : @"ScreenCapture", @"local.agentreview.desktop"];
+}
+
 @implementation Desk
 - (instancetype)init {
     self = [super init];
@@ -1277,13 +1611,6 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         _hoverAxQueue = dispatch_queue_create(
             "local.agentreview.hoverax",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-        cfg.URLCache = nil;
-        cfg.HTTPMaximumConnectionsPerHost = 4;
-        cfg.timeoutIntervalForRequest = 15.0;
-        cfg.timeoutIntervalForResource = 180.0;
-        _rpcSession = [NSURLSession sessionWithConfiguration:cfg];
         _lockFd = -1;
         id savedDock = [NSUserDefaults.standardUserDefaults objectForKey:@"ARDockEnabled"];
         _dockEnabled = savedDock ? [savedDock boolValue] : YES;
@@ -1310,44 +1637,38 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     NSApp.mainMenu = mainMenu;
 }
 
-- (void)saveQueueToDisk {
-    NSString *path = queueStorePath();
-    if (!self.queue.count) {
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-        return;
+- (NSString *)currentDestination {
+    if (getenv("AR_MANUAL_ONLY")) return @"";
+    if (self.activeReview) {
+        id t = self.activeReview[@"target"];
+        return [t isKindOfClass:NSString.class] ? t : @"";
     }
-    if (![NSJSONSerialization isValidJSONObject:self.queue])
-        return;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:self.queue options:0 error:nil];
-    if (data) {
-        [data writeToFile:path atomically:YES];
-        chmod(path.fileSystemRepresentation, 0600);
-    }
+    return self.target ?: NSProcessInfo.processInfo.environment[@"T3CODE_THREAD_ID"] ?: @"";
 }
+- (NSString *)currentReviewId {
+    id rid = self.activeReview[@"review_id"];
+    return [rid isKindOfClass:NSString.class] ? rid : @"";
+}
+- (NSDictionary *)currentReviewContext {
+    if (!self.activeReview || ![self currentReviewId].length) return nil;
+    return @{
+        @"review_id" : [self currentReviewId],
+        @"version" : self.activeReview[@"version"] ?: @1,
+        @"kind" : self.activeReview[@"kind"] ?: @"file",
+        @"name" : self.activeReview[@"name"] ?: @"",
+        @"deliverable_path" : self.activeReview[@"deliverable_path"] ?: @"",
+        @"deliverable_url" : self.activeReview[@"deliverable_url"] ?: @"",
+    };
+}
+- (BOOL)hasScreenPermissionForDock {
+    if (self.testScreenPermOverride < 0 || getenv("AR_TEST_NO_SCREEN_PERM"))
+        return NO;
+    if (self.testScreenPermOverride > 0)
+        return YES;
+    return CGPreflightScreenCaptureAccess();
+}
+#include "Queue.inc"
 
-- (void)loadQueueFromDisk {
-    NSData *data = [NSData dataWithContentsOfFile:queueStorePath()];
-    if (!data.length)
-        return;
-    id parsed = [NSJSONSerialization JSONObjectWithData:data
-                                                options:NSJSONReadingMutableContainers
-                                                  error:nil];
-    if (![parsed isKindOfClass:NSArray.class])
-        return;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    for (id item in (NSArray *)parsed) {
-        if (![item isKindOfClass:NSDictionary.class])
-            continue;
-        NSMutableDictionary *entry = [item mutableCopy];
-        id vp = entry[@"video_path"];
-        if (vp && (![vp isKindOfClass:NSString.class] ||
-                   ([(NSString *)vp length] && ![fm isReadableFileAtPath:(NSString *)vp])))
-            continue;
-        [self.queue addObject:entry];
-    }
-    [self updateBadgeTitle];
-    [self refreshPermissionMenu];
-}
 
 - (BOOL)registerGlobalHotkeys {
     if (self.hotKeyRefA) {
@@ -1389,6 +1710,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    self.signingStable = arCertificateSigned();
     self.pythonPath = resolvePythonPath();
     [self setupEditMenu];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -1409,38 +1731,46 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.item.button.imagePosition = NSImageLeft;
     self.item.button.title = @"";
 
-    self.target = NSProcessInfo.processInfo.environment[@"AR_TARGET"];
+    self.hasUnverifiedDesktopBatch = YES;
+    [self ensureVerifyPollTimer];
+    self.target = getenv("AR_MANUAL_ONLY") ? @"" : NSProcessInfo.processInfo.environment[@"AR_TARGET"];
     self.label = NSProcessInfo.processInfo.environment[@"AR_LABEL"] ?: L(@"自动适配", @"Auto");
     if (self.target.length && self.label.length && ![self.target hasPrefix:@"online:"])
         arRecordRecentReceiver(self.target, self.label, @"", @"", @"");
 
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
+    NSImage *(^menuSym)(NSString *) = ^NSImage *(NSString *sym) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightRegular];
+        NSImage *img = [[NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil]
+            imageWithSymbolConfiguration:cfg];
+        img.template = YES;
+        return img;
+    };
+
     self.targetStatusItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     self.targetStatusItem.enabled = NO;
-    self.openClientMenuItem =
-        [menu addItemWithTitle:L(@"打开 AgentReview…", @"Open AgentReview…")
-                        action:@selector(showClient:)
-                 keyEquivalent:@","];
-    self.openClientMenuItem.target = self;
     self.recentMenuItem =
-        [menu addItemWithTitle:L(@"快速切换会话", @"Quick Switch Receiver")
+        [menu addItemWithTitle:L(@"快速切换会话", @"Switch Receiver")
                         action:nil
                  keyEquivalent:@""];
+    self.recentMenuItem.image = menuSym(@"arrow.left.arrow.right");
     self.recentMenuItem.submenu = [NSMenu new];
     self.updateMenuItem =
-        [menu addItemWithTitle:L(@"发现新版本…", @"Update available…")
+        [menu addItemWithTitle:L(@"发现新版本…", @"Update Available…")
                         action:@selector(openUpdateSettings:)
                  keyEquivalent:@""];
+    self.updateMenuItem.image = menuSym(@"arrow.down.circle");
     self.updateMenuItem.target = self;
     self.updateMenuItem.hidden = YES;
     [menu addItem:NSMenuItem.separatorItem];
 
     self.verifyMenuItem =
-        [menu addItemWithTitle:L(@"✓ 验收对比（Before / After）…",
-                                 @"✓ Visual Verify (Before / After)…")
+        [menu addItemWithTitle:L(@"验收对比…", @"Visual Verify…")
                         action:@selector(triggerPendingVerify:)
                  keyEquivalent:@""];
+    self.verifyMenuItem.image = menuSym(@"checkmark.seal");
     self.verifyMenuItem.target = self;
     self.verifyMenuItem.hidden = YES;
 
@@ -1448,18 +1778,21 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [menu addItemWithTitle:L(@"点选 / 框选批注", @"Annotate Screen")
                         action:@selector(capture:)
                  keyEquivalent:@"a"];
+    self.capMenuItem.image = menuSym(@"viewfinder");
     self.capMenuItem.target = self;
 
     self.recordMenuItem =
-        [menu addItemWithTitle:L(@"选区录屏给 AI", @"Record Screen Region")
+        [menu addItemWithTitle:L(@"选区录屏", @"Record Region")
                         action:@selector(toggleRecord:)
                  keyEquivalent:@"r"];
+    self.recordMenuItem.image = menuSym(@"record.circle");
     self.recordMenuItem.target = self;
 
     self.queueSendItem =
-        [menu addItemWithTitle:L(@"立即发送待发队列 (0)", @"Send Queue (0)")
+        [menu addItemWithTitle:L(@"发送待发队列 (0)", @"Send Queue (0)")
                         action:@selector(sendQueue:)
                  keyEquivalent:@""];
+    self.queueSendItem.image = menuSym(@"paperplane");
     self.queueSendItem.target = self;
     self.queueSendItem.hidden = YES;
 
@@ -1467,32 +1800,103 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         [menu addItemWithTitle:L(@"管理待发队列 (0)…", @"Manage Queue (0)…")
                         action:@selector(manageQueue:)
                  keyEquivalent:@""];
+    self.queueManageItem.image = menuSym(@"tray.full");
     self.queueManageItem.target = self;
     self.queueManageItem.hidden = YES;
 
+    // Power & low-frequency actions tucked cleanly into a tidy submenu
+    NSMenuItem *moreItem =
+        [menu addItemWithTitle:L(@"更多工具", @"More Tools") action:nil keyEquivalent:@""];
+    moreItem.image = menuSym(@"ellipsis.circle");
+    NSMenu *moreMenu = [NSMenu new];
+    moreItem.submenu = moreMenu;
+
+    NSMenuItem *frozenItem =
+        [moreMenu addItemWithTitle:L(@"冻结截屏（抓下拉/悬停菜单）", @"Freeze & Capture (Hover/Menus)")
+                            action:@selector(captureFrozenNow:)
+                     keyEquivalent:@""];
+    frozenItem.image = menuSym(@"snowflake");
+    frozenItem.target = self;
+
+    NSMenuItem *timedItem =
+        [moreMenu addItemWithTitle:L(@"3 秒后截图", @"Capture in 3 Seconds")
+                            action:@selector(timedCapture:)
+                     keyEquivalent:@""];
+    timedItem.image = menuSym(@"timer");
+    timedItem.target = self;
+
     self.pasteMenuItem =
-        [menu addItemWithTitle:L(@"从剪贴板批注", @"Annotate from Clipboard")
-                        action:@selector(pasteShot:)
-                 keyEquivalent:@""];
+        [moreMenu addItemWithTitle:L(@"从剪贴板批注", @"Annotate from Clipboard")
+                            action:@selector(pasteShot:)
+                     keyEquivalent:@""];
+    self.pasteMenuItem.image = menuSym(@"doc.on.clipboard");
     self.pasteMenuItem.target = self;
+
+    [moreMenu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *restoreItem =
+        [moreMenu addItemWithTitle:L(@"恢复上次草稿…", @"Restore Last Draft…")
+                            action:@selector(restoreDraft:)
+                     keyEquivalent:@""];
+    restoreItem.image = menuSym(@"clock.arrow.circlepath");
+    restoreItem.target = self;
+
+    NSMenuItem *drafts =
+        [moreMenu addItemWithTitle:L(@"自动保存本机草稿", @"Autosave Local Drafts")
+                            action:@selector(toggleDrafts:)
+                     keyEquivalent:@""];
+    drafts.target = self;
+    drafts.state = [NSUserDefaults.standardUserDefaults boolForKey:@"saveDrafts"]
+                       ? NSControlStateValueOn
+                       : NSControlStateValueOff;
+
+    [moreMenu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *practiceItem =
+        [moreMenu addItemWithTitle:L(@"练习标注（本地示例）", @"Practice (Local Sample)")
+                            action:@selector(practiceCapture:)
+                     keyEquivalent:@""];
+    practiceItem.image = menuSym(@"play");
+    practiceItem.target = self;
+
+    NSMenuItem *blockItem =
+        [moreMenu addItemWithTitle:L(@"禁止或恢复当前应用采集…", @"Block or Allow Current App…")
+                            action:@selector(toggleCaptureBlock:)
+                     keyEquivalent:@""];
+    blockItem.image = menuSym(@"hand.raised");
+    blockItem.target = self;
+
+    self.dockResetItem =
+        [moreMenu addItemWithTitle:L(@"恢复悬浮条自动定位", @"Reset Dock Position")
+                            action:@selector(resetPlacement:)
+                     keyEquivalent:@""];
+    self.dockResetItem.image = menuSym(@"arrow.counterclockwise");
+    self.dockResetItem.target = self;
+
     self.lastMdMenuItem =
-        [menu addItemWithTitle:L(@"复制上一条批注 MD", @"Copy Last Batch MD")
-                        action:@selector(copyLastMarkdown:)
-                 keyEquivalent:@""];
+        [moreMenu addItemWithTitle:L(@"复制上一条批注 MD", @"Copy Last Batch MD")
+                            action:@selector(copyLastMarkdown:)
+                     keyEquivalent:@""];
+    self.lastMdMenuItem.image = menuSym(@"doc.on.doc");
     self.lastMdMenuItem.target = self;
     self.lastMdMenuItem.hidden = YES;
+
     [menu addItem:NSMenuItem.separatorItem];
 
     self.dockToggleItem =
-        [menu addItemWithTitle:L(@"显示窗口悬浮条", @"Show Floating Dock")
+        [menu addItemWithTitle:L(@"隐藏悬浮条", @"Hide Dock")
                         action:@selector(toggleDockEnabled:)
                  keyEquivalent:@""];
+    self.dockToggleItem.image = menuSym(@"dock.rectangle");
     self.dockToggleItem.target = self;
-    self.dockResetItem =
-        [menu addItemWithTitle:L(@"恢复悬浮条自动定位", @"Reset Dock Position")
-                        action:@selector(resetPlacement:)
-                 keyEquivalent:@""];
-    self.dockResetItem.target = self;
+
+    self.openClientMenuItem =
+        [menu addItemWithTitle:L(@"打开 AgentReview…", @"Open AgentReview…")
+                        action:@selector(showClient:)
+                 keyEquivalent:@","];
+    self.openClientMenuItem.image = menuSym(@"macwindow");
+    self.openClientMenuItem.target = self;
+
     [menu addItem:NSMenuItem.separatorItem];
     self.quitMenuItem =
         [menu addItemWithTitle:L(@"退出 AgentReview", @"Quit AgentReview")
@@ -1509,12 +1913,24 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     self.item.button.action = @selector(statusItemClicked:);
     [self.item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
     [self loadQueueFromDisk];
+    [self showQueueRecovery];
+    [self performSelector:@selector(recoverQueueReceipts) withObject:nil afterDelay:0.6];
 
     [self setupFloatingDock];
+    [NSDistributedNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(handleReviewContextNotification:)
+               name:@"local.agentreview.review_context"
+             object:arHomeScopeTag()];
     [NSWorkspace.sharedWorkspace.notificationCenter
         addObserver:self
            selector:@selector(workspaceAppChanged:)
                name:NSWorkspaceDidActivateApplicationNotification
+             object:nil];
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(screensChanged:)
+               name:NSApplicationDidChangeScreenParametersNotification
              object:nil];
     self.dockTimer = [NSTimer scheduledTimerWithTimeInterval:0.85
                                                       target:self
@@ -1530,17 +1946,23 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
 
     if (!NSProcessInfo.processInfo.environment[@"AR_LABEL"]) {
+        NSUInteger initialReceiver=self.receiverGeneration;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           NSDictionary *reply = [self bridge:@{@"bootstrap" : @YES}];
           dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.receiverGeneration!=initialReceiver || self.binding) return;
             if (reply[@"label"]) {
                 self.target = reply[@"target"] ?: @"";
                 self.label = reply[@"label"];
                 if (self.target.length && self.label.length && ![self.target hasPrefix:@"online:"])
                     arRecordRecentReceiver(self.target, self.label, @"", @"", @"");
                 [self updateLabel];
-                if ([reply[@"first_run"] boolValue])
+                if ([reply[@"active_review"] isKindOfClass:NSDictionary.class])
+                    [self applyActiveReviewState:reply[@"active_review"]];
+                if ([reply[@"first_run"] boolValue]) {
+                    self.firstRunHint = ![NSUserDefaults.standardUserDefaults boolForKey:@"ARWelcomeDismissed"];
                     [self showClient:nil];
+                }
             } else {
                 self.label = reply[@"error"] ?: @"启动失败，请检查本地服务";
                 [self updateLabel];
@@ -1567,10 +1989,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
           });
         });
     } else {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!getenv("AR_MANUAL_ONLY")) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
           [self bridge:@{@"prewarm" : @YES}];
         });
-        if (getenv("AR_FIRST_RUN") || getenv("AR_SHOW_CLIENT"))
+        self.firstRunHint = getenv("AR_FIRST_RUN") && ![NSUserDefaults.standardUserDefaults boolForKey:@"ARWelcomeDismissed"];
+        if (getenv("AR_FIRST_RUN") || getenv("AR_SHOW_CLIENT") || getenv("AR_MANUAL_ONLY"))
             [self performSelector:@selector(showClient:) withObject:nil afterDelay:0.2];
     }
     [self syncFloatingDock];
@@ -1628,17 +2051,17 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     self.dockPickBtn = makeDockButton(
         @"批注", self, @selector(capture:),
-        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.24],
-        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.38], NSColor.whiteColor);
-    self.dockPickBtn.borderColor = [NSColor colorWithRed:0.376 green:0.647 blue:0.980 alpha:0.42];
+        [NSColor colorWithWhite:1.0 alpha:0.09],
+        [NSColor colorWithWhite:1.0 alpha:0.17], NSColor.whiteColor);
     self.dockPickBtn.symbolName = @"viewfinder";
     self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.490 green:0.827 blue:0.988 alpha:1.0];
 
     self.dockRecBtn = makeDockButton(@"录制", self, @selector(toggleRecord:),
-                                     NSColor.clearColor, [NSColor colorWithWhite:1 alpha:0.14],
+                                     [NSColor colorWithWhite:1.0 alpha:0.09],
+                                     [NSColor colorWithWhite:1.0 alpha:0.17],
                                      [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0]);
     self.dockRecBtn.symbolName = @"record.circle.fill";
-    self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.322 blue:0.353 alpha:1.0];
+    self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.345 blue:0.365 alpha:1.0];
 
     self.dockSendBtn = makeDockButton(
         @"发送", self, @selector(sendQueue:),
@@ -1658,33 +2081,281 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                                        [NSColor colorWithWhite:0.84 alpha:1.0]);
     self.dockCloseBtn.symbolName = @"xmark";
 
+    self.dockQueueBtn = makeDockButton(
+        L(@"队列", @"Queue"), self, @selector(manageQueue:),
+        [NSColor colorWithWhite:1.0 alpha:0.10],
+        [NSColor colorWithWhite:1.0 alpha:0.20],
+        [NSColor colorWithRed:0.937 green:0.953 blue:0.980 alpha:1.0]);
+    self.dockQueueBtn.symbolName = @"list.bullet";
+    self.dockQueueBtn.hidden = YES;
+
+    self.dockReviewTitle = [NSTextField labelWithString:@""];
+    self.dockReviewTitle.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    self.dockReviewTitle.textColor = [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0];
+    self.dockReviewTitle.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.dockReviewTitle.usesSingleLineMode = YES;
+    self.dockReviewTitle.hidden = YES;
+
+    self.dockReviewAgentBtn = makeDockButton(
+        @"", self, @selector(showClient:),
+        [NSColor colorWithWhite:1.0 alpha:0.11],
+        [NSColor colorWithWhite:1.0 alpha:0.20],
+        [NSColor colorWithRed:0.749 green:0.859 blue:0.996 alpha:1.0]);
+    self.dockReviewAgentBtn.symbolName = @"paperplane";
+    self.dockReviewAgentBtn.hidden = YES;
+
+    self.dockRevisionBtn = makeDockButton(
+        L(@"重开新版", @"Reopen"), self, @selector(reopenActiveDeliverable:),
+        [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:0.18],
+        [NSColor colorWithRed:0.063 green:0.725 blue:0.506 alpha:0.30],
+        [NSColor colorWithRed:0.431 green:0.906 blue:0.718 alpha:1.0]);
+    self.dockRevisionBtn.borderColor = [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:0.34];
+    self.dockRevisionBtn.symbolName = @"arrow.clockwise";
+    self.dockRevisionBtn.hidden = YES;
+
+    self.dockExitReviewBtn = makeDockButton(
+        L(@"退出审阅", @"Exit"), self, @selector(exitReviewMode:),
+        [NSColor colorWithWhite:1.0 alpha:0.08],
+        [NSColor colorWithWhite:1.0 alpha:0.18],
+        [NSColor colorWithWhite:0.86 alpha:1.0]);
+    self.dockExitReviewBtn.symbolName = @"xmark.circle";
+    self.dockExitReviewBtn.hidden = YES;
+
+    self.dockPermLabel = [NSTextField labelWithString:L(@"未开启录屏权限", @"Screen access off")];
+    self.dockPermLabel.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    self.dockPermLabel.textColor = [NSColor colorWithRed:0.988 green:0.827 blue:0.302 alpha:1.0];
+    self.dockPermLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.dockPermLabel.usesSingleLineMode = YES;
+    self.dockPermLabel.hidden = YES;
+
+    self.dockPermGrantBtn = makeDockButton(
+        L(@"开启权限", @"Grant"), self, @selector(openScreenSettingsFromDock:),
+        [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.26],
+        [NSColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.42],
+        [NSColor colorWithRed:0.996 green:0.941 blue:0.541 alpha:1.0]);
+    self.dockPermGrantBtn.symbolName = @"lock.open.fill";
+    self.dockPermGrantBtn.hidden = YES;
+
+    self.dockPermWebBtn = makeDockButton(
+        L(@"改用免权限网页预览", @"Web Preview"), self, @selector(switchReviewToWebPreview:),
+        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.28],
+        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.44],
+        [NSColor colorWithRed:0.859 green:0.918 blue:0.996 alpha:1.0]);
+    self.dockPermWebBtn.symbolName = @"globe";
+    self.dockPermWebBtn.hidden = YES;
+
     [pill addSubview:self.dockPickBtn];
     [pill addSubview:self.dockRecBtn];
+    [pill addSubview:self.dockQueueBtn];
     [pill addSubview:self.dockSendBtn];
     [pill addSubview:self.dockVerifyBtn];
     [pill addSubview:self.dockCloseBtn];
+    [pill addSubview:self.dockReviewTitle];
+    [pill addSubview:self.dockReviewAgentBtn];
+    [pill addSubview:self.dockRevisionBtn];
+    [pill addSubview:self.dockExitReviewBtn];
+    [pill addSubview:self.dockPermLabel];
+    [pill addSubview:self.dockPermGrantBtn];
+    [pill addSubview:self.dockPermWebBtn];
     [self layoutFloatingDock];
+}
+
+- (void)handleReviewContextNotification:(NSNotification *)note {
+    [self refreshActiveReview:nil];
+}
+
+- (void)ensureReviewPollTimer {
+    if (self.reviewPollTimer)
+        return;
+    self.reviewPollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                            target:self
+                                                          selector:@selector(pollActiveReview)
+                                                          userInfo:nil
+                                                           repeats:YES];
+}
+
+- (void)pollActiveReview {
+    if (!self.activeReview && !self.hasUnverifiedDesktopBatch) {
+        [self.reviewPollTimer invalidate];
+        self.reviewPollTimer = nil;
+        return;
+    }
+    if (self.busy || self.sending || self.recSession)
+        return;
+    [self refreshActiveReview:nil];
+}
+
+- (void)refreshActiveReview:(id)sender {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"active_review"}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!reply || reply[@"error"])
+            return;
+        NSDictionary *active =
+            [reply[@"active"] isKindOfClass:NSDictionary.class] ? reply[@"active"] : nil;
+        [self applyActiveReviewState:active];
+      });
+    });
+}
+
+- (void)applyActiveReviewState:(NSDictionary *)active {
+    if (!active || ![active[@"review_id"] length]) {
+        if (self.activeReview) {
+            self.activeReview = nil;
+            self.reviewHasNewRevision = NO;
+            [self layoutFloatingDock];
+            [self syncFloatingDock];
+        }
+        return;
+    }
+    NSString *rid = active[@"review_id"];
+    NSInteger ver = MAX(1, [active[@"version"] integerValue]);
+    double revAt = [active[@"revision_at"] doubleValue];
+    BOOL isNewReview = ![rid isEqualToString:self.lastSeenReviewId];
+    BOOL isNewRevision =
+        !isNewReview &&
+        ((ver > self.lastSeenReviewVersion) ||
+         (revAt > self.lastSeenRevisionAt + 0.01 && ver >= self.lastSeenReviewVersion));
+
+    self.activeReview = active;
+    if (isNewReview) {
+        self.lastSeenReviewId = rid;
+        self.lastSeenReviewVersion = ver;
+        self.lastSeenRevisionAt = revAt;
+        self.reviewHasNewRevision = (revAt > 0 && ver > 1);
+        self.dockDismissed = NO;
+    } else if (isNewRevision) {
+        self.lastSeenReviewVersion = ver;
+        self.lastSeenRevisionAt = revAt;
+        self.reviewHasNewRevision = YES;
+        self.dockDismissed = NO;
+        arHaptic(NSHapticFeedbackPatternGeneric);
+        [self showFloatingHudToast:L(@"✓ 已更新 · 可重开文件或点「待验收」",
+                                     @"✓ Updated · Reopen or click Verify")];
+    }
+    NSDictionary *pend =
+        [active[@"pending_verify_info"] isKindOfClass:NSDictionary.class]
+            ? active[@"pending_verify_info"]
+            : nil;
+    if (pend) {
+        if (isNewRevision || ![self.pendingVerifyInfo[@"id"] isEqual:pend[@"id"]] ||
+            ![self.pendingVerifyInfo[@"comment_id"] isEqual:pend[@"comment_id"]] ||
+            ![self.pendingVerifyInfo[@"completed_at"] ?: @0 isEqual:pend[@"completed_at"] ?: @0])
+            self.verifyUnavailable = NO;
+        self.pendingVerifyInfo = pend;
+    } else if (self.pendingVerifyInfo && [self.pendingVerifyInfo[@"id"] isEqualToString:rid] &&
+               ![active[@"pending_verify"] boolValue]) {
+        self.pendingVerifyInfo = nil;
+    }
+    [self ensureReviewPollTimer];
+    [self layoutFloatingDock];
+    [self syncFloatingDock];
+}
+
+- (void)exitReviewMode:(id)sender {
+    NSString *rid = [self currentReviewId];
+    self.activeReview = nil;
+    self.reviewHasNewRevision = NO;
+    self.lastSeenReviewId = nil;
+    self.lastSeenReviewVersion = 0;
+    self.lastSeenRevisionAt = 0;
+    [self.reviewPollTimer invalidate];
+    self.reviewPollTimer = nil;
+    if (rid.length && [self.pendingVerifyInfo[@"id"] isEqualToString:rid])
+        self.pendingVerifyInfo = nil;
+    [self layoutFloatingDock];
+    [self syncFloatingDock];
+    if (rid.length) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          [self bridge:@{@"client" : @"exit_review", @"id" : rid}];
+        });
+    }
+}
+
+- (void)reopenActiveDeliverable:(id)sender {
+    NSString *rid = [self currentReviewId];
+    if (!rid.length)
+        return;
+    self.reviewHasNewRevision = NO;
+    [self layoutFloatingDock];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"reopen_review", @"id" : rid}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!reply || reply[@"error"]) {
+            alert(L(@"无法重新打开交付物", @"Could not reopen deliverable"),
+                  reply[@"error"] ?: L(@"请检查文件是否仍存在。", @"Check that the file still exists."));
+            return;
+        }
+        [self flashDockToast:L(@"✓ 已重新打开", @"✓ Reopened")];
+      });
+    });
+}
+
+- (void)openScreenSettingsFromDock:(id)sender {
+    [self openScreenSettings:sender];
+}
+
+- (void)switchReviewToWebPreview:(id)sender {
+    NSString *rid = [self currentReviewId];
+    if (!rid.length)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *reply = [self bridge:@{@"client" : @"open_review_web", @"id" : rid}];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!reply || reply[@"error"]) {
+            alert(L(@"无法打开网页预览", @"Could not open Web preview"),
+                  reply[@"error"] ?: L(@"请确认本地服务正在运行。", @"Check that the local service is running."));
+            return;
+        }
+        [self flashDockToast:L(@"✓ 已打开网页预览", @"✓ Opened Web preview")];
+      });
+    });
 }
 
 - (void)layoutFloatingDock {
     if (!self.dockPanel)
         return;
     BOOL recording = self.recSession != nil;
-    NSUInteger qCount = self.queue.count;
+    BOOL inReview = self.activeReview != nil && !recording;
+    BOOL showPermRow = inReview && ![self hasScreenPermissionForDock];
+    NSArray *matchedQ = [self matchingQueue:YES];
+    NSUInteger qCount = inReview ? matchedQ.count : self.queue.count;
+
+    CGFloat actionH = 38.0;
+    CGFloat permH = showPermRow ? 28.0 : 0.0;
+    CGFloat headerH = inReview ? 30.0 : 0.0;
+    CGFloat totalH = actionH + permH + headerH;
 
     if ([self.dockPanel.contentView isKindOfClass:ARDockCapsuleView.class]) {
         ARDockCapsuleView *cap = (ARDockCapsuleView *)self.dockPanel.contentView;
         cap.recordingGlow = recording;
+        cap.reviewMode = inReview;
+        cap.revisionHighlight = inReview && self.reviewHasNewRevision;
+        cap.topDividerY = inReview ? actionH : 0.0;
+        cap.permDividerY = showPermRow ? (actionH + permH) : 0.0;
         [cap setNeedsDisplay:YES];
     }
 
+    self.grip.frame = NSMakeRect(0, 0, 25, actionH);
     CGFloat x = 25;
     if (!recording) {
         self.dockPickBtn.hidden = NO;
-        self.dockPickBtn.pillTitle = L(@"批注", @"Annotate");
-        self.dockPickBtn.symbolName = @"viewfinder";
-        self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.490 green:0.827 blue:0.988 alpha:1.0];
-        CGFloat pickW = arUseEnglish() ? 88 : 68;
+        if (self.continuousAnnotating) {
+            self.dockPickBtn.pillTitle = L(@"完成批注", @"Done");
+            self.dockPickBtn.symbolName = @"checkmark.circle.fill";
+            self.dockPickBtn.symbolColor = NSColor.whiteColor;
+            self.dockPickBtn.fillColor = [NSColor colorWithRed:0.145 green:0.435 blue:0.965 alpha:1.0];
+            self.dockPickBtn.hoverColor = [NSColor colorWithRed:0.114 green:0.345 blue:0.865 alpha:1.0];
+            self.dockPickBtn.borderColor = [NSColor colorWithRed:0.576 green:0.773 blue:0.992 alpha:0.65];
+        } else {
+            self.dockPickBtn.pillTitle = L(@"批注", @"Annotate");
+            self.dockPickBtn.symbolName = @"viewfinder";
+            self.dockPickBtn.symbolColor = [NSColor colorWithRed:0.490 green:0.827 blue:0.988 alpha:1.0];
+            self.dockPickBtn.fillColor = [NSColor colorWithWhite:1.0 alpha:0.09];
+            self.dockPickBtn.hoverColor = [NSColor colorWithWhite:1.0 alpha:0.17];
+            self.dockPickBtn.borderColor = nil;
+        }
+        CGFloat pickW = MAX(arUseEnglish() ? 88.0 : 68.0, [self.dockPickBtn fittingWidth]);
         self.dockPickBtn.frame = NSMakeRect(x, 6, pickW, 26);
         [self.dockPickBtn setNeedsDisplay:YES];
         x += pickW + 4;
@@ -1717,15 +2388,26 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     } else {
         self.dockRecBtn.pillTitle = L(@"录制", @"Record");
         self.dockRecBtn.symbolName = @"record.circle.fill";
-        self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.322 blue:0.353 alpha:1.0];
+        self.dockRecBtn.symbolColor = [NSColor colorWithRed:1.0 green:0.345 blue:0.365 alpha:1.0];
         self.dockRecBtn.isMonospace = NO;
-        self.dockRecBtn.fillColor = NSColor.clearColor;
-        self.dockRecBtn.hoverColor = [NSColor colorWithWhite:1 alpha:0.14];
+        self.dockRecBtn.fillColor = [NSColor colorWithWhite:1.0 alpha:0.09];
+        self.dockRecBtn.hoverColor = [NSColor colorWithWhite:1.0 alpha:0.17];
         self.dockRecBtn.textColor = [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0];
         CGFloat rW = arUseEnglish() ? 78 : 64;
         self.dockRecBtn.frame = NSMakeRect(x, 6, rW, 26);
         [self.dockRecBtn setNeedsDisplay:YES];
         x += rW + 4;
+    }
+
+    if (inReview && qCount > 0) {
+        self.dockQueueBtn.hidden = NO;
+        self.dockQueueBtn.pillTitle = L(@"队列", @"Queue");
+        CGFloat qw = MAX(68.0, [self.dockQueueBtn fittingWidth]);
+        self.dockQueueBtn.frame = NSMakeRect(x, 6, qw, 26);
+        [self.dockQueueBtn setNeedsDisplay:YES];
+        x += qw + 4;
+    } else {
+        self.dockQueueBtn.hidden = YES;
     }
 
     if (qCount > 0 && !recording) {
@@ -1762,7 +2444,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         self.dockSendBtn.hidden = YES;
     }
 
-    if (self.pendingVerifyInfo && !recording) {
+    if (self.pendingVerifyInfo && !self.verifyUnavailable && !recording) {
         self.dockVerifyBtn.hidden = NO;
         self.dockVerifyBtn.pillTitle = L(@"待验收", @"Verify");
         CGFloat vw = arUseEnglish() ? 72 : 76;
@@ -1779,28 +2461,189 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     self.dockCloseBtn.hidden = recording;
     if (!recording) {
+        self.dockCloseBtn.symbolName = inReview ? @"chevron.down" : @"xmark";
+        self.dockCloseBtn.toolTip = inReview ? L(@"暂时收起悬浮条", @"Hide floating dock")
+                                             : L(@"隐藏悬浮条", @"Hide dock");
         self.dockCloseBtn.frame = NSMakeRect(x, 6, 24, 26);
+        [self.dockCloseBtn setNeedsDisplay:YES];
         x += 30;
     } else {
         x += 6;
     }
 
+    CGFloat actionW = x;
+    CGFloat headerNeedW = 0.0;
+    CGFloat permNeedW = 0.0;
+    NSFont *pillFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    NSFont *smallFont = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+
+    if (inReview) {
+        NSString *rName = self.activeReview[@"name"] ?: L(@"交付物", @"Deliverable");
+        NSInteger rVer = MAX(1, [self.activeReview[@"version"] integerValue]);
+        NSString *titleText = [NSString stringWithFormat:@"● %@", rName];
+        NSMutableAttributedString *attrTitle = [[NSMutableAttributedString alloc]
+            initWithString:titleText
+                attributes:@{
+                    NSFontAttributeName : pillFont,
+                    NSForegroundColorAttributeName :
+                        [NSColor colorWithRed:0.965 green:0.973 blue:0.988 alpha:1.0],
+                }];
+        NSColor *dotColor = self.reviewHasNewRevision
+                                ? [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]
+                                : [NSColor colorWithRed:0.376 green:0.647 blue:0.980 alpha:1.0];
+        [attrTitle addAttribute:NSForegroundColorAttributeName value:dotColor range:NSMakeRange(0, 1)];
+        self.dockReviewTitle.attributedStringValue = attrTitle;
+        NSString *fullRef = [self.activeReview[@"deliverable_path"] length]
+                                ? self.activeReview[@"deliverable_path"]
+                                : (self.activeReview[@"deliverable_url"] ?: rName);
+        self.dockReviewTitle.toolTip = fullRef;
+
+        NSString *agentLabel =
+            [self.activeReview[@"agent_label"] length]
+                ? self.activeReview[@"agent_label"]
+                : ([self.activeReview[@"linked"] boolValue] ? L(@"已绑定会话", @"Linked")
+                                                            : L(@"仅复制", @"Copy only"));
+        self.dockReviewAgentBtn.pillTitle = agentLabel;
+        self.dockReviewAgentBtn.toolTip =
+            [NSString stringWithFormat:L(@"当前审阅绑定的来源会话：%@", @"Bound source session: %@"),
+                                       agentLabel];
+        CGFloat agentW = MIN(176.0, MAX(74.0, [self.dockReviewAgentBtn fittingWidth]));
+
+        BOOL showRevBtn = self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
+        CGFloat revW = 0.0;
+        if (showRevBtn) {
+            NSString *revTitle =
+                self.reviewHasNewRevision
+                    ? L(@"已更新 · 重开", @"Updated · Reopen")
+                    : L(@"重开最新版", @"Reopen latest");
+            self.dockRevisionBtn.pillTitle = revTitle;
+            revW = [self.dockRevisionBtn fittingWidth];
+        }
+        NSString *exitTitle = L(@"退出审阅", @"Exit");
+        self.dockExitReviewBtn.pillTitle = exitTitle;
+        CGFloat exitW = [self.dockExitReviewBtn fittingWidth];
+
+        CGFloat titleMinW = MIN(190.0, MAX(120.0, ceil([titleText sizeWithAttributes:@{NSFontAttributeName : pillFont}].width) + 10.0));
+        headerNeedW = 12.0 + titleMinW + 10.0 + (showRevBtn ? (revW + 6.0) : 0.0) + agentW + 6.0 + exitW + 10.0;
+
+        if (showPermRow) {
+            NSString *permText = L(@"未开启录屏权限", @"Screen access off");
+            self.dockPermLabel.stringValue = permText;
+            NSString *grantText = L(@"开启权限", @"Grant");
+            NSString *webText = L(@"改用免权限网页预览", @"Web Preview");
+            self.dockPermGrantBtn.pillTitle = grantText;
+            self.dockPermWebBtn.pillTitle = webText;
+            CGFloat lblW = ceil([permText sizeWithAttributes:@{NSFontAttributeName : smallFont}].width) + 10.0;
+            CGFloat grantW = [self.dockPermGrantBtn fittingWidth];
+            CGFloat webW = [self.dockPermWebBtn fittingWidth];
+            permNeedW = 12.0 + lblW + 10.0 + grantW + 6.0 + webW + 10.0;
+        }
+    }
+
+    CGFloat finalW = MAX(actionW, MAX(headerNeedW, permNeedW));
+
+    // Anchor right-side primary CTAs (Verify / Send) + hide button cleanly when dock widens.
+    if (!recording && finalW > actionW) {
+        CGFloat rightX = finalW - 8.0;
+        rightX -= 24.0;
+        self.dockCloseBtn.frame = NSMakeRect(rightX, 6, 24, 26);
+        rightX -= 6.0;
+        if (!self.dockVerifyBtn.hidden) {
+            CGFloat vw = self.dockVerifyBtn.frame.size.width;
+            rightX -= vw;
+            self.dockVerifyBtn.frame = NSMakeRect(rightX, 6, vw, 26);
+            rightX -= 5.0;
+        }
+        if (!self.dockSendBtn.hidden) {
+            CGFloat sw = self.dockSendBtn.frame.size.width;
+            rightX -= sw;
+            self.dockSendBtn.frame = NSMakeRect(rightX, 6, sw, 26);
+            rightX -= 5.0;
+        }
+    }
+
+    if (inReview) {
+        CGFloat headerY = actionH + permH;
+        NSInteger rVer = MAX(1, [self.activeReview[@"version"] integerValue]);
+        BOOL showRevBtn = self.reviewHasNewRevision || (rVer > 1 && [self.activeReview[@"revision_at"] doubleValue] > 0);
+        CGFloat exitW = [self.dockExitReviewBtn fittingWidth];
+        CGFloat agentW = MIN(176.0, MAX(74.0, [self.dockReviewAgentBtn fittingWidth]));
+        CGFloat rx = finalW - 10.0;
+
+        rx -= exitW;
+        self.dockExitReviewBtn.hidden = NO;
+        self.dockExitReviewBtn.frame = NSMakeRect(rx, headerY + 4, exitW, 22);
+        [self.dockExitReviewBtn setNeedsDisplay:YES];
+        rx -= 6.0;
+
+        rx -= agentW;
+        self.dockReviewAgentBtn.hidden = NO;
+        self.dockReviewAgentBtn.frame = NSMakeRect(rx, headerY + 4, agentW, 22);
+        [self.dockReviewAgentBtn setNeedsDisplay:YES];
+        rx -= 6.0;
+
+        if (showRevBtn) {
+            CGFloat revW = [self.dockRevisionBtn fittingWidth];
+            rx -= revW;
+            self.dockRevisionBtn.hidden = NO;
+            self.dockRevisionBtn.frame = NSMakeRect(rx, headerY + 4, revW, 22);
+            [self.dockRevisionBtn setNeedsDisplay:YES];
+            rx -= 6.0;
+        } else {
+            self.dockRevisionBtn.hidden = YES;
+        }
+
+        self.dockReviewTitle.hidden = NO;
+        self.dockReviewTitle.frame = NSMakeRect(12.0, headerY + 7, MAX(80.0, rx - 14.0), 16);
+    } else {
+        self.dockReviewTitle.hidden = YES;
+        self.dockReviewAgentBtn.hidden = YES;
+        self.dockRevisionBtn.hidden = YES;
+        self.dockExitReviewBtn.hidden = YES;
+    }
+
+    if (showPermRow) {
+        CGFloat py = actionH;
+        CGFloat webW = [self.dockPermWebBtn fittingWidth];
+        CGFloat grantW = [self.dockPermGrantBtn fittingWidth];
+        CGFloat px = finalW - 10.0;
+        px -= webW;
+        self.dockPermWebBtn.hidden = NO;
+        self.dockPermWebBtn.frame = NSMakeRect(px, py + 3, webW, 22);
+        [self.dockPermWebBtn setNeedsDisplay:YES];
+        px -= 6.0;
+
+        px -= grantW;
+        self.dockPermGrantBtn.hidden = NO;
+        self.dockPermGrantBtn.frame = NSMakeRect(px, py + 3, grantW, 22);
+        [self.dockPermGrantBtn setNeedsDisplay:YES];
+        px -= 8.0;
+
+        self.dockPermLabel.hidden = NO;
+        self.dockPermLabel.frame = NSMakeRect(12.0, py + 6, MAX(60.0, px - 12.0), 16);
+    } else {
+        self.dockPermLabel.hidden = YES;
+        self.dockPermGrantBtn.hidden = YES;
+        self.dockPermWebBtn.hidden = YES;
+    }
+
     NSRect frame = self.dockPanel.frame;
-    if (fabs(frame.size.width - x) > 0.5 || fabs(frame.size.height - 38) > 0.5) {
+    if (fabs(frame.size.width - finalW) > 0.5 || fabs(frame.size.height - totalH) > 0.5) {
         BOOL hasPos = frame.size.width > 1.0 && self.dockPanel.isVisible;
         CGFloat rightEdge = NSMaxX(frame);
-        frame.size.width = x;
-        frame.size.height = 38;
+        frame.size.width = finalW;
+        frame.size.height = totalH;
         if (hasPos) {
-            frame.origin.x = rightEdge - x;
+            frame.origin.x = rightEdge - finalW;
             NSScreen *sc = self.dockPanel.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
             if (sc) {
                 NSRect vis = sc.visibleFrame;
-                frame.origin.x = MAX(vis.origin.x + 12, MIN(frame.origin.x, NSMaxX(vis) - x - 12));
+                frame.origin.x = MAX(vis.origin.x + 12, MIN(frame.origin.x, NSMaxX(vis) - finalW - 12));
+                frame.origin.y = MAX(vis.origin.y + 12, MIN(frame.origin.y, NSMaxY(vis) - totalH - 12));
             }
         }
         [self.dockPanel setFrame:frame display:YES];
-        self.dockPanel.contentView.frame = NSMakeRect(0, 0, x, 38);
+        self.dockPanel.contentView.frame = NSMakeRect(0, 0, finalW, totalH);
     }
 }
 
@@ -1840,13 +2683,14 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
     BOOL recording = self.recSession != nil;
     BOOL hasQueue = self.queue.count > 0;
-    BOOL hasVerify = self.pendingVerifyInfo != nil;
+    BOOL hasVerify = self.pendingVerifyInfo != nil && !self.verifyUnavailable;
+    BOOL inReview = self.activeReview != nil || self.continuousAnnotating || self.recPrepActive;
     BOOL autoShow = self.dockEnabled && !self.dockDismissed && isDockAllowedApp(target);
-    if (!recording && !hasQueue && !hasVerify && !self.dockToast.length && !autoShow) {
+    if (!recording && !hasQueue && !hasVerify && !inReview && !self.dockToast.length && !autoShow) {
         [self.dockPanel orderOut:nil];
         return;
     }
-    if (self.dockDismissed && !recording && !hasQueue && !hasVerify) {
+    if (self.dockDismissed && !recording && !hasQueue && !hasVerify && !inReview) {
         [self.dockPanel orderOut:nil];
         return;
     }
@@ -1888,7 +2732,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
                              winQ.size.width > 300 && winQ.size.height > 200;
               dispatch_async(dispatch_get_main_queue(), ^{
                 self.axFetchInFlight = NO;
-                if (isFullscreen && !self.recSession && !self.queue.count && !self.pendingVerifyInfo) {
+                if (isFullscreen && !self.recSession && !self.queue.count && !self.pendingVerifyInfo && !self.activeReview) {
                     [self.dockPanel orderOut:nil];
                     return;
                 }
@@ -1990,7 +2834,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 
 - (void)rebuildRecentReceiversMenu:(NSMenu *)sub forCompose:(BOOL)forCompose {
     [sub removeAllItems];
-    NSArray<NSDictionary *> *recents = arLoadRecentReceivers();
+    NSArray<NSDictionary *> *recents = getenv("AR_MANUAL_ONLY") ? @[] : arLoadRecentReceivers();
     SEL act = forCompose ? @selector(pickComposeReceiver:) : @selector(quickSwitchReceiver:);
     NSUInteger addedCount = 0;
     for (NSDictionary *rec in recents) {
@@ -2016,7 +2860,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     manual.representedObject = @{@"target" : @"", @"label" : L(@"手动复制", @"Copy MD"), @"agent" : @"manual"};
     manual.state = self.target.length == 0 ? NSControlStateValueOn : NSControlStateValueOff;
     [sub addItem:manual];
-    if (forCompose) {
+    if (forCompose && !getenv("AR_MANUAL_ONLY")) {
         [sub addItem:NSMenuItem.separatorItem];
         NSMenuItem *openAll = [[NSMenuItem alloc]
             initWithTitle:L(@"打开全部会话…", @"Browse All Chats…")
@@ -2027,49 +2871,73 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
 }
 
+// Menu history is a suggestion, not an active binding. A stale menu item
+// must never replace the current receiver before the backend acknowledges it.
 - (void)applyQuickReceiverDict:(NSDictionary *)rec {
-    NSString *tgt = rec[@"target"] ?: @"";
-    NSString *lbl = rec[@"label"] ?: (tgt.length ? @"Agent" : L(@"手动复制", @"Copy MD"));
-    NSString *agent = rec[@"agent"] ?: @"";
-    NSString *session = rec[@"session"] ?: @"";
-    self.target = tgt;
-    self.label = lbl;
-    if (agent.length)
-        self.activeAgent = agent;
-    else if (!tgt.length)
-        self.activeAgent = @"manual";
-    self.activeSession = session.length ? session : (tgt.length ? self.activeSession : @"");
-    if (tgt.length && ![agent hasPrefix:@"online:"] && ![tgt hasPrefix:@"online:"])
-        arRecordRecentReceiver(tgt, lbl, agent, session, rec[@"folder"]);
-    for (NSMutableDictionary *entry in self.queue)
-        entry[@"target"] = tgt;
-    [self saveQueueToDisk];
-    [self updateLabel];
-    if (self.client.isVisible) {
-        [self drawSidebar];
-        if (!self.showingSettings && !self.showingHistory)
-            [self drawSessions];
-    }
-    arHaptic(NSHapticFeedbackPatternAlignment);
-    // Sync active agent config to backend asynchronously
-    if (agent.length) {
-        NSDictionary *payload = @{
-            @"client" : @"bind",
-            @"agent" : agent,
-            @"folder" : rec[@"folder"] ?: @"",
-            @"session" : session
-        };
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-          [self bridge:payload];
+    if (self.sending || self.binding || getenv("AR_MANUAL_ONLY") || ![rec[@"target"] isKindOfClass:NSString.class]) return;
+    NSString *expected=rec[@"target"];
+    NSString *previous=[self currentDestination];
+    NSString *oldTitle=self.composeReceiverBtn.title;
+    NSUInteger generation=++self.receiverGeneration;
+    self.binding=YES;
+    self.loadID++;
+    self.composeReceiverBtn.enabled=NO;
+    self.composeReceiverBtn.title=L(@"切换中…",@"Switching…");
+    self.composeSendBtn.enabled=NO;
+    self.composeQueueBtn.enabled=NO;
+    self.composeMdBtn.enabled=NO;
+    if (self.queueWindow.isVisible) [self redrawQueueWindow];
+    NSDictionary *payload=@{@"client":@"bind_recent",@"target":expected,@"folder":rec[@"folder"] ?: @""};
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *reply=[self bridge:payload];
+        CFRunLoopPerformBlock(CFRunLoopGetMain(),(__bridge CFArrayRef)@[NSModalPanelRunLoopMode,NSDefaultRunLoopMode],^{
+            if (generation!=self.receiverGeneration) return;
+            self.binding=NO;
+            self.composeReceiverBtn.enabled=YES;
+            self.composeSendBtn.enabled=YES;
+            self.composeQueueBtn.enabled=YES;
+            self.composeMdBtn.enabled=YES;
+            if (![reply[@"target"] isEqual:expected] || ![reply[@"label"] length]) {
+                if (oldTitle) self.composeReceiverBtn.title=oldTitle;
+                NSString *failure=[NSString stringWithFormat:L(@"切换失败，仍为 %@。%@",@"Still using %@. %@"),
+                    self.label ?: L(@"手动复制",@"Manual copy"),reply[@"error"] ?: L(@"请重新选择会话",@"Select the chat again.")];
+                if (self.composeValLabel.window.isVisible) {
+                    self.composeValLabel.stringValue=failure;
+                    self.composeValLabel.toolTip=failure;
+                } else {
+                    [self showFloatingHudToast:failure];
+                }
+                if (self.queueWindow.isVisible) [self redrawQueueWindow];
+                return;
+            }
+            self.target=expected;
+            self.label=reply[@"label"];
+            self.activeAgent=reply[@"agent"];
+            self.activeSession=reply[@"session"] ?: @"";
+            if (![previous isEqual:expected]) self.lastSentMarkdown=nil;
+            if (expected.length)
+                arRecordRecentReceiver(expected,self.label,self.activeAgent,self.activeSession,reply[@"folder"]);
+            [self updateLabel];
+            if (self.composeActiveInfo) {
+                self.composeValLabel.stringValue=@"";
+                [self refreshComposeReceiver];
+            } else {
+                [self flashDockToast:[NSString stringWithFormat:@"→ %@",self.label]];
+            }
+            if (self.client.isVisible) {
+                [self drawSidebar];
+                if (!self.showingSettings && !self.showingHistory) [self drawSessions];
+            }
+            if (self.queueWindow.isVisible) [self redrawQueueWindow];
+            arHaptic(NSHapticFeedbackPatternAlignment);
         });
-    }
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    });
 }
 
 - (void)quickSwitchReceiver:(NSMenuItem *)sender {
-    if (![sender.representedObject isKindOfClass:NSDictionary.class])
-        return;
-    [self applyQuickReceiverDict:sender.representedObject];
-    [self flashDockToast:[NSString stringWithFormat:@"→ %@", self.label ?: @""]];
+    if ([sender.representedObject isKindOfClass:NSDictionary.class])
+        [self applyQuickReceiverDict:sender.representedObject];
 }
 
 - (void)copyLastMarkdown:(id)sender {
@@ -2084,7 +2952,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     if (self.openClientMenuItem)
         self.openClientMenuItem.title = L(@"打开 AgentReview…", @"Open AgentReview…");
     if (self.recentMenuItem) {
-        self.recentMenuItem.title = L(@"快速切换会话", @"Quick Switch Receiver");
+        self.recentMenuItem.hidden = getenv("AR_MANUAL_ONLY")!=NULL;
+        self.recentMenuItem.title = L(@"快速切换会话", @"Switch Receiver");
         [self rebuildRecentReceiversMenu:self.recentMenuItem.submenu forCompose:NO];
     }
     if (self.lastMdMenuItem) {
@@ -2092,8 +2961,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         self.lastMdMenuItem.hidden = self.lastSentMarkdown.length == 0;
     }
     if (self.verifyMenuItem) {
-        self.verifyMenuItem.title = L(@"✓ 验收对比（Before / After）…",
-                                      @"✓ Visual Verify (Before / After)…");
+        self.verifyMenuItem.title = L(@"验收对比…", @"Visual Verify…");
         self.verifyMenuItem.hidden = (self.pendingVerifyInfo == nil);
     }
     if (self.capMenuItem)
@@ -2101,16 +2969,16 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     if (self.pasteMenuItem)
         self.pasteMenuItem.title = L(@"从剪贴板批注", @"Annotate from Clipboard");
     self.recordMenuItem.title =
-        self.recSession ? L(@"■ 停止当前录屏", @"■ Stop Recording")
-                        : L(@"选区录屏给 AI", @"Record Screen Region");
+        self.recSession ? L(@"停止当前录屏", @"Stop Recording")
+                        : L(@"选区录屏", @"Record Region");
     if (self.queue.count > 0) {
         self.queueSendItem.hidden = NO;
         self.queueSendItem.title = [NSString
-            stringWithFormat:L(@"立即发送待发队列 (%lu 条)", @"Send Queue (%lu)"),
+            stringWithFormat:L(@"发送待发队列 (%lu)", @"Send Queue (%lu)"),
                              (unsigned long)self.queue.count];
         self.queueManageItem.hidden = NO;
         self.queueManageItem.title = [NSString
-            stringWithFormat:L(@"管理待发队列 (%lu 条)…", @"Manage Queue (%lu)…"),
+            stringWithFormat:L(@"管理待发队列 (%lu)…", @"Manage Queue (%lu)…"),
                              (unsigned long)self.queue.count];
     } else {
         self.queueSendItem.hidden = YES;
@@ -2118,8 +2986,8 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
     BOOL dockOn = self.dockEnabled && !self.dockDismissed;
     self.dockToggleItem.title =
-        dockOn ? L(@"隐藏窗口悬浮条", @"Hide Floating Dock")
-               : L(@"显示窗口悬浮条", @"Show Floating Dock");
+        dockOn ? L(@"隐藏悬浮条", @"Hide Dock")
+               : L(@"显示悬浮条", @"Show Dock");
     self.dockResetItem.title = L(@"恢复悬浮条自动定位", @"Reset Dock Position");
     self.dockResetItem.hidden = ![NSUserDefaults.standardUserDefaults objectForKey:DockPlacement];
     self.dockMenuQueueItem.hidden = self.queue.count == 0;
@@ -2155,13 +3023,74 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     }
 }
 
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (self.showingSettings && self.client.visible && !self.busy &&
+        (self.lastAXGrant != AXIsProcessTrusted() ||
+         self.lastScreenGrant != CGPreflightScreenCaptureAccess()))
+        [self general:nil];
+}
+
+- (BOOL)preparePermission {
+    if (self.settingUpSigning) return NO;
+    if (self.signingNeedsRestart) {
+        alert(L(@"请先重启", @"Restart required"), L(@"签名已更改，重启后再授权。", @"Restart before granting permissions."));
+        return NO;
+    }
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    if (self.signingStable || [prefs boolForKey:@"ARContinueWithTemporarySignature"]) return YES;
+    NSAlert *a = [NSAlert new];
+    a.messageText = L(@"更新后也想保留授权吗？", @"Keep permissions across updates?");
+    a.informativeText = L(@"可在登录钥匙串创建本地签名证书，重新签名并重启后再授权。更换签名可能需要重新授权已有权限。也可直接继续，以后更新时系统可能要求再次授权。",
+                          @"Optional signing creates a certificate in your login keychain. Restart before granting access. Changing signatures can invalidate existing grants. If you skip this, updates may require permission again.");
+    [a addButtonWithTitle:L(@"设置签名并重启", @"Set Up Signing & Restart")].keyEquivalent = @"";
+    [a addButtonWithTitle:L(@"直接继续", @"Continue Without Signing")];
+    [a addButtonWithTitle:L(@"取消", @"Cancel")].keyEquivalent = @"\e";
+    NSModalResponse result = [a runModal];
+    if (result == NSAlertFirstButtonReturn) [self setupSigningNow:nil];
+    if (result != NSAlertSecondButtonReturn) return NO;
+    [prefs setBool:YES forKey:@"ARContinueWithTemporarySignature"];
+    return YES;
+}
+
 - (void)openScreenSettings:(id)sender {
+    if (![self preparePermission]) return;
     CGRequestScreenCaptureAccess();
     openPrivacyPane(@"Privacy_ScreenCapture");
 }
 
+- (void)repairPermission:(NSButton *)sender {
+    BOOL ax = sender.tag == 1;
+    if (![self preparePermission]) return;
+    if (ax ? AXIsProcessTrusted() : CGPreflightScreenCaptureAccess()) {
+        [self general:nil];
+        return;
+    }
+    NSAlert *a = [NSAlert new];
+    a.messageText = ax ? L(@"重新授权辅助功能？", @"Reset Accessibility?")
+                       : L(@"重新授权屏幕录制？", @"Reset Screen Recording?");
+    a.informativeText = L(@"仅当系统开关已打开但仍显示未授权时使用。更新或修改签名可能导致旧授权失效。只清除此项的 AgentReview 记录，随后请在系统设置中重新开启并重启应用。",
+                          @"Use only if the system switch is already on. A signature change may invalidate an old grant. This clears only this permission for AgentReview. Enable it again in System Settings and restart.");
+    [a addButtonWithTitle:L(@"取消", @"Cancel")].keyEquivalent = @"\e";
+    [a addButtonWithTitle:L(@"清除旧记录", @"Reset Permission")];
+    if ([a runModal] != NSAlertSecondButtonReturn) return;
+    NSTask *task = [NSTask new];
+    task.launchPath = @"/usr/bin/tccutil";
+    task.arguments = arPermissionResetArguments(ax);
+    task.terminationHandler = ^(NSTask *done) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (done.terminationStatus)
+                alert(L(@"请手动移除旧记录", @"Remove the old entry"),
+                      L(@"在系统设置中用 − 移除 AgentReview，再用 + 重新添加。", @"Remove AgentReview with − and add it again with +."));
+            if (ax) [self access:nil];
+            else [self openScreenSettings:nil];
+        });
+    };
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) alert(L(@"无法修复", @"Reset failed"), error.localizedDescription);
+}
+
 - (void)relaunch:(id)sender {
-    if (self.sending || self.binding || self.recSession || self.queue.count) {
+    if (self.sending || self.binding || self.recSession || self.queue.count || self.settingUpSigning || self.busy) {
         alert(@"暂时无法重启", @"请先结束录制并发送待发批注。");
         return;
     }
@@ -2181,9 +3110,9 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 }
 
 - (void)updateLabel {
-    NSString *lbl = self.label.length ? self.label : @"手动复制";
+    NSString *lbl = self.label.length ? self.label : L(@"手动复制", @"Manual Copy");
     self.item.button.toolTip = [NSString stringWithFormat:@"AgentReview · %@ · ⌥⇧A", lbl];
-    self.targetStatusItem.title = [NSString stringWithFormat:@"当前接收：%@", lbl];
+    self.targetStatusItem.title = [NSString stringWithFormat:L(@"当前接收：%@", @"Receiver: %@"), lbl];
 }
 
 #include "Client.inc"
@@ -2202,21 +3131,27 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [NSApp stopModalWithCode:ARComposeCopyMarkdown];
 }
 
-- (void)cleanupQueueVideos {
-    for (NSDictionary *entry in self.queue) {
-        NSString *vp = entry[@"video_path"];
-        if (vp.length)
-            [NSFileManager.defaultManager removeItemAtPath:vp error:nil];
-    }
+- (void)removeOwnedRecording:(NSDictionary *)entry {
+    NSString *path = entry[@"video_path"];
+    if ([entry[@"owned_recording"] boolValue] && [path.stringByDeletingLastPathComponent isEqual:supportDir()] &&
+        ([@[@"mov", @"mp4"] containsObject:path.pathExtension]) && [[NSUUID alloc] initWithUUIDString:path.lastPathComponent.stringByDeletingPathExtension])
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+}
+- (void)screensChanged:(NSNotification *)note {
+    if (self.continuousAnnotating) [self stopContinuousAnnotation:nil];
+    if (self.recPrepActive) [self cancelRecordingPrep:nil];
+    [self syncFloatingDock];
 }
 
 - (void)quit:(id)sender {
+    if (self.continuousAnnotating) [self stopContinuousAnnotation:nil];
+    if (self.recPrepActive) [self cancelRecordingPrep:nil];
     if (self.busy || self.sending || self.binding || self.recSession || self.queue.count) {
         NSAlert *confirm = [NSAlert new];
         confirm.messageText = @"确认退出 AgentReview？";
         confirm.informativeText =
             self.queue.count
-                ? [NSString stringWithFormat:@"当前有 %lu 条未发送的批注，退出将会丢弃。",
+                ? [NSString stringWithFormat:@"当前有 %lu 条未发送的批注，退出后保留在本机。",
                                              (unsigned long)self.queue.count]
                 : @"当前有操作正在进行，确认强制退出？";
         [confirm addButtonWithTitle:@"取消"];
@@ -2233,11 +3168,11 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
         if (self.recPath.length)
             [NSFileManager.defaultManager removeItemAtPath:self.recPath error:nil];
     }
-    [self cleanupQueueVideos];
-    [NSApp terminate:nil];
+    if ([self saveQueueToDisk]) [NSApp terminate:nil];
 }
 
 - (void)access:(id)sender {
+    if (![self preparePermission]) return;
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                       @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
     openPrivacyPane(@"Privacy_Accessibility");
@@ -2246,21 +3181,7 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
 - (BOOL)ensureScreenPermission {
     if (CGPreflightScreenCaptureAccess())
         return YES;
-    CGRequestScreenCaptureAccess();
-    NSAlert *a = [NSAlert new];
-    a.messageText = @"需要开启屏幕录制权限";
-    a.informativeText =
-        @"点击「打开系统设置」后会直接跳转到「录屏与系统录音」，打开 AgentReview 开关后点击「已授权，立即重启」。\n\n如果更新版本后开关已显示开启但仍提示，请在列表中选中 AgentReview 点左下角「−」移除后再重新添加（macOS 会按签名哈希校验权限）。";
-    [a addButtonWithTitle:@"打开系统设置"];
-    [a addButtonWithTitle:@"已授权，立即重启"];
-    [a addButtonWithTitle:@"稍后"].keyEquivalent = @"\e";
-    NSModalResponse res = [a runModal];
-    if (res == NSAlertFirstButtonReturn) {
-        openPrivacyPane(@"Privacy_ScreenCapture");
-    } else if (res == NSAlertSecondButtonReturn) {
-        self.busy = NO;
-        [self relaunch:nil];
-    }
+    [self openScreenSettings:nil];
     return NO;
 }
 
@@ -2280,9 +3201,12 @@ static DockPillButton *makeDockButton(NSString *title, id target, SEL action, NS
     [NSApp activateIgnoringOtherApps:YES];
     NSImage *img = [[NSImage alloc] initWithPasteboard:NSPasteboard.generalPasteboard];
     if (img)
-        [self compose:img info:[NSMutableDictionary dictionary]];
-    else
-        alert(@"剪贴板没有图片", @"按 ⇧⌃⌘4 框选截图，再从菜单栏选择「从剪贴板批注」。");
+        [self compose:img info:[@{@"application":L(@"剪贴板",@"Clipboard"),@"minimal":@YES} mutableCopy]];
+    else {
+        alert(L(@"剪贴板没有图片",@"No image on the clipboard"),
+            L(@"先复制一张图片，或按 ⇧⌃⌘4 框选截图，再试一次。",@"Copy an image or press ⇧⌃⌘4 to select an area, then try again."));
+        if ([sender isKindOfClass:NSButton.class]) [self.client makeKeyAndOrderFront:nil];
+    }
     self.busy = NO;
     [self syncFloatingDock];
 }
@@ -2343,12 +3267,16 @@ static CGImageRef captureDisplaySCK(CGDirectDisplayID displayID, CGRect localSou
                                     CGFloat scale) {
     if (@available(macOS 14.0, *)) {
         __block SCDisplay *targetDisplay = nil;
+        __block NSArray *ownWindows = nil;
         dispatch_semaphore_t sem1 = dispatch_semaphore_create(0);
         [SCShareableContent
             getShareableContentExcludingDesktopWindows:NO
                                    onScreenWindowsOnly:YES
                                      completionHandler:^(SCShareableContent *content, NSError *err) {
                                        if (!err) {
+                                           ownWindows = [content.windows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(SCWindow *w, NSDictionary *bindings) {
+                                               return w.owningApplication.processID == getpid();
+                                           }]];
                                            for (SCDisplay *d in content.displays) {
                                                if (d.displayID == displayID) {
                                                    targetDisplay = d;
@@ -2363,7 +3291,7 @@ static CGImageRef captureDisplaySCK(CGDirectDisplayID displayID, CGRect localSou
             !targetDisplay)
             return NULL;
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
-                                                          excludingWindows:@[]];
+                                                          excludingWindows:ownWindows ?: @[]];
         SCStreamConfiguration *cfg = [SCStreamConfiguration new];
         CGFloat s = MAX(1.0, scale);
         if (!CGRectIsEmpty(localSourcePts)) {
@@ -2390,6 +3318,51 @@ static CGImageRef captureDisplaySCK(CGDirectDisplayID displayID, CGRect localSou
         return captured;
     }
     return NULL;
+}
+
+// Use the front-to-back list. A partial overlap is enough to make automatic
+// recapture unsafe, even when both windows belong to the same browser.
+static NSArray *arRectValues(CGRect r) {
+    return @[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height)];
+}
+static CGRect arRectFromValues(NSArray *values) {
+    if (![values isKindOfClass:NSArray.class] || values.count!=4) return CGRectZero;
+    for (id n in values)
+        if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return CGRectZero;
+    return CGRectMake([values[0] doubleValue],[values[1] doubleValue],
+                      [values[2] doubleValue],[values[3] doubleValue]);
+}
+static NSDictionary *arVisibleWindow(NSArray *windows, pid_t pid, CGRect region) {
+    if (pid<=0 || CGRectIsEmpty(region)) return nil;
+    for (NSDictionary *window in windows) {
+        NSNumber *alpha=window[(id)kCGWindowAlpha];
+        if ((alpha && alpha.doubleValue<=0) || [window[(id)kCGWindowLayer] integerValue]<0) continue;
+        CGRect bounds=CGRectZero;
+        NSDictionary *geometry=window[(id)kCGWindowBounds];
+        if (!geometry || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)geometry,&bounds) ||
+            !CGRectIntersectsRect(region,bounds)) continue;
+        NSNumber *wid=window[(id)kCGWindowNumber];
+        if ([window[(id)kCGWindowOwnerPID] intValue]!=pid || !wid.unsignedIntValue ||
+            !CGRectContainsRect(CGRectInset(bounds,-0.5,-0.5),region)) return nil;
+        return @{@"window_id":wid,@"window_rect":arRectValues(bounds)};
+    }
+    return nil;
+}
+static NSArray *arVisibleWindows(void) {
+    return CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly |
+        kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+}
+static BOOL arSameWindow(NSDictionary *anchor, NSDictionary *now, CGFloat scale) {
+    if (!now || !anchor[@"window_id"] || ![anchor[@"window_id"] isEqual:now[@"window_id"]]) return NO;
+    if ([anchor[@"scale"] doubleValue]>0 && fabs([anchor[@"scale"] doubleValue]-scale)>0.01) return NO;
+    return CGRectEqualToRect(arRectFromValues(anchor[@"window_rect"]),arRectFromValues(now[@"window_rect"]));
+}
+static CGFloat arScaleOfRegion(CGRect region) {
+    for (NSScreen *screen in NSScreen.screens) {
+        CGDirectDisplayID did=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (did && CGRectContainsRect(CGDisplayBounds(did),region)) return screen.backingScaleFactor;
+    }
+    return 0;
 }
 
 static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
@@ -2447,7 +3420,114 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     return bytes ? [[NSImage alloc] initWithData:bytes] : nil;
 }
 
+- (NSString *)draftFile {
+    return [supportDir() stringByAppendingPathComponent:@"draft.json"];
+}
+- (void)toggleDrafts:(NSMenuItem *)sender {
+    BOOL enabled = sender.state != NSControlStateValueOn;
+    if (enabled) {
+        NSAlert *a = [NSAlert new];
+        a.messageText = L(@"自动保存一份本地草稿？",@"Keep one local draft?");
+        a.informativeText = L(@"保存已渲染截图和文字。检测可能遗漏敏感内容。主动取消或关闭此功能时清除。", @"Keeps the rendered image and note. Scans may miss secrets. Cancel or disable to erase.");
+        [a addButtonWithTitle:L(@"开启",@"Enable")]; [a addButtonWithTitle:L(@"取消",@"Cancel")];
+        if ([a runModal] != NSAlertFirstButtonReturn) return;
+    }
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"saveDrafts"];
+    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!enabled) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(writeDraft) object:nil];
+        if (arPrivateDirectory(supportDir()) && [NSFileManager.defaultManager fileExistsAtPath:self.draftFile] &&
+            ![NSFileManager.defaultManager removeItemAtPath:self.draftFile error:nil])
+            alert(L(@"草稿未清除",@"Draft was not cleared"),L(@"请检查磁盘权限。",@"Check disk permissions."));
+    }
+}
+- (void)scheduleDraft {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(writeDraft) object:nil];
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"saveDrafts"] || !self.activeCanvas || self.composeActiveInfo[@"practice"]) return;
+    if (!self.activeField.stringValue.length || self.pendingSecretRects.count) {
+        [self clearDraftFor:self.composeActiveInfo];
+        return;
+    }
+    [self performSelector:@selector(writeDraft) withObject:nil afterDelay:0.65 inModes:@[NSModalPanelRunLoopMode]];
+}
+- (void)writeDraft {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"saveDrafts"] || self.composeActiveInfo[@"practice"] ||
+        !self.activeCanvas || self.scanningSecrets || self.pendingSecretRects.count || !self.secretBanner.hidden ||
+        !self.activeField.stringValue.length || [(NSTextView *)self.activeField.currentEditor hasMarkedText] ||
+        !arPrivateDirectory(supportDir())) return;
+    NSImage *rendered = [self.activeCanvas renderedImage];
+    NSData *png = rendered ? pngFor(rendered) : nil;
+    if (!png.length) return;
+    if (!self.composeActiveInfo[@"draft_id"]) self.composeActiveInfo[@"draft_id"] = NSUUID.UUID.UUIDString;
+    NSDictionary *draft = @{@"draft_id":self.composeActiveInfo[@"draft_id"],@"text":arRedactedText(self.activeField.stringValue),@"png":[png base64EncodedStringWithOptions:0]};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:draft options:0 error:nil];
+    if (![data writeToFile:self.draftFile atomically:YES]) self.composeValLabel.stringValue = L(@"草稿保存失败",@"Draft save failed");
+    else chmod(self.draftFile.fileSystemRepresentation,0600);
+}
+- (void)clearDraftFor:(NSDictionary *)entry {
+    if (!entry[@"draft_id"]) return;
+    NSData *data = arPrivateDirectory(supportDir()) && arPrivateFile(self.draftFile,192*1024*1024) ? [NSData dataWithContentsOfFile:self.draftFile] : nil;
+    NSDictionary *draft = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if ([draft isKindOfClass:NSDictionary.class] && [draft[@"draft_id"] isEqual:entry[@"draft_id"]])
+        [NSFileManager.defaultManager removeItemAtPath:self.draftFile error:nil];
+}
+- (void)restoreDraft:(id)sender {
+    if (self.busy || self.sending || self.recSession) return;
+    NSData *data = arPrivateDirectory(supportDir()) && arPrivateFile(self.draftFile,192*1024*1024) ? [NSData dataWithContentsOfFile:self.draftFile] : nil;
+    NSDictionary *draft = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSData *bytes = [draft isKindOfClass:NSDictionary.class] && [draft[@"png"] isKindOfClass:NSString.class]
+        ? [[NSData alloc] initWithBase64EncodedString:draft[@"png"] options:0] : nil;
+    NSImage *img = bytes ? [[NSImage alloc] initWithData:bytes] : nil;
+    if (!img || ![draft[@"text"] isKindOfClass:NSString.class] || ![draft[@"draft_id"] isKindOfClass:NSString.class]) {
+        [self flashDockToast:L(@"暂无草稿",@"No saved draft")]; return;
+    }
+    self.busy = YES;
+    [self compose:img info:[@{@"minimal":@YES, @"draft_id":draft[@"draft_id"] ?: @"", @"text":draft[@"text"], @"application":L(@"恢复草稿 · 请核对接收者",@"Restored · Check receiver")} mutableCopy]];
+    self.busy = NO;
+}
+- (void)timedCapture:(id)sender {
+    [self showFloatingHudToast:L(@"3 秒后截图", @"Capturing in 3 seconds")];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self capture:nil]; });
+}
+- (void)toggleCaptureBlock:(id)sender {
+    NSRunningApplication *app = self.lastTargetApp ?: NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSString *bid = app.bundleIdentifier;
+    if (!bid.length) return;
+    NSMutableArray *ids = [[NSUserDefaults.standardUserDefaults stringArrayForKey:@"blockedCapture"] mutableCopy] ?: [NSMutableArray array];
+    BOOL blocked = [ids containsObject:bid];
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"%@ %@", blocked ? L(@"恢复采集", @"Allow capture of") : L(@"禁止采集", @"Block capture of"), app.localizedName ?: bid];
+    a.informativeText = L(@"仅限制以前台应用为目标的截图和录屏，其他窗口中的可见内容仍可能出现。", @"Applies to the active app only. Visible background windows may still appear.");
+    [a addButtonWithTitle:L(@"确认", @"Confirm")]; [a addButtonWithTitle:L(@"取消", @"Cancel")];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    if (blocked) [ids removeObject:bid]; else [ids addObject:bid];
+    [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"blockedCapture"];
+}
+- (BOOL)blockedCapture:(NSString *)bid {
+    return bid.length && [[NSUserDefaults.standardUserDefaults stringArrayForKey:@"blockedCapture"] containsObject:bid];
+}
+- (void)practiceCapture:(id)sender {
+    if (self.busy || self.sending || self.recSession) return;
+    NSImage *sample = [NSImage imageWithSize:NSMakeSize(460,180) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        [NSColor.windowBackgroundColor setFill]; NSRectFill(r);
+        [NSColor.systemBlueColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(30,35,150,44) xRadius:10 yRadius:10] fill];
+        [L(@"试试圈出按钮，再写下修改意见", @"Circle the button and leave a note") drawAtPoint:NSMakePoint(30,112) withAttributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:19],NSForegroundColorAttributeName:NSColor.labelColor}];
+        return YES;
+    }];
+    self.busy = YES;
+    [self compose:sample info:[@{@"practice":@YES, @"minimal":@YES, @"application":L(@"练习 · 不投递", @"Practice · No delivery")} mutableCopy]];
+    self.busy = NO;
+}
+static BOOL arLiveChrome(NSRect window, NSPoint point);
+AR_LIVE_CAPTURE_METHODS
+
 - (void)capture:(id)sender {
+    if (self.binding || self.busy || self.sending || self.recSession)
+        return;
+    [self startContinuousAnnotation:sender];
+}
+- (void)captureFrozenNow:(id)sender {
     if (self.binding || self.busy || self.sending || self.recSession)
         return;
     [self beginCaptureUI];
@@ -2456,7 +3536,14 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         targetApp = self.lastTargetApp;
     if (targetApp.terminated)
         targetApp = nil;
+    if ([self blockedCapture:targetApp.bundleIdentifier]) {
+        self.busy = NO;
+        [self syncFloatingDock];
+        [self flashDockToast:L(@"此应用已禁止采集", @"Capture blocked for this app")];
+        return;
+    }
     NSMutableDictionary *info = contextForApp(targetApp);
+    NSArray *visibleWindows = CGPreflightScreenCaptureAccess() ? arVisibleWindows() : nil;
 
     // Snapshot ALL connected displays BEFORE activating our app so secondary monitors also have
     // frozen dropdowns/tooltips, loupe, C hex picker, and Vision slide detection.
@@ -2491,6 +3578,8 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         if (r.size.width >= 4 && r.size.height >= 4) {
             info[@"screen_rect"] =
                 @[ @(r.origin.x), @(r.origin.y), @(r.size.width), @(r.size.height) ];
+            NSDictionary *window = arVisibleWindow(visibleWindows,targetApp.processIdentifier,NSRectToCGRect(r));
+            if (window) [info addEntriesFromDictionary:window];
             info[@"size_pt"] = @[ @(round(r.size.width)), @(round(r.size.height)) ];
             info[@"scale"] = dragScale ?: @(mouseScreen ? mouseScreen.backingScaleFactor : 2.0);
             info[@"appearance"] = arIsDarkAppearance(nil) ? @"dark" : @"light";
@@ -2531,6 +3620,13 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         [self stopRecording];
         return;
     }
+    [self startRecordingPrep:sender];
+}
+- (void)toggleRecordDirect:(id)sender {
+    if (self.recSession) {
+        [self stopRecording];
+        return;
+    }
     if (self.binding || self.busy || self.sending)
         return;
     [self beginCaptureUI];
@@ -2539,6 +3635,12 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
         targetApp = self.lastTargetApp;
     if (targetApp.terminated)
         targetApp = nil;
+    if ([self blockedCapture:targetApp.bundleIdentifier]) {
+        self.busy = NO;
+        [self syncFloatingDock];
+        [self flashDockToast:L(@"此应用已禁止采集", @"Capture blocked for this app")];
+        return;
+    }
     NSMutableDictionary *info = contextForApp(targetApp);
     [NSApp activateIgnoringOtherApps:YES];
     if ([self ensureScreenPermission]) {
@@ -2558,7 +3660,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
             [info removeObjectForKey:@"_display_id"];
             [info removeObjectForKey:@"_crop_rect"];
 
-            NSString *path = [NSTemporaryDirectory()
+            NSString *path = [supportDir()
                 stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
                                                    stringByAppendingString:@".mov"]];
             AVCaptureSession *session = [AVCaptureSession new];
@@ -2683,6 +3785,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     [NSApp activateIgnoringOtherApps:YES];
 
     info[@"video_path"] = path;
+    info[@"owned_recording"] = @YES;
     info[@"duration_ms"] = @(MAX(500, durMs));
     NSImage *thumb = [self thumbnailForVideoAtPath:path];
     [self composeRecording:thumb durationMs:MAX(500, durMs) info:info];
@@ -2692,7 +3795,7 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
 }
 
 - (NSString *)composeSendTitleForLinked:(BOOL)linked {
-    NSUInteger queued = self.queue.count;
+    NSUInteger queued = [self matchingQueue:NO].count;
     if (linked)
         return queued > 0 ? [NSString stringWithFormat:L(@"发送全部 (%lu)", @"Send All (%lu)"),
                                                        (unsigned long)(queued + 1)]
@@ -2783,239 +3886,18 @@ static CGImageRef captureGlobalQuartzRectSCK(CGRect qRect) {
     });
 }
 
-- (void)toggleVideoPreview:(NSButton *)btn {
-    if (!self.previewPlayer)
-        return;
-    ARActionButton *ab = [btn isKindOfClass:ARActionButton.class] ? (ARActionButton *)btn : nil;
-    if (self.previewPlayer.rate > 0.01) {
-        [self.previewPlayer pause];
-        btn.title = L(@"播放预览", @"Preview");
-        if (ab)
-            ab.symbolName = @"play.fill";
-    } else {
-        CMTime dur = self.previewPlayer.currentItem.duration;
-        CMTime cur = self.previewPlayer.currentTime;
-        if (CMTIME_IS_NUMERIC(dur) && CMTimeCompare(cur, CMTimeSubtract(dur, CMTimeMake(1, 10))) >= 0)
-            [self.previewPlayer seekToTime:kCMTimeZero];
-        self.previewThumbView.hidden = YES;
-        [self.previewPlayer play];
-        btn.title = L(@"暂停预览", @"Pause");
-        if (ab)
-            ab.symbolName = @"pause.fill";
-    }
-    [btn setNeedsDisplay:YES];
-}
-
-- (void)composeRecording:(NSImage *)thumb
-              durationMs:(NSInteger)durMs
-                    info:(NSMutableDictionary *)info {
-    BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
-    if (self.target)
-        info[@"target"] = self.target;
-
-    NSString *appName = info[@"application"] ?: @"";
-    NSString *urlStr = info[@"url"] ?: @"";
-    NSString *winTitle = info[@"window"] ?: @"";
-    NSMutableArray *parts = [NSMutableArray array];
-    if (appName.length)
-        [parts addObject:appName];
-    if (urlStr.length)
-        [parts addObject:urlStr];
-    else if (winTitle.length)
-        [parts addObject:winTitle];
-    NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"屏幕选区录屏";
-
-    CGFloat W = 508, H = 446;
-    ComposePanel *panel =
-        [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
-                                        styleMask:NSWindowStyleMaskTitled |
-                                                  NSWindowStyleMaskFullSizeContentView
-                                          backing:NSBackingStoreBuffered
-                                            defer:NO];
-    panel.titleVisibility = NSWindowTitleHidden;
-    panel.titlebarAppearsTransparent = YES;
-    panel.movableByWindowBackground = YES;
-    panel.level = NSFloatingWindowLevel;
-    panel.hasShadow = YES;
-
-    ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    bg.bgColor = arCanvasBg();
-    panel.contentView = bg;
-
-    iconBadge(bg, @"video.fill", NSColor.systemRedColor, NSMakeRect(20, H - 52, 30, 30));
-
-    NSTextField *titleLabel = [NSTextField
-        labelWithString:[NSString stringWithFormat:L(@"录屏已完成 · %@", @"Recording Ready · %@"),
-                                                   formatDurationSec(MAX(1, (durMs + 500) / 1000))]];
-    titleLabel.frame = NSMakeRect(58, H - 40, 240, 20);
-    titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
-    titleLabel.textColor = NSColor.labelColor;
-    [bg addSubview:titleLabel];
-
-    NSString *agentTag =
-        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
-               : L(@"手动复制", @"Copy MD");
-    NSFont *badgeFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-    CGFloat bw = MIN(200, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 34));
-    ARActionButton *recSwitch =
-        actionBtn(bg, agentTag, NSMakeRect(W - bw - 20, H - 48, bw, 24), self,
-                  @selector(showComposeReceiverMenu:), linked ? ARBtnTint : ARBtnSubtle,
-                  @"chevron.down");
-    recSwitch.cornerRadius = 12;
-    recSwitch.font = badgeFont;
-    recSwitch.symbolTrailing = YES;
-    recSwitch.symbolPointSize = 9.5;
-    recSwitch.toolTip = L(@"点击 1 秒切换接收 Agent 或会话", @"Click to switch receiver agent/chat");
-    self.composeReceiverBtn = recSwitch;
-    self.composeActiveInfo = info;
-    self.composePanelWidth = W;
-
-    NSTextField *subLabel = [NSTextField labelWithString:contextLine];
-    subLabel.frame = NSMakeRect(58, H - 56, MAX(80, recSwitch.frame.origin.x - 68), 15);
-    subLabel.font = [NSFont systemFontOfSize:11.5];
-    subLabel.textColor = NSColor.secondaryLabelColor;
-    subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [bg addSubview:subLabel];
-    self.composeSubLabel = subLabel;
-
-    NSView *previewFrame = [[NSView alloc] initWithFrame:NSMakeRect(20, 166, W - 40, 214)];
-    previewFrame.wantsLayer = YES;
-    previewFrame.layer.cornerRadius = 12;
-    previewFrame.layer.borderWidth = 1.0;
-    previewFrame.layer.borderColor = arCardBorder().CGColor;
-    previewFrame.layer.backgroundColor = arStageBg().CGColor;
-    previewFrame.layer.masksToBounds = YES;
-    NSImageView *preview = nil;
-    if (thumb) {
-        preview = [NSImageView imageViewWithImage:thumb];
-        preview.frame = NSMakeRect(8, 8, W - 56, 198);
-        preview.imageScaling = NSImageScaleProportionallyUpOrDown;
-        [previewFrame addSubview:preview];
-    }
-    self.previewThumbView = preview;
-    NSString *videoPath = info[@"video_path"];
-    id endObs = nil;
-    if (videoPath.length && [NSFileManager.defaultManager isReadableFileAtPath:videoPath]) {
-        AVPlayer *player = [AVPlayer playerWithURL:[NSURL fileURLWithPath:videoPath]];
-        player.muted = YES;
-        AVPlayerLayer *playerLayer = [AVPlayerLayer playerLayerWithPlayer:player];
-        playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-        NSView *videoHost = [[NSView alloc] initWithFrame:previewFrame.bounds];
-        videoHost.layer = playerLayer;
-        videoHost.wantsLayer = YES;
-        [previewFrame addSubview:videoHost positioned:NSWindowAbove relativeTo:preview];
-        self.previewPlayer = player;
-
-        ARActionButton *playBtn =
-            actionBtn(bg, L(@"播放预览", @"Preview"), NSMakeRect(20, 130, 96, 26), self,
-                      @selector(toggleVideoPreview:), ARBtnSecondary, @"play.fill");
-        playBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-        self.previewPlayBtn = playBtn;
-
-        __weak Desk *weakSelf = self;
-        endObs = [NSNotificationCenter.defaultCenter
-            addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                        object:player.currentItem
-                         queue:NSOperationQueue.mainQueue
-                    usingBlock:^(NSNotification *note) {
-                      [weakSelf.previewPlayer seekToTime:kCMTimeZero];
-                      weakSelf.previewPlayBtn.title = L(@"播放预览", @"Preview");
-                      if ([weakSelf.previewPlayBtn isKindOfClass:ARActionButton.class])
-                          ((ARActionButton *)weakSelf.previewPlayBtn).symbolName = @"play.fill";
-                      [weakSelf.previewPlayBtn setNeedsDisplay:YES];
-                    }];
-    }
-    [bg addSubview:previewFrame];
-
-    ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
-    fieldBox.cornerRadius = 10;
-    fieldBox.borderWidth = 1.0;
-    fieldBox.borderColor = arCardBorder();
-    fieldBox.bgColor = arCardBg();
-    [bg addSubview:fieldBox];
-
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
-    field.bordered = NO;
-    field.drawsBackground = NO;
-    field.focusRingType = NSFocusRingTypeNone;
-    field.font = [NSFont systemFontOfSize:13.5];
-    field.placeholderString =
-        L(@"补充一句修改说明（可选），回车直接发给 AI…",
-          @"Add a short note (optional), press Return to send…");
-    field.delegate = self;
-    [fieldBox addSubview:field];
-    self.activeField = field;
-
-    ARDynamicBox *recFooter = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 60)];
-    recFooter.bgColor = arCardBg();
-    [bg addSubview:recFooter];
-    hairline(recFooter, 0, 59, W);
-
-    NSString *sendTitle = [self composeSendTitleForLinked:linked];
-    ARActionButton *sendBtn =
-        actionBtn(recFooter, sendTitle, NSMakeRect(W - 144, 14, 124, 32), self,
-                  @selector(submitComposer:), ARBtnPrimary, @"paperplane.fill");
-    sendBtn.cornerRadius = 8.5;
-    sendBtn.keyEquivalent = @"\r";
-    self.composeSendBtn = sendBtn;
-
-    ARActionButton *queueBtn =
-        actionBtn(recFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - 246, 14, 94, 32),
-                  self, @selector(queueComposer:), ARBtnSecondary, @"tray.and.arrow.down");
-    queueBtn.cornerRadius = 8.5;
-    self.composeQueueBtn = queueBtn;
-    self.composeMdBtn = nil;
-    [self reflowComposeFooterForLinked:linked];
-
-    ARActionButton *cancelBtn =
-        actionBtn(recFooter, L(@"丢弃", @"Discard"), NSMakeRect(20, 14, 72, 32), self,
-                  @selector(cancelComposer:), ARBtnSubtle, nil);
-    cancelBtn.cornerRadius = 8.5;
-    cancelBtn.keyEquivalent = @"\e";
-
-    panel.initialFirstResponder = field;
-    [self centerPanelOnActiveScreen:panel];
-    [panel makeKeyAndOrderFront:nil];
-    [panel makeFirstResponder:field];
-
-    NSModalResponse code = [NSApp runModalForWindow:panel];
-    if (endObs)
-        [NSNotificationCenter.defaultCenter removeObserver:endObs];
-    [self.previewPlayer pause];
-    self.previewPlayer = nil;
-    self.previewPlayBtn = nil;
-    self.previewThumbView = nil;
-    [panel orderOut:nil];
-    if (code == NSAlertSecondButtonReturn) {
-        [NSFileManager.defaultManager removeItemAtPath:info[@"video_path"] error:nil];
-        return;
-    }
-    info[@"text"] = [field.stringValue
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (code == NSAlertThirdButtonReturn) {
-        [self.queue addObject:info];
-        [self saveQueueToDisk];
-        [self updateBadgeTitle];
-        if (self.queueWindow.isVisible)
-            [self redrawQueueWindow];
-        return;
-    }
-    NSMutableArray *batch = [self.queue mutableCopy];
-    [batch addObject:info];
-    [self.queue removeAllObjects];
-    [self saveQueueToDisk];
-    [self.queueWindow orderOut:nil];
-    [self dispatchItems:batch];
-}
+#include "Recording.inc"
 
 static BOOL isCanvasSlideApp(NSString *bundleId) {
     if (!bundleId.length)
         return NO;
     for (NSString *prefix in @[
-             @"com.microsoft.Powerpoint", @"com.apple.iWork.Keynote", @"com.kingsoft.wpsoffice",
-             @"com.apple.Preview", @"com.figma.", @"com.bohemiancoding.sketch",
-             @"com.adobe.Acrobat", @"com.adobe.Reader", @"com.readdle.PDFExpert",
-             @"com.apple.freeform"
+             @"com.microsoft.Powerpoint", @"com.microsoft.Word", @"com.microsoft.Excel",
+             @"com.apple.iWork.Keynote", @"com.apple.iWork.Pages", @"com.apple.iWork.Numbers",
+             @"com.kingsoft.wpsoffice", @"com.libreoffice.", @"com.apple.Preview",
+             @"com.figma.", @"com.bohemiancoding.sketch", @"com.adobe.Acrobat",
+             @"com.adobe.Reader", @"com.readdle.PDFExpert", @"com.adobe.InDesign",
+             @"com.seriflabs.affinity", @"org.inkscape.Inkscape", @"com.apple.freeform"
          ]) {
         if ([bundleId hasPrefix:prefix])
             return YES;
@@ -3052,35 +3934,35 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     if (!roiCG)
         return @[];
 
-    VNRecognizeTextRequest *textReq = [[VNRecognizeTextRequest alloc] init];
-    textReq.recognitionLevel = VNRequestTextRecognitionLevelFast;
-    textReq.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
-    textReq.usesLanguageCorrection = NO;
-
+    // Hover needs line geometry only. Reading the entire window in every
+    // language is costly and also retains unrelated text in the hover cache.
+    VNDetectTextRectanglesRequest *textReq = [VNDetectTextRectanglesRequest new];
+    textReq.reportCharacterBoxes = NO;
     VNDetectRectanglesRequest *rectReq = [[VNDetectRectanglesRequest alloc] init];
     rectReq.maximumObservations = 18;
-    rectReq.minimumConfidence = 0.55f;
+    rectReq.minimumConfidence = 0.90f;
     rectReq.minimumSize = 0.04f;
     rectReq.minimumAspectRatio = 0.12f;
 
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:roiCG options:@{}];
-    if (includeRects) {
-        [handler performRequests:@[ textReq, rectReq ] error:nil];
-    } else {
-        [handler performRequests:@[ textReq ] error:nil];
-    }
+    __block NSArray *fills=nil,*bands=nil;
+    dispatch_apply(includeRects ? 2 : 1, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            if (i==1) {
+                NSArray *textBounds=nil;
+                fills=arVisualRegions(roiCG,roiQ,&textBounds);
+                bands=textBounds;
+            } else {
+                VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:roiCG options:@{}];
+                [handler performRequests:includeRects ? @[textReq,rectReq] : @[textReq] error:nil];
+            }
+        }
+    });
     CGImageRelease(roiCG);
-
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *textLines = [NSMutableArray array];
     CGFloat roiArea = roiQ.size.width * roiQ.size.height;
 
-    for (VNRecognizedTextObservation *obs in textReq.results) {
-        VNRecognizedText *top = [obs topCandidates:1].firstObject;
-        NSString *str = [top.string
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!str.length)
-            continue;
+    for (VNTextObservation *obs in textReq.results) {
         CGRect bb = obs.boundingBox;
         CGFloat qx = roiQ.origin.x + bb.origin.x * roiQ.size.width - 4.0;
         CGFloat qy = roiQ.origin.y + (1.0 - CGRectGetMaxY(bb)) * roiQ.size.height - 3.0;
@@ -3089,69 +3971,15 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         if (qw < 12 || qh < 10)
             continue;
         NSRect qr = NSMakeRect(qx, qy, qw, qh);
-        NSString *shortTxt = str.length > 22 ? [[str substringToIndex:22] stringByAppendingString:@"…"] : str;
-        NSDictionary *entry = @{
-            @"rect" : [NSValue valueWithRect:qr],
-            @"label" : [NSString stringWithFormat:@"幻灯片文本 · %@", shortTxt],
-            @"meta" : @{@"role" : @"SlideText", @"text" : str},
-            @"text" : str,
-            @"is_visual" : @YES,
-        };
-        [textLines addObject:entry];
-        [out addObject:entry];
+        arAddFill(textLines,qr,@"SlideText",L(@"文本行",@"Text line"));
     }
-
-    // Group vertically adjacent text lines into paragraph / bullet blocks for easy slide selection
-    [textLines sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-      NSRect ra = [a[@"rect"] rectValue], rb = [b[@"rect"] rectValue];
-      if (fabs(ra.origin.y - rb.origin.y) > 8.0)
-          return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
-      return ra.origin.x < rb.origin.x ? NSOrderedAscending : NSOrderedDescending;
-    }];
-    NSMutableArray<NSMutableDictionary *> *blocks = [NSMutableArray array];
-    for (NSDictionary *ln in textLines) {
-        NSRect r = [ln[@"rect"] rectValue];
-        NSMutableDictionary *merged = nil;
-        for (NSMutableDictionary *blk in blocks) {
-            NSRect br = [blk[@"rect"] rectValue];
-            CGFloat vGap = r.origin.y - NSMaxY(br);
-            CGFloat maxGap = MAX(18.0, r.size.height * 1.15);
-            BOOL hOverlap = (MIN(NSMaxX(br), NSMaxX(r)) - MAX(NSMinX(br), NSMinX(r))) > -24.0;
-            BOOL leftAligned = fabs(NSMinX(br) - NSMinX(r)) < 36.0;
-            if (vGap >= -r.size.height * 0.6 && vGap <= maxGap && (hOverlap || leftAligned)) {
-                merged = blk;
-                break;
-            }
-        }
-        if (merged) {
-            NSRect u = NSUnionRect([merged[@"rect"] rectValue], r);
-            merged[@"rect"] = [NSValue valueWithRect:u];
-            merged[@"count"] = @([merged[@"count"] integerValue] + 1);
-            [(NSMutableArray *)merged[@"lines"] addObject:ln[@"text"]];
-        } else {
-            [blocks addObject:[@{
-                @"rect" : [NSValue valueWithRect:r],
-                @"count" : @1,
-                @"lines" : [NSMutableArray arrayWithObject:ln[@"text"]],
-            } mutableCopy]];
-        }
-    }
-    for (NSMutableDictionary *blk in blocks) {
-        if ([blk[@"count"] integerValue] < 2)
-            continue;
-        NSRect br = NSInsetRect([blk[@"rect"] rectValue], -4.0, -3.0);
-        if (br.size.width * br.size.height > roiArea * 0.72)
-            continue;
-        NSString *joined = [(NSArray *)blk[@"lines"] componentsJoinedByString:@"\n"];
-        NSString *first = [(NSArray *)blk[@"lines"] firstObject] ?: @"";
-        NSString *shortTxt = first.length > 20 ? [[first substringToIndex:20] stringByAppendingString:@"…"] : first;
-        [out addObject:@{
-            @"rect" : [NSValue valueWithRect:br],
-            @"label" : [NSString stringWithFormat:@"文本框 · %@", shortTxt],
-            @"meta" : @{@"role" : @"SlideTextBlock", @"text" : joined},
-            @"text" : joined,
-            @"is_visual" : @YES,
-        }];
+    NSArray *lines=arTrimMarkers(arReconcileText(textLines,bands),fills);
+    [out addObjectsFromArray:lines];
+    [out addObjectsFromArray:arGroupTextLines(lines,roiArea)];
+    for (NSDictionary *fill in fills) {
+        NSRect rect=[fill[@"rect"] rectValue];
+        if (NSHeight(rect)<64 && ![fill[@"meta"][@"role"] isEqual:@"VisualMarker"] && arInsideText(rect,lines)) continue;
+        [out addObject:fill];
     }
 
     // Add detected cards, charts, tables, images & slide shapes (slide/canvas apps only)
@@ -3162,11 +3990,24 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         CGFloat qw = bb.size.width * roiQ.size.width;
         CGFloat qh = bb.size.height * roiQ.size.height;
         CGFloat area = qw * qh;
-        if (qw < 28 || qh < 22 || area > roiArea * 0.76)
+        if (rob.confidence < 0.90f || qw < 28 || qh < 22 || area > roiArea * 0.76)
             continue;
+        if (qh<64) {
+            BOOL textOutline=NO;
+            for (NSDictionary *line in lines) {
+                NSRect r=[line[@"rect"] rectValue];
+                NSRect common=NSIntersectionRect(r,NSMakeRect(qx,qy,qw,qh));
+                if (NSWidth(common)>.9*qw && NSHeight(common)>.68*qh &&
+                    NSWidth(r)<qw*1.25 && NSHeight(r)<=qh*1.15) {
+                    textOutline=YES;
+                    break;
+                }
+            }
+            if (textOutline) continue;
+        }
         [out addObject:@{
             @"rect" : [NSValue valueWithRect:NSMakeRect(qx, qy, qw, qh)],
-            @"label" : L(@"幻灯片图形 / 区块", @"Slide Shape / Card"),
+            @"label" : L(@"图形 / 区块", @"Shape / Card"),
             @"meta" : @{@"role" : @"SlideShape"},
             @"is_visual" : @YES,
         }];
@@ -3174,69 +4015,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     return out;
 }
 
-static NSArray<NSDictionary *> *visualElementChainAt(NSArray<NSDictionary *> *visElems, NSPoint qPt) {
-    if (!visElems.count)
-        return nil;
-    NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
-    for (NSDictionary *el in visElems) {
-        NSRect r = [el[@"rect"] rectValue];
-        if (NSPointInRect(qPt, NSInsetRect(r, -4.0, -4.0)))
-            [hits addObject:el];
-    }
-    if (!hits.count)
-        return nil;
-    [hits sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-      NSRect ra = [a[@"rect"] rectValue], rb = [b[@"rect"] rectValue];
-      CGFloat aa = ra.size.width * ra.size.height, ab = rb.size.width * rb.size.height;
-      return aa < ab ? NSOrderedAscending : (aa > ab ? NSOrderedDescending : NSOrderedSame);
-    }];
-    // Deduplicate nearly identical boxes
-    NSMutableArray<NSDictionary *> *dedup = [NSMutableArray array];
-    for (NSDictionary *h in hits) {
-        NSRect r = [h[@"rect"] rectValue];
-        BOOL dup = NO;
-        for (NSDictionary *prev in dedup) {
-            NSRect pr = [prev[@"rect"] rectValue];
-            if (fabs(pr.origin.x - r.origin.x) < 6 && fabs(pr.origin.y - r.origin.y) < 6 &&
-                fabs(pr.size.width - r.size.width) < 10 && fabs(pr.size.height - r.size.height) < 10) {
-                dup = YES;
-                break;
-            }
-        }
-        if (!dup && dedup.count < 5)
-            [dedup addObject:h];
-    }
-    return dedup.count ? dedup : nil;
-}
-
-static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *axChain,
-                                                       NSArray<NSDictionary *> *visChain,
-                                                       NSRect winQuartz,
-                                                       BOOL preferVisual) {
-    if (!visChain.count)
-        return axChain;
-    if (!axChain.count)
-        return visChain;
-    NSDictionary *firstAX = axChain.firstObject;
-    NSRect axR = [firstAX[@"rect"] rectValue];
-    CGFloat winArea = NSIsEmptyRect(winQuartz) ? 0 : (winQuartz.size.width * winQuartz.size.height);
-    CGFloat axArea = axR.size.width * axR.size.height;
-    NSString *axRole = firstAX[@"meta"][@"role"] ?: @"";
-    BOOL axHasText = [firstAX[@"meta"][@"text"] length] > 0 || [firstAX[@"meta"][@"title"] length] > 0;
-    BOOL axIsCoarseCanvas =
-        (winArea > 0 && axArea > winArea * 0.36) ||
-        ([axRole isEqual:@"AXLayoutArea"] || [axRole isEqual:@"AXImage"] ||
-         ([axRole isEqual:@"AXGroup"] && !axHasText && axArea > 26000));
-    if (preferVisual || axIsCoarseCanvas) {
-        NSMutableArray<NSDictionary *> *merged = [visChain mutableCopy];
-        for (NSDictionary *a in axChain) {
-            if (merged.count < 6)
-                [merged addObject:a];
-        }
-        return merged;
-    }
-    return axChain;
-}
+#include "LiveSelection.inc"
 
 - (NSRect)selectRegionForApp:(NSRunningApplication *)targetApp
                         info:(NSMutableDictionary *)info
@@ -3276,6 +4055,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                    ? @"拖拽框选区域 · C 复制色值 · Esc 取消"
                    : @"拖拽框选要录屏的区域（至少 20×20） · Space 选整窗 · Esc 取消");
 
+    if ([info[@"_verifying"] boolValue]) hintStr = L(@"重新框选原来的区域 · 保持相同比例 · Esc 取消", @"Select the original area with the same proportions · Esc cancels");
     NSMutableArray<SelectionPanel *> *panels = [NSMutableArray array];
     NSMutableArray<Shade *> *shades = [NSMutableArray array];
     for (NSScreen *s in screens) {
@@ -3357,8 +4137,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         NSRect scanScreenFrame = screens[activeIdx].frame;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           NSArray<NSDictionary *> *built =
-              arBuildVisualElements(scanCG, scanScreenFrame, primaryTop, winQuartz,
-                                    preferVisualSlide);
+              arBuildVisualElements(scanCG, scanScreenFrame, primaryTop, winQuartz, YES);
           CGImageRelease(scanCG);
           dispatch_async(dispatch_get_main_queue(), ^{
             if (axProbeClosed || !built.count)
@@ -3400,9 +4179,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             retainedEl ? inspectElementChainAt(retainedEl, qPt, winQuartz) : nil;
         if (retainedEl)
             CFRelease(retainedEl);
-        NSArray<NSDictionary *> *visFound = visualElementChainAt(visSnap, qPt);
-        NSArray<NSDictionary *> *merged =
-            mergeAXWithVisualChain(axFound, visFound, winQuartz, preferVisualSlide);
+        NSArray *merged = arLiveCandidates(axFound,visSnap,qPt,winQuartz,preferVisualSlide);
         dispatch_async(dispatch_get_main_queue(), ^{
           axProbeBusy = NO;
           if (axProbeClosed)
@@ -3629,8 +4406,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                 NSPoint clickQ = NSMakePoint(startScreen.x, primaryTop - startScreen.y);
                 NSArray<NSDictionary *> *axClick =
                     canInspect ? inspectElementChainAt(targetEl, clickQ, winQuartz) : nil;
-                NSArray<NSDictionary *> *visClick = visualElementChainAt(visualElements, clickQ);
-                hoverChain = mergeAXWithVisualChain(axClick, visClick, winQuartz, preferVisualSlide);
+                hoverChain = arLiveCandidates(axClick,visualElements,clickQ,winQuartz,preferVisualSlide);
                 hoverDepth = 0;
             }
         } else if (dragging &&
@@ -3740,15 +4516,18 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (void)sendQueue:(id)sender {
-    if (self.binding || self.sending || !self.queue.count)
+    if (self.continuousAnnotating) [self stopContinuousAnnotation:nil];
+    if (self.recPrepActive) [self cancelRecordingPrep:nil];
+    if (self.binding || self.sending || !self.queue.count) return;
+    NSArray *batch = [self matchingQueue:YES];
+    if (!batch.count) {
+        alert(L(@"当前对话没有待发项", @"Nothing queued for this conversation"),
+              L(@"请切回批注旁标明的接收者。", @"Select the receiver shown on the queued item."));
         return;
-    NSMutableArray *batch = [self.queue mutableCopy];
-    [self.queue removeAllObjects];
-    [self saveQueueToDisk];
+    }
     [self.queueWindow orderOut:nil];
-    [self updateBadgeTitle];
-    [self syncFloatingDock];
-    [self dispatchItems:batch];
+    if (batch.firstObject[@"request_id"]) [self checkPreviousSubmission:batch];
+    else [self dispatchItems:batch];
 }
 
 - (void)dispatchItems:(NSArray<NSMutableDictionary *> *)items {
@@ -3756,79 +4535,64 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (void)dispatchItems:(NSArray<NSMutableDictionary *> *)items forceCopy:(BOOL)forceCopy {
-    if (!items.count)
+    if (!items.count || self.sending || self.binding)
         return;
-    BOOL linked = !forceCopy && (self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL);
-    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-    if (forceCopy) {
-        payload[@"target"] = @"";
-    } else if (self.target) {
-        payload[@"target"] = self.target;
-    }
-    if (items.count == 1 && !items[0][@"video_path"]) {
-        [payload addEntriesFromDictionary:items[0]];
-        if (forceCopy)
-            payload[@"target"] = @"";
-    } else {
-        if (forceCopy) {
-            NSMutableArray *cleanItems = [NSMutableArray array];
-            for (NSMutableDictionary *it in items) {
-                NSMutableDictionary *c = [it mutableCopy];
-                c[@"target"] = @"";
-                [cleanItems addObject:c];
-            }
-            payload[@"items"] = cleanItems;
-        } else {
-            payload[@"items"] = items;
+    NSString *previous = forceCopy ? nil : items.firstObject[@"request_id"];
+    for (NSDictionary *item in items) {
+        if (item[@"media_missing"] && !previous) {
+            alert(L(@"附件缺失", @"Missing attachment"), L(@"部分文件不可用，批次已保留。请恢复文件后重启，或在队列中移除。", @"The batch is still queued. Restore the files and restart, or remove it from the queue."));
+            return;
+        }
+        NSString *itemRid = [item[@"review_context"][@"review_id"] isKindOfClass:NSString.class]
+                                ? item[@"review_context"][@"review_id"]
+                                : @"";
+        if (!forceCopy && (![item[@"target"] isEqual:[self currentDestination]] ||
+            ![itemRid isEqual:[self currentReviewId]] ||
+            (previous ? ![previous isEqual:item[@"request_id"]] : item[@"request_id"] != nil))) {
+            alert(L(@"批次已变化", @"Batch changed"), L(@"请分别发送待确认的批次和新批注。", @"Retry the previous batch separately from new notes."));
+            return;
         }
     }
+    BOOL linked = !forceCopy && [self currentDestination].length>0;
+    NSString *request = previous ?: NSUUID.UUID.UUIDString;
+    NSMutableArray *copies = [NSMutableArray array];
+    for (NSMutableDictionary *item in items) {
+        if (!forceCopy) {
+            if (!item[@"media_id"]) item[@"media_id"] = NSUUID.UUID.UUIDString;
+            item[@"request_id"] = request;
+            if ([self.queue indexOfObjectIdenticalTo:item] == NSNotFound) [self.queue addObject:item];
+        }
+    }
+    if (!forceCopy && ![self saveQueueToDisk]) {
+        if (!previous)
+            for (NSMutableDictionary *item in items) [item removeObjectForKey:@"request_id"];
+        [self updateBadgeTitle];
+        return;
+    }
+    for (NSMutableDictionary *item in items) {
+        NSMutableDictionary *copy=[item mutableCopy];
+        if (forceCopy) copy[@"target"]=@"";
+        [copies addObject:copy];
+    }
+    NSMutableDictionary *payload = [@{@"target": forceCopy ? @"" : [self currentDestination],
+                                        @"items": copies, @"request_id": request} mutableCopy];
 
+    if (previous && self.queueReceipts[previous][@"batch"])
+        payload[@"receipt_only"]=@YES;
+    if (!linked) payload[@"copy_markdown"]=@YES;
     self.sending = YES;
     [self updateBadgeTitle];
     [self syncFloatingDock];
-    NSString *vMode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      // Encode deferred images via hardware ImageIO + 28px pre-scale off the Main Thread (<1 ms UI dismiss!)
-      NSArray *targets = payload[@"items"] ?: @[ payload ];
-      for (NSMutableDictionary *entry in targets) {
-          if (![entry isKindOfClass:NSMutableDictionary.class])
-              continue;
-          NSImage *pendingImg = entry[@"_pending_image"];
-          if (pendingImg) {
-              [entry removeObjectForKey:@"_pending_image"];
-              NSSize origPx = NSZeroSize;
-              NSData *pngData = pngForAIImage(pendingImg, vMode, &origPx);
-              if (pngData.length) {
-                  entry[@"png"] = [pngData base64EncodedStringWithOptions:0];
-                  if (origPx.width > 0 && origPx.height > 0)
-                      entry[@"orig_size"] = @[ @((NSInteger)origPx.width), @((NSInteger)origPx.height) ];
-              }
-              if (items.count == 1 && entry == payload) {
-                  [items[0] removeObjectForKey:@"_pending_image"];
-                  if (entry[@"png"])
-                      items[0][@"png"] = entry[@"png"];
-                  if (entry[@"orig_size"])
-                      items[0][@"orig_size"] = entry[@"orig_size"];
-              }
-          }
-          NSImage *pendingRaw = entry[@"_pending_raw_image"];
-          if (pendingRaw) {
-              [entry removeObjectForKey:@"_pending_raw_image"];
-              NSData *rawPng = pngForAIImage(pendingRaw, vMode, NULL);
-              if (rawPng.length)
-                  entry[@"raw_png"] = [rawPng base64EncodedStringWithOptions:0];
-              if (items.count == 1 && entry == payload) {
-                  [items[0] removeObjectForKey:@"_pending_raw_image"];
-                  if (entry[@"raw_png"])
-                      items[0][@"raw_png"] = entry[@"raw_png"];
-              }
-          }
-          if (entry[@"ocr_text"] || entry[@"video_path"] || !entry[@"png"])
+      for (NSMutableDictionary *entry in copies) @autoreleasepool {
+          if (payload[@"receipt_only"] || [entry[@"evidence_reviewed"] boolValue] || [entry[@"minimal"] boolValue] || entry[@"masks"]) continue;
+          if (entry[@"ocr_text"] || entry[@"video_path"] || (!entry[@"png"] && !entry[@"stored_image"]))
               continue;
           NSDictionary *el = entry[@"element"];
           if (el[@"text"] || el[@"title"])
               continue;
-          NSData *raw = [[NSData alloc] initWithBase64EncodedString:entry[@"png"] options:0];
+          NSData *raw = entry[@"stored_image"] ? arReadQueueImage(entry,NO) :
+              [[NSData alloc] initWithBase64EncodedString:entry[@"png"] options:0];
           NSImage *im = raw ? [[NSImage alloc] initWithData:raw] : nil;
           NSString *ocr = ocrTextForImage(im);
           if (ocr.length)
@@ -3841,47 +4605,48 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         [self updateBadgeTitle];
         if (reply[@"markdown"] || reply[@"message"])
             self.lastSentMarkdown = reply[@"markdown"] ?: reply[@"message"];
-        if (reply[@"message"] && ![reply[@"delivery"] isEqual:@"sent"] &&
-            ![reply[@"delivery"] isEqual:@"launched"]) {
-            NSString *clip = reply[@"markdown"] ?: reply[@"message"];
+        if (reply[@"message"]) [self clearDraftFor:items.lastObject];
+        if (reply[@"message"] && !forceCopy) {
+            [self discardQueueEntries:items];
+            [self updateBadgeTitle];
+        }
+        if (!reply[@"message"]) {
+            alert(L(@"提交未完成", @"Submission incomplete"),
+                  reply[@"error"] ?: L(@"请在队列中核对后重试。", @"Check the queue before retrying."));
+        } else if (!linked) {
             [NSPasteboard.generalPasteboard clearContents];
-            [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
-            NSString *reason = reply[@"delivery_error"];
-            if (linked) {
-                NSString *detail =
-                    reason.length
-                        ? [NSString stringWithFormat:L(@"原因：%@\n\n已将结构化 Markdown 复制到剪贴板，可直接粘贴给 AI。",
-                                                       @"Reason: %@\n\nStructured Markdown copied to clipboard."),
-                                                     reason]
-                        : L(@"请检查接收端，未收到时可直接粘贴已复制的结构化 Markdown。",
-                            @"Check the target agent, or paste the copied structured Markdown.");
-                alert(L(@"自动发送未确认，已复制 Markdown", @"Delivery Unconfirmed — Copied Markdown"),
-                      detail);
+            [NSPasteboard.generalPasteboard setString:self.lastSentMarkdown forType:NSPasteboardTypeString];
+            if (reply[@"review_id"]) {
+                self.hasUnverifiedDesktopBatch = YES;
+                [self ensureVerifyPollTimer];
+                [self ensureReviewPollTimer];
+                [self flashDockToast:L(@"✓ 已提交审阅并复制 MD", @"✓ Submitted & Copied MD")];
             } else {
                 [self flashDockToast:L(@"✓ 已复制 MD", @"✓ Copied MD")];
             }
-        } else if (!reply[@"message"]) {
-            [self.queue
-                insertObjects:items
-                    atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, items.count)]];
-            [self saveQueueToDisk];
-            [self updateBadgeTitle];
-            alert(L(@"未能提交，已放回队列", @"Failed to Send — Kept in Queue"),
-                  reply[@"error"] ?: L(@"请检查本地服务。", @"Check local service."));
+        } else if (![reply[@"delivery"] isEqual:@"sent"] && ![reply[@"delivery"] isEqual:@"launched"]) {
+            alert(L(@"投递未确认 · 已存入历史", @"Delivery unconfirmed · Saved in history"),
+                  reply[@"delivery_error"] ?: L(@"请先核对原对话，再从历史复制或重试。", @"Check the conversation before retrying from history."));
         } else {
+            NSString *destLabel =
+                (self.activeReview && [self.activeReview[@"agent_label"] length])
+                    ? self.activeReview[@"agent_label"]
+                    : self.label;
             NSString *sentToast =
-                self.label.length ? [NSString stringWithFormat:L(@"✓ 已送达 %@", @"✓ Sent to %@"),
-                                                               self.label]
-                                  : L(@"✓ 已发送", @"✓ Sent");
+                destLabel.length ? [NSString stringWithFormat:L(@"✓ 已送达 %@", @"✓ Sent to %@"),
+                                                              destLabel]
+                                 : L(@"✓ 已发送", @"✓ Sent");
+            if ([reply[@"delivery"] isEqual:@"launched"]) sentToast = L(@"已启动终端 · 等待接收", @"Terminal opened · Awaiting receipt");
             NSInteger tokSaved = [reply[@"tokens_saved"] integerValue];
             if (tokSaved >= 200) {
                 NSString *tokStr = tokSaved >= 1000
                                        ? [NSString stringWithFormat:@"%.1fK", tokSaved / 1000.0]
                                        : [NSString stringWithFormat:@"%ld", (long)tokSaved];
-                sentToast = [NSString stringWithFormat:@"%@ · 省 %@ tok", sentToast, tokStr];
+                sentToast = [NSString stringWithFormat:@"%@ · ≈ −%@ tok", sentToast, tokStr];
             }
             self.hasUnverifiedDesktopBatch = YES;
             [self ensureVerifyPollTimer];
+            if (self.activeReview) [self ensureReviewPollTimer];
             [self flashDockToast:sentToast];
         }
         self.busy = NO;
@@ -3918,9 +4683,65 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 - (void)markupClear:(id)sender {
     [self.activeCanvas clearAll];
 }
+- (BOOL)reviewNoteForSecrets {
+    NSString *value=self.activeField.stringValue ?: @"";
+    NSString *safe=arRedactedText(value);
+    if ([value isEqual:safe]) return YES;
+    self.activeField.stringValue=safe;
+    [self scheduleDraft];
+    NSAlert *warning=[NSAlert new];
+    warning.messageText=L(@"已隐藏疑似密钥",@"Possible credentials hidden");
+    warning.informativeText=L(@"请检查替换后的文字，确认后再提交。",@"Check the edited text before submitting again.");
+    [warning addButtonWithTitle:L(@"检查批注",@"Review note")];
+    [warning runModal];
+    [self.activeField.window makeFirstResponder:self.activeField];
+    return NO;
+}
+
+- (BOOL)readyToExport {
+    if (self.scanningSecrets || self.pendingSecretRects.count || !self.secretBanner.hidden) {
+        self.composeValLabel.stringValue = self.scanningSecrets
+            ? L(@"正在检查敏感内容，请稍候", @"Scanning for secrets…")
+            : L(@"请先打码，或确认无误后关闭提示", @"Redact or dismiss the warning before sharing");
+        NSBeep();
+        return NO;
+    }
+    return YES;
+}
+- (void)prepareEvidence:(NSMutableDictionary *)info {
+    NSMutableArray *masks = [NSMutableArray array];
+    for (ARMarkupShape *shape in self.activeCanvas.shapes) {
+        if (shape.tool != ARMarkupToolRedact) continue;
+        NSPoint a = shape.startNorm, b = shape.endNorm;
+        [masks addObject:@[@(MIN(a.x,b.x)), @(1-MAX(a.y,b.y)), @(MAX(a.x,b.x)), @(1-MIN(a.y,b.y))]];
+    }
+    if (masks.count) info[@"masks"] = masks;
+    else [info removeObjectForKey:@"masks"];
+    if (masks.count || [info[@"minimal"] boolValue]) {
+        [info removeObjectsForKeys:@[@"approved_context", @"element", @"element_label", @"url", @"window", @"document", @"raw_png", @"ocr_text", @"source_candidates", @"source_project", @"cursor_hex"]];
+    }
+    info[@"safe_queue"] = @YES;
+}
+- (BOOL)prepareBaseline:(NSMutableDictionary *)info mode:(NSString *)mode {
+    [info removeObjectsForKeys:@[@"safe_baseline_png", @"raw_png"]];
+    BOOL hasMarkup = NO;
+    for (ARMarkupShape *shape in self.activeCanvas.shapes)
+        if (shape.tool != ARMarkupToolRedact) { hasMarkup = YES; break; }
+    // With no marks the sent image itself is the clean comparison baseline.
+    if (!hasMarkup) return YES;
+    NSImage *clean = info[@"masks"] ? [self.activeCanvas renderedImageMasksOnly:YES] : self.activeCanvas.image;
+    NSData *baseline = clean ? (mode ? pngForAIImage(clean,mode,NULL) : pngFor(clean)) : nil;
+    if (!baseline.length) {
+        self.composeValLabel.stringValue = L(@"无法生成验收底图，请重试。", @"Could not prepare the comparison image. Try again.");
+        return NO;
+    }
+    info[@"safe_baseline_png"] = [baseline base64EncodedStringWithOptions:0];
+    return YES;
+}
 - (void)copyAnnotatedImage:(id)sender {
     [self.activeCanvas commitInlineText];
-    NSImage *rendered = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
+    if (![self readyToExport]) return;
+    NSImage *rendered = [self.activeCanvas renderedImage];
     if (!rendered)
         return;
     NSData *pngData = pngFor(rendered);
@@ -3981,19 +4802,37 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 - (void)showComposeReceiverMenu:(NSButton *)sender {
     NSMenu *menu = [NSMenu new];
-    [self rebuildRecentReceiversMenu:menu forCompose:YES];
+    [self rebuildRecentReceiversMenu:menu forCompose:sender.window!=self.queueWindow];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:sender];
 }
 - (void)pickComposeReceiver:(NSMenuItem *)sender {
     if (![sender.representedObject isKindOfClass:NSDictionary.class])
         return;
+    if (!NSApp.modalWindow || self.sending || self.binding || getenv("AR_MANUAL_ONLY")) return;
     [self applyQuickReceiverDict:sender.representedObject];
+}
+- (void)refreshComposeReceiver {
     BOOL linked = self.target.length > 0;
-    if (self.composeActiveInfo)
+    if (self.composeActiveInfo && [self.queue indexOfObjectIdenticalTo:self.composeActiveInfo]==NSNotFound &&
+        ![self.composeActiveInfo[@"target"] isEqual:[self currentDestination]]) {
+        if ([self.composeActiveInfo[@"target"] length] || self.composeActiveInfo[@"evidence_reviewed"]) {
+            self.composeActiveInfo[@"minimal"]=@YES;
+            [self.composeActiveInfo removeObjectsForKeys:@[@"approved_context",@"element",@"element_label",
+                @"url",@"window",@"document",@"ocr_text",@"cursor_hex",@"raw_png"]];
+        }
+        self.composeSubLabel.stringValue = [self.composeActiveInfo[@"minimal"] boolValue]
+            ? L(@"已切换 · 仅图片、意见、应用和位置",@"Switched · Minimal context") : self.label ?: @"";
+        self.composeSubLabel.toolTip = nil;
         self.composeActiveInfo[@"target"] = self.target ?: @"";
+        self.composeActiveInfo[@"receiver_label"] = self.label ?: @"";
+        [self.composeActiveInfo removeObjectForKey:@"source_candidates"];
+        [self.composeActiveInfo removeObjectForKey:@"source_project"];
+        [self.composeActiveInfo removeObjectForKey:@"project"];
+        self.composeSourceBtn.hidden = YES;
+    }
     if (self.composeReceiverBtn) {
         NSString *tag =
-            linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+            linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : L(@"已连接", @"Connected")]
                    : L(@"手动复制", @"Copy MD");
         self.composeReceiverBtn.title = tag;
         self.composeReceiverBtn.btnStyle = linked ? ARBtnTint : ARBtnSubtle;
@@ -4024,19 +4863,30 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         });
         return;
     }
+    if ([self.composeActiveInfo[@"practice"] boolValue]) return;
     if (self.composeActiveInfo && self.activeCanvas) {
         [self.activeCanvas commitInlineText];
-        NSImage *finalImg = [self.activeCanvas renderedImage] ?: self.activeCanvas.image;
+        if (![self readyToExport] || ![self reviewNoteForSecrets]) return;
+        NSImage *finalImg = [self.activeCanvas renderedImage];
         NSData *pngData = finalImg ? pngFor(finalImg) : nil;
         if (pngData.length) {
             NSMutableDictionary *stashed = [self.composeActiveInfo mutableCopy];
-            stashed[@"png"] = [pngData base64EncodedStringWithOptions:0];
+            [self prepareEvidence:stashed];
+            if (![self prepareBaseline:stashed mode:nil]) return;
+            stashed[@"png"] = pngData;
             NSString *txt = [self.activeField.stringValue
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (txt.length)
-                stashed[@"text"] = txt;
+            if (!txt.length) {
+                self.composeValLabel.stringValue = L(@"请输入批注后暂存。", @"Enter a note before saving.");
+                [self.activeField.window makeFirstResponder:self.activeField];
+                return;
+            }
+            stashed[@"text"] = txt;
             [self.queue addObject:stashed];
-            [self saveQueueToDisk];
+            if (![self saveQueueToDisk]) {
+                [self.queue removeObjectIdenticalTo:stashed];
+                return;
+            }
             [self updateBadgeTitle];
             [self showFloatingHudToast:L(@"已暂存至待发队列", @"Stashed to Queue")];
         }
@@ -4101,7 +4951,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (void)pollPendingVerification {
-    if (!self.hasUnverifiedDesktopBatch || self.busy || self.sending || self.recSession ||
+    if (!self.hasUnverifiedDesktopBatch || self.pendingVerifyInfo || self.busy || self.sending || self.recSession ||
         self.verifyPanel.isVisible)
         return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -4116,9 +4966,10 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
       if (!rid.length || rect.count != 4)
           return;
       dispatch_async(dispatch_get_main_queue(), ^{
-        if ([self.lastNotifiedVerifyId isEqualToString:rid])
-            return;
-        self.lastNotifiedVerifyId = rid;
+        NSString *key = pend[@"comment_id"] ?: rid;
+        if ([self.lastNotifiedVerifyId isEqualToString:key]) return;
+        self.lastNotifiedVerifyId = key;
+        self.verifyUnavailable = NO;
         self.hasUnverifiedDesktopBatch = NO;
         [self.verifyTimer invalidate];
         self.verifyTimer = nil;
@@ -4133,300 +4984,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     });
 }
 
-- (void)triggerPendingVerify:(id)sender {
-    NSDictionary *pend = self.pendingVerifyInfo;
-    if (!pend)
-        return;
-    NSString *rid = pend[@"id"] ?: @"";
-    NSArray *rect =
-        [pend[@"screen_rect"] isKindOfClass:NSArray.class] ? pend[@"screen_rect"] : nil;
-    NSString *bid = [pend[@"bundle_id"] isKindOfClass:NSString.class] ? pend[@"bundle_id"] : @"";
-    if (!rid.length || rect.count != 4) {
-        self.pendingVerifyInfo = nil;
-        [self layoutFloatingDock];
-        return;
-    }
-    // Gently restore target app if user switched away while AI was editing
-    BOOL switched = NO;
-    if (bid.length) {
-        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (![front.bundleIdentifier isEqualToString:bid]) {
-            NSArray<NSRunningApplication *> *matches =
-                [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
-            if (matches.firstObject) {
-                [matches.firstObject activateWithOptions:0];
-                switched = YES;
-            }
-        }
-    }
-    if (switched) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.24 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-                         [self captureAndVerifyReviewId:rid screenRect:rect];
-                       });
-    } else {
-        [self captureAndVerifyReviewId:rid screenRect:rect];
-    }
-}
-
-- (void)captureAndVerifyReviewId:(NSString *)rid screenRect:(NSArray *)rect {
-    if (!rid.length || rect.count != 4 || ![self ensureScreenPermission])
-        return;
-    BOOL wasClientOpen = self.client.isVisible;
-    [self.client orderOut:nil];
-    [self.dockPanel orderOut:nil];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                     CGRect cgRect = CGRectMake([rect[0] doubleValue], [rect[1] doubleValue],
-                                                [rect[2] doubleValue], [rect[3] doubleValue]);
-                     NSData *bytes = nil;
-                     CGImageRef cg = captureGlobalQuartzRectSCK(cgRect);
-                     if (cg) {
-                         bytes = pngForCGImage(cg);
-                         CGImageRelease(cg);
-                     }
-                     if (!bytes.length) {
-                         NSString *path = [NSTemporaryDirectory()
-                             stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
-                                                                stringByAppendingString:@".png"]];
-                         NSTask *task = [NSTask new];
-                         task.launchPath = @"/usr/sbin/screencapture";
-                         task.arguments = @[ @"-x", @"-R", [rect componentsJoinedByString:@","], path ];
-                         if ([task launchAndReturnError:nil])
-                             [task waitUntilExit];
-                         bytes = [NSData dataWithContentsOfFile:path];
-                         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-                     }
-                     if (!bytes.length) {
-                         dispatch_async(dispatch_get_main_queue(), ^{
-                           if (wasClientOpen)
-                               [self.client makeKeyAndOrderFront:nil];
-                           [self syncFloatingDock];
-                         });
-                         return;
-                     }
-                     NSString *b64 = [bytes base64EncodedStringWithOptions:0];
-                     NSDictionary *rep =
-                         [self bridge:@{@"client" : @"verify_capture", @"id" : rid, @"png" : b64}];
-                     dispatch_async(dispatch_get_main_queue(), ^{
-                       if ([rep[@"ok"] boolValue]) {
-                           if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-                               self.pendingVerifyInfo = nil;
-                               [self layoutFloatingDock];
-                           }
-                           [self showVerifyModalForReport:rep];
-                       } else {
-                           if (wasClientOpen)
-                               [self.client makeKeyAndOrderFront:nil];
-                           alert(L(@"视觉验收失败", @"Verification Failed"),
-                                 rep[@"error"] ?: @"");
-                       }
-                       [self syncFloatingDock];
-                     });
-                   });
-}
-
-- (void)toggleVerifyDiff:(ARActionButton *)sender {
-    if (!self.verifyCompareView)
-        return;
-    self.verifyCompareView.showDiff = !self.verifyCompareView.showDiff;
-    sender.activeState = self.verifyCompareView.showDiff;
-    [sender setNeedsDisplay:YES];
-    [self.verifyCompareView setNeedsDisplay:YES];
-    [self.verifyCompareView.window invalidateCursorRectsForView:self.verifyCompareView];
-    arHaptic(NSHapticFeedbackPatternAlignment);
-}
-
-- (void)recaptureVerify:(id)sender {
-    NSString *rid = self.verifyReport[@"id"];
-    NSArray *rect = self.verifyReport[@"screen_rect"];
-    [self.verifyPanel orderOut:nil];
-    if (rid.length && [rect isKindOfClass:NSArray.class] && rect.count == 4)
-        [self captureAndVerifyReviewId:rid screenRect:rect];
-}
-
-- (void)acceptVerifyNow:(id)sender {
-    NSString *rid = self.verifyReport[@"id"] ?: @"";
-    [self.verifyPanel orderOut:nil];
-    if (!rid.length)
-        return;
-    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-        self.pendingVerifyInfo = nil;
-        [self layoutFloatingDock];
-        [self syncFloatingDock];
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      [self bridge:@{@"client" : @"accept_verify", @"id" : rid}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        [self flashDockToast:L(@"✓ 视觉验收通过", @"✓ Visual Fix Verified")];
-        if (self.showingHistory)
-            [self showHistory:nil];
-      });
-    });
-}
-
-- (void)rejectVerifyNow:(id)sender {
-    NSString *rid = self.verifyReport[@"id"] ?: @"";
-    NSString *reason = self.verifyRejectField.stringValue ?: @"";
-    NSString *tgt = self.target ?: @"";
-    [self.verifyPanel orderOut:nil];
-    if (!rid.length)
-        return;
-    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-        self.pendingVerifyInfo = nil;
-        [self layoutFloatingDock];
-        [self syncFloatingDock];
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *rep = [self bridge:@{
-          @"client" : @"reject_verify",
-          @"id" : rid,
-          @"reason" : reason,
-          @"target" : tgt
-      }];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        NSString *delivery = rep[@"delivery"] ?: @"";
-        BOOL sentToAgent = [delivery isEqual:@"sent"] || [delivery isEqual:@"launched"];
-        if (rep[@"markdown"] || rep[@"message"]) {
-            self.lastSentMarkdown = rep[@"markdown"] ?: rep[@"message"];
-            [self updateLabel];
-        }
-        if ([rep[@"ok"] boolValue] && sentToAgent) {
-            self.lastNotifiedVerifyId = nil;
-            self.hasUnverifiedDesktopBatch = YES;
-            [self ensureVerifyPollTimer];
-            [self flashDockToast:L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
-        } else if ([rep[@"ok"] boolValue]) {
-            NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
-            if (clip.length) {
-                [NSPasteboard.generalPasteboard clearContents];
-                [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
-            }
-            [self flashDockToast:L(@"✓ 已复制重修说明 MD", @"✓ Copied Reject MD")];
-        } else {
-            NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
-            if (clip.length) {
-                [NSPasteboard.generalPasteboard clearContents];
-                [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
-            }
-            alert(L(@"打回重修未送达（已复制 MD）", @"Reject Delivery Failed (MD Copied)"),
-                  rep[@"delivery_error"] ?: rep[@"error"]
-                      ?: L(@"请检查接收端，或直接粘贴已复制的重修说明。",
-                           @"Check target agent or paste the copied reject Markdown."));
-        }
-        if (self.showingHistory)
-            [self showHistory:nil];
-      });
-    });
-}
-
-- (void)showVerifyModalForReport:(NSDictionary *)rep {
-    self.verifyReport = rep;
-    CGFloat W = 640, H = 540;
-    if (!self.verifyPanel) {
-        VerifyPanel *p = [[VerifyPanel alloc]
-            initWithContentRect:NSMakeRect(0, 0, W, H)
-                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                NSWindowStyleMaskFullSizeContentView
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        p.titleVisibility = NSWindowTitleHidden;
-        p.titlebarAppearsTransparent = YES;
-        p.movableByWindowBackground = YES;
-        p.level = NSFloatingWindowLevel;
-        p.hasShadow = YES;
-        self.verifyPanel = p;
-    }
-    ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    bg.bgColor = arCanvasBg();
-    self.verifyPanel.contentView = bg;
-
-    NSString *verdict = rep[@"verdict"] ?: @"changed";
-    BOOL okFix = [verdict isEqual:@"changed"];
-    NSColor *vTint = okFix ? NSColor.systemGreenColor : NSColor.systemOrangeColor;
-    iconBadge(bg, okFix ? @"checkmark.seal.fill" : @"exclamationmark.triangle.fill", vTint,
-              NSMakeRect(20, H - 66, 30, 30));
-
-    NSTextField *tLbl =
-        [NSTextField labelWithString:L(@"视觉验收 · Before / After", @"Visual Verification · Before / After")];
-    tLbl.frame = NSMakeRect(58, H - 54, 290, 20);
-    tLbl.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
-    tLbl.textColor = NSColor.labelColor;
-    [bg addSubview:tLbl];
-
-    NSTextField *sLbl = [NSTextField labelWithString:rep[@"summary"] ?: @""];
-    sLbl.frame = NSMakeRect(58, H - 72, W - 210, 16);
-    sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    sLbl.textColor = vTint;
-    sLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-    [bg addSubview:sLbl];
-
-    ARActionButton *diffBtn =
-        actionBtn(bg, L(@"Diff 热图", @"Diff Map"), NSMakeRect(W - 118, H - 63, 98, 28), self,
-                  @selector(toggleVerifyDiff:), ARBtnSecondary, @"square.on.square.dashed");
-    diffBtn.cornerRadius = 8;
-    self.verifyDiffBtn = diffBtn;
-
-    ARDynamicBox *stageFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 134, W - 40, 320)];
-    stageFrame.cornerRadius = 12;
-    stageFrame.borderWidth = 1.0;
-    stageFrame.borderColor = arCardBorder();
-    stageFrame.bgColor = arStageBg();
-    stageFrame.wantsLayer = YES;
-    stageFrame.layer.masksToBounds = YES;
-    ARCompareView *cmp = [[ARCompareView alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 320)];
-    if ([rep[@"before_path"] length])
-        cmp.beforeImage = [[NSImage alloc] initWithContentsOfFile:rep[@"before_path"]];
-    if ([rep[@"after_path"] length])
-        cmp.afterImage = [[NSImage alloc] initWithContentsOfFile:rep[@"after_path"]];
-    if ([rep[@"diff_path"] length])
-        cmp.diffImage = [[NSImage alloc] initWithContentsOfFile:rep[@"diff_path"]];
-    [stageFrame addSubview:cmp];
-    [bg addSubview:stageFrame];
-    self.verifyCompareView = cmp;
-
-    ARDynamicBox *rBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
-    rBox.cornerRadius = 10;
-    rBox.borderWidth = 1.0;
-    rBox.borderColor = arCardBorder();
-    rBox.bgColor = arCardBg();
-    [bg addSubview:rBox];
-    NSTextField *rField = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
-    rField.bordered = NO;
-    rField.drawsBackground = NO;
-    rField.focusRingType = NSFocusRingTypeNone;
-    rField.font = [NSFont systemFontOfSize:13];
-    rField.delegate = self;
-    rField.placeholderString =
-        L(@"拖动滑块对比细节；若不满意可在此补充说明后回车或点「打回重修」…",
-          @"Drag slider to inspect changes; add note & press Return or click Reject…");
-    [rBox addSubview:rField];
-    self.verifyRejectField = rField;
-
-    ARDynamicBox *vFoot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
-    vFoot.bgColor = arCardBg();
-    [bg addSubview:vFoot];
-    hairline(vFoot, 0, 61, W);
-
-    actionBtn(vFoot, L(@"重新截取", @"Recapture"), NSMakeRect(20, 15, 98, 32), self,
-              @selector(recaptureVerify:), ARBtnSecondary, @"camera.viewfinder")
-        .cornerRadius = 8.5;
-
-    ARActionButton *okBtn =
-        actionBtn(vFoot, L(@"验收通过", @"Accept Fix"), NSMakeRect(W - 134, 15, 114, 32), self,
-                  @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
-    okBtn.cornerRadius = 8.5;
-
-    ARActionButton *rejBtn =
-        actionBtn(vFoot, L(@"打回重修", @"Reject & Fix"), NSMakeRect(W - 260, 15, 118, 32), self,
-                  @selector(rejectVerifyNow:), ARBtnDanger, @"arrow.uturn.backward");
-    rejBtn.cornerRadius = 8.5;
-
-    [NSApp activateIgnoringOtherApps:YES];
-    [self centerPanelOnActiveScreen:self.verifyPanel];
-    [self.verifyPanel makeKeyAndOrderFront:nil];
-    arHaptic(NSHapticFeedbackPatternGeneric);
-}
+#include "Verification.inc"
 
 - (void)openLocatedSourceFile:(id)sender {
     if (self.composeSourcePath.length &&
@@ -4436,9 +4994,29 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     }
 }
 
+- (void)refreshSecretCoverage {
+    if (!self.detectedSecretRects.count) return;
+    NSMutableArray *uncovered=[NSMutableArray array];
+    for (NSValue *value in self.detectedSecretRects) {
+        BOOL covered=NO;
+        for (ARMarkupShape *shape in self.activeCanvas.shapes) {
+            if (shape.tool!=ARMarkupToolRedact) continue;
+            NSPoint a=shape.startNorm,b=shape.endNorm;
+            NSRect mask=NSMakeRect(MIN(a.x,b.x),MIN(a.y,b.y),fabs(a.x-b.x),fabs(a.y-b.y));
+            if (NSContainsRect(mask,value.rectValue)) { covered=YES; break; }
+        }
+        if (!covered) [uncovered addObject:value];
+    }
+    self.pendingSecretRects=uncovered;
+    self.secretBanner.hidden=!uncovered.count;
+    if (uncovered.count)
+        self.secretLabel.stringValue=[NSString stringWithFormat:
+            L(@"⚠ 还有 %lu 处疑似密钥",@"⚠ %lu possible secret(s)"),(unsigned long)uncovered.count];
+}
 - (void)dismissSecretBanner:(id)sender {
-    self.pendingSecretRects = nil;
+    self.detectedSecretRects = self.pendingSecretRects = nil;
     self.secretBanner.hidden = YES;
+    [self scheduleDraft];
 }
 
 - (void)autoRedactSecrets:(id)sender {
@@ -4461,14 +5039,42 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [canvas setNeedsDisplay:YES];
     if (canvas.onChange)
         canvas.onChange(canvas.shapes.count);
-    self.pendingSecretRects = nil;
-    self.secretBanner.hidden = YES;
+    [self refreshSecretCoverage];
+    [self scheduleDraft];
 }
 
+- (void)pinEvidence:(id)sender {
+    if (![self readyToExport]) return;
+    [self.activeCanvas commitInlineText];
+    NSImage *img = [self.activeCanvas renderedImage];
+    if (!img) return;
+    [self.referencePanel close];
+    NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,380,240) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    p.releasedWhenClosed = NO;
+    p.title = L(@"参考截图", @"Reference");
+    p.level = NSFloatingWindowLevel;
+    p.hidesOnDeactivate = NO;
+    p.worksWhenModal = YES;
+    NSImageView *view = [NSImageView imageViewWithImage:img];
+    view.imageScaling = NSImageScaleProportionallyUpOrDown;
+    p.contentView = view;
+    self.referencePanel = p;
+    [p center]; [p orderFront:nil];
+}
+#include "Evidence.inc"
+
 - (void)compose:(NSImage *)img info:(NSMutableDictionary *)info {
-    BOOL linked = self.target ? self.target.length > 0 : getenv("T3CODE_THREAD_ID") != NULL;
-    if (self.target)
-        info[@"target"] = self.target;
+    BOOL linked = [self currentDestination].length>0;
+    info[@"target"] = [self currentDestination];
+    NSDictionary *rctx = [self currentReviewContext];
+    if (rctx) {
+        info[@"review_context"] = rctx;
+        info[@"receiver_label"] =
+            [self.activeReview[@"agent_label"] length] ? self.activeReview[@"agent_label"]
+                                                       : (self.label ?: L(@"手动复制", @"Copy"));
+    } else {
+        info[@"receiver_label"] = self.label ?: L(@"手动复制", @"Copy");
+    }
 
     NSString *appName = info[@"application"] ?: @"";
     NSString *elemLabel = info[@"element_label"] ?: @"";
@@ -4519,7 +5125,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [bg addSubview:titleLabel];
 
     NSString *agentTag =
-        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : L(@"已连接", @"Connected")]
                : L(@"手动复制", @"Copy MD");
     NSFont *badgeFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     CGFloat bw = MIN(220, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : badgeFont}].width) + 34));
@@ -4564,11 +5170,13 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     NSMutableArray<ARActionButton *> *toolBtns = [NSMutableArray array];
     CGFloat tx = 8;
     for (NSInteger i = 0; i < 7; i++) {
-        CGFloat tw = arUseEnglish() ? (i == 6 ? 56 : 50) : 50;
+        CGFloat tw = arUseEnglish() ? (i == 6 ? 64 : (i == 1 ? 58 : 49)) : 52;
         ARActionButton *tb =
             actionBtn(toolBar, toolLabels[i], NSMakeRect(tx, 5, tw, 28), self,
                       @selector(markupToolChanged:), ARBtnGhost, toolSyms[i]);
         tb.tag = i;
+        tb.symbolPointSize = 10.5;
+        tb.toolTip = [NSString stringWithFormat:@"%@  ⌘%ld", toolLabels[i], (long)i+1];
         tb.cornerRadius = 7;
         tb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         tb.activeState = (i == ARMarkupToolArrow);
@@ -4604,6 +5212,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         ARSwatchButton *sb = [[ARSwatchButton alloc] initWithFrame:NSMakeRect(sx, 8, 22, 22)];
         sb.tag = (NSInteger)i;
         sb.swatchColor = palette[i];
+        sb.accessibilityLabel = @[L(@"红色",@"Red"),L(@"蓝色",@"Blue"),L(@"橙色",@"Orange"),L(@"绿色",@"Green")][i];
         sb.selectedSwatch = (i == 0);
         sb.target = self;
         sb.action = @selector(markupColorChanged:);
@@ -4638,19 +5247,30 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     clearBtn.enabled = NO;
     clearBtn.toolTip = L(@"清除全部标注", @"Clear all markup");
 
-    // Studio canvas frame (dynamic Light/Dark border; zero harsh black frame)
+    // Studio canvas frame (ARMarkupCanvas renders its own crisp 10pt rounded stage + hairline)
     ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
-    previewFrame.cornerRadius = 12;
-    previewFrame.borderWidth = 1.0;
-    previewFrame.borderColor = arCardBorder();
-    previewFrame.bgColor = arStageBg();
+    previewFrame.cornerRadius = 10;
+    previewFrame.bgColor = NSColor.clearColor;
     previewFrame.wantsLayer = YES;
+    previewFrame.layer.cornerRadius = 10;
     previewFrame.layer.masksToBounds = YES;
     ARMarkupCanvas *canvas =
         [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 222)];
     canvas.image = img;
     canvas.tool = ARMarkupToolArrow;
+    __weak ARMarkupCanvas *trackingCanvas = canvas;
+    __block NSInteger previousPin = 0;
     canvas.onChange = ^(NSUInteger count) {
+      ARMarkupShape *last = trackingCanvas.shapes.lastObject;
+      NSInteger latestPin = [trackingCanvas nextPinNumber] - 1;
+      if (last.tool == ARMarkupToolPin && latestPin > previousPin && ![info[@"practice"] boolValue]) {
+          NSString *existing = weakSelf.activeField.stringValue ?: @"";
+          weakSelf.activeField.stringValue = [NSString stringWithFormat:@"%@%@%ld. ",existing,existing.length ? @"\n" : @"",(long)latestPin];
+      }
+      previousPin = latestPin;
+      [weakSelf refreshSecretCoverage];
+      [weakSelf clearDraftFor:info];
+      [weakSelf scheduleDraft];
       undoBtn.enabled = count > 0;
       clearBtn.enabled = count > 0;
       [undoBtn setNeedsDisplay:YES];
@@ -4659,12 +5279,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [previewFrame addSubview:canvas];
 
     // Auto-redact banner for detected API keys / tokens (dismissible via ×)
-    NSView *sBanner = [[NSView alloc] initWithFrame:NSMakeRect(10, 10, 298, 30)];
-    sBanner.wantsLayer = YES;
-    sBanner.layer.cornerRadius = 8;
-    sBanner.layer.backgroundColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.94].CGColor;
-    sBanner.layer.borderWidth = 1.0;
-    sBanner.layer.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.65].CGColor;
+    ARDynamicBox *sBanner = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(10, 10, 298, 30)];
+    sBanner.cornerRadius = 8;
+    sBanner.bgColor = [NSColor colorWithRed:0.14 green:0.11 blue:0.04 alpha:0.94];
+    sBanner.borderWidth = 1.0;
+    sBanner.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.65];
     sBanner.hidden = YES;
     NSTextField *sLbl = [NSTextField labelWithString:@""];
     sLbl.frame = NSMakeRect(10, 6, 174, 17);
@@ -4685,7 +5304,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     [previewFrame addSubview:sBanner];
     self.secretBanner = sBanner;
     self.secretLabel = sLbl;
-    self.pendingSecretRects = nil;
+    self.detectedSecretRects = self.pendingSecretRects = nil;
 
     [bg addSubview:previewFrame];
     self.activeCanvas = canvas;
@@ -4734,7 +5353,10 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     NSString *urlSnap = info[@"url"] ?: @"";
     NSString *docSnap = info[@"document"] ?: @"";
     NSString *ocrSnap = info[@"ocr_text"] ?: @"";
+    NSString *initialTarget = info[@"target"];
+    BOOL practice = [info[@"practice"] boolValue] || [info[@"minimal"] boolValue] || getenv("AR_MANUAL_ONLY");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      if (practice) return;
       NSString *effOcr = ocrSnap;
       if (!effOcr.length && ![elemSnap[@"text"] length] && ![elemSnap[@"title"] length]) {
           NSString *detected = ocrTextForImage(img);
@@ -4743,6 +5365,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
       }
       NSDictionary *locPayload = @{
           @"client" : @"locate",
+          @"target" : initialTarget ?: @"",
           @"url" : urlSnap,
           @"element" : elemSnap,
           @"ocr_text" : effOcr ?: @"",
@@ -4752,17 +5375,20 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
       NSArray *cands =
           [locRep[@"candidates"] isKindOfClass:NSArray.class] ? locRep[@"candidates"] : nil;
       NSString *locProj = [locRep[@"project"] isKindOfClass:NSString.class] ? locRep[@"project"] : @"";
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (weakSelf.activeCanvas != weakCanvas)
+      [NSRunLoop.mainRunLoop performInModes:@[NSModalPanelRunLoopMode, NSDefaultRunLoopMode] block:^{
+        if (!weakCanvas || weakSelf.activeCanvas != weakCanvas || ![info[@"target"] isEqual:initialTarget] || [info[@"evidence_reviewed"] boolValue] || [info[@"minimal"] boolValue])
             return;
         if (effOcr.length && ![info[@"ocr_text"] length])
             info[@"ocr_text"] = effOcr;
+        if (locProj.length) {
+            weakSelf.composeSubLabel.stringValue = [NSString stringWithFormat:@"%@ · %@", locProj.lastPathComponent, contextLine];
+            weakSelf.composeSubLabel.toolTip = locProj;
+        }
         if (!cands.count || !weakSelf.composeSourceBtn)
             return;
         NSDictionary *top = cands.firstObject;
         NSString *rel = top[@"path"] ?: @"";
         NSInteger ln = [top[@"line"] integerValue];
-        NSInteger pct = (NSInteger)llround([top[@"confidence"] doubleValue] * 100.0);
         if (!rel.length)
             return;
         info[@"source_candidates"] = cands;
@@ -4770,7 +5396,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
             info[@"source_project"] = locProj;
         weakSelf.composeSourcePath = top[@"abs_path"];
         NSString *shortPath = rel.length > 20 ? [@"…" stringByAppendingString:[rel substringFromIndex:rel.length - 19]] : rel;
-        NSString *txt = [NSString stringWithFormat:@"%@:%ld · %ld%%", shortPath, (long)ln, (long)pct];
+        NSString *txt = [NSString stringWithFormat:L(@"候选 · %@:%ld", @"Hint · %@:%ld"), shortPath, (long)ln];
+        weakSelf.composeSourceBtn.toolTip = [NSString stringWithFormat:L(@"由文本搜索找到 %@:%ld，点击在访达中查看", @"Text match at %@:%ld. Reveal in Finder."), rel, (long)ln];
         weakSelf.composeSourceBtn.title = txt;
         CGFloat availW = MAX(136, (W - 20) - (cx + 4));
         CGFloat pw = MIN(availW, MAX(120, ceil([txt sizeWithAttributes:@{
@@ -4782,23 +5409,31 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         weakSelf.composeSourceBtn.frame = NSMakeRect(W - 20 - pw, pf.origin.y, pw, pf.size.height);
         weakSelf.composeSourceBtn.hidden = NO;
         [weakSelf.composeSourceBtn setNeedsDisplay:YES];
-      });
+      }];
     });
 
+    self.scanningSecrets = YES;
+    sBanner.hidden = NO;
+    sLbl.stringValue = L(@"正在检查敏感内容…", @"Checking for secrets…");
+    redactNow.hidden = dismissSec.hidden = YES;
     // Async on-device Vision scan for leaked API keys / tokens inside the crop
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSArray<NSValue *> *found = arDetectSecretRects(img);
-      if (!found.count)
-          return;
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (weakSelf.activeCanvas != weakCanvas || !weakSelf.secretBanner)
+      [NSRunLoop.mainRunLoop performInModes:@[NSModalPanelRunLoopMode, NSDefaultRunLoopMode] block:^{
+        if (!weakCanvas || weakSelf.activeCanvas != weakCanvas || !weakSelf.secretBanner)
             return;
-        weakSelf.pendingSecretRects = found;
-        weakSelf.secretLabel.stringValue = [NSString
-            stringWithFormat:L(@"⚠ 检测到 %lu 处疑似密钥", @"⚠ %lu secret(s) detected"),
-                             (unsigned long)found.count];
-        weakSelf.secretBanner.hidden = NO;
-      });
+        weakSelf.scanningSecrets = NO;
+        [weakSelf scheduleDraft];
+        dismissSec.hidden = NO;
+        if (!found.count) {
+            weakSelf.secretLabel.stringValue = found ? L(@"未检测到已知密钥", @"No known secrets found") : L(@"检查失败，请手动检查", @"Scan failed · Check manually");
+            weakSelf.secretBanner.hidden = found != nil;
+            return;
+        }
+        redactNow.hidden = NO;
+        weakSelf.detectedSecretRects=found;
+        [weakSelf refreshSecretCoverage];
+      }];
     });
 
     // Elevated input card
@@ -4818,7 +5453,8 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     field.lineBreakMode = NSLineBreakByWordWrapping;
     field.cell.wraps = YES;
     field.cell.scrollable = NO;
-    field.stringValue = info[@"text"] ?: @"";
+    field.stringValue = info[@"_prefill_text"] ?: info[@"text"] ?: @"";
+    [info removeObjectForKey:@"_prefill_text"];
     field.placeholderString =
         L(@"写下修改要求（⇧↩ 换行 · ⌘↩ 发送 · ⌥↩ 加入队列 · ⌘⇧C 复制图 · ⌘1-7 切工具）",
           @"Describe the change (⇧↩ newline · ⌘↩ send · ⌥↩ queue · ⌘⇧C copy image · ⌘1-7 tools)");
@@ -4855,15 +5491,28 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 
     ARActionButton *mdBtn =
         actionBtn(cmpFooter, L(@"仅复制 MD", @"Copy MD"), NSMakeRect(W - 356, 15, 102, 32), self,
-                  @selector(copyMarkdownComposer:), ARBtnSecondary, @"doc.on.doc");
+                  @selector(copyMarkdownComposer:), ARBtnSubtle, @"doc.on.doc");
     mdBtn.cornerRadius = 8.5;
     self.composeMdBtn = mdBtn;
     [self reflowComposeFooterForLinked:linked];
 
     ARActionButton *cancelBtn =
-        actionBtn(cmpFooter, L(@"取消", @"Cancel"), NSMakeRect(20, 15, 72, 32), self,
-                  @selector(cancelComposer:), ARBtnSubtle, nil);
+        actionBtn(cmpFooter, L(@"取消", @"Cancel"), NSMakeRect(16, 15, 64, 32), self,
+                  @selector(cancelComposer:), ARBtnGhost, nil);
     cancelBtn.cornerRadius = 8.5;
+    ARActionButton *preview = actionBtn(cmpFooter,L(@"预览", @"Review"), NSMakeRect(86,15,78,32), self,@selector(previewEvidence:),ARBtnSubtle,@"eye");
+    preview.cornerRadius = 8.5;
+    preview.toolTip = L(@"检查附加信息或私密复制", @"Review context or copy privately");
+    ARActionButton *pin = actionBtn(cmpFooter,@"",NSMakeRect(170,15,32,32),self,@selector(pinEvidence:),ARBtnSubtle,@"pin");
+    pin.cornerRadius = 8.5;
+    pin.toolTip = L(@"置顶参考截图", @"Pin reference");
+    pin.accessibilityLabel = pin.toolTip;
+    if (info[@"practice"]) {
+        recvSwitch.hidden = queueBtn.hidden = mdBtn.hidden = preview.hidden = YES;
+        sendBtn.title = L(@"完成练习", @"Finish");
+        sendBtn.symbolName=@"checkmark";
+        field.placeholderString=L(@"试着描述修改意见。练习不会发送或存入历史。", @"Try leaving a note. Practice will not send or save anything.");
+    }
 
     panel.initialFirstResponder = field;
     [self centerPanelOnActiveScreen:panel];
@@ -4872,69 +5521,66 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 
     while (YES) {
         NSModalResponse code = [NSApp runModalForWindow:panel];
-        if (code == NSAlertSecondButtonReturn) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(writeDraft) object:nil];
+        if (self.binding && code!=NSAlertSecondButtonReturn) {
+            valLabel.stringValue=L(@"正在核对接收者，请稍后再试",@"Checking receiver. Please wait.");
+            continue;
+        }
+        if (code == NSAlertSecondButtonReturn || info[@"practice"]) {
+            [self clearDraftFor:info];
             [panel orderOut:nil];
             self.activeCanvas = nil;
             self.activeField = nil;
             self.composeValLabel = nil;
+            self.composeActiveInfo=nil;
             return;
         }
         NSString *text = [field.stringValue
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!text.length || text.length > 4000) {
             valLabel.stringValue =
-                !text.length ? @"请填写修改意见后再发送或加入队列" : @"批注内容超过 4000 字上限";
+                !text.length ? L(@"请填写修改意见", @"Add a comment") : L(@"批注最多 4000 字", @"Limit: 4000 characters");
             NSBeep();
             [panel makeFirstResponder:field];
             continue;
         }
         [canvas commitInlineText];
-        BOOL hadMarkup = canvas.shapes.count > 0;
-        NSImage *finalImg = [canvas renderedImage] ?: img;
-        if (!finalImg) {
-            valLabel.stringValue = @"截图编码失败，请重新框选。";
-            NSBeep();
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.35];
+        while (self.scanningSecrets && deadline.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runMode:NSModalPanelRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+        if (![self readyToExport] || ![self reviewNoteForSecrets]) continue;
+        NSImage *finalImg = [canvas renderedImage];
+        NSSize origPx = NSZeroSize;
+        NSString *mode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
+        NSData *pngData = finalImg ? pngForAIImage(finalImg, mode, &origPx) : nil;
+        if (!pngData.length) {
+            valLabel.stringValue = L(@"截图编码失败，请重新框选。", @"Encoding failed. Select again.");
             continue;
         }
-        // Dismiss compose modal IMMEDIATELY (<1 ms!) and encode off the Main Thread for Send/Copy
+        [self prepareEvidence:info];
+        info[@"text"] = text;
+        info[@"png"] = (code==ARComposeCopyMarkdown) ? (id)[pngData base64EncodedStringWithOptions:0] : pngData;
+        if (origPx.width > 0 && origPx.height > 0)
+            info[@"orig_size"] = @[@((NSInteger)origPx.width), @((NSInteger)origPx.height)];
+        if (![self prepareBaseline:info mode:mode]) continue;
         [panel orderOut:nil];
         self.activeCanvas = nil;
         self.activeField = nil;
         self.composeValLabel = nil;
-
-        info[@"text"] = text;
+        self.composeActiveInfo=nil;
         if (code == NSAlertThirdButtonReturn) {
-            NSSize origPx = NSZeroSize;
-            NSString *vMode = self.tokenSavings[@"vision_mode"] ?: @"balanced";
-            NSData *pngData = pngForAIImage(finalImg, vMode, &origPx);
-            if (pngData.length) {
-                info[@"png"] = [pngData base64EncodedStringWithOptions:0];
-                if (origPx.width > 0 && origPx.height > 0)
-                    info[@"orig_size"] = @[ @((NSInteger)origPx.width), @((NSInteger)origPx.height) ];
-            }
-            if (hadMarkup) {
-                NSData *rawPng = pngForAIImage(img, vMode, NULL);
-                if (rawPng.length)
-                    info[@"raw_png"] = [rawPng base64EncodedStringWithOptions:0];
-            }
             [self.queue addObject:info];
-            [self saveQueueToDisk];
+            if ([self saveQueueToDisk]) [self clearDraftFor:info];
             [self updateBadgeTitle];
-            if (self.queueWindow.isVisible)
-                [self redrawQueueWindow];
+            if (self.queueWindow.isVisible) [self redrawQueueWindow];
             return;
         }
-        info[@"_pending_image"] = finalImg;
-        if (hadMarkup)
-            info[@"_pending_raw_image"] = img;
         if (code == ARComposeCopyMarkdown) {
             [self dispatchItems:@[ info ] forceCopy:YES];
             return;
         }
-        NSMutableArray *batch = [self.queue mutableCopy];
+        NSMutableArray *batch = [[self matchingQueue:NO] mutableCopy];
         [batch addObject:info];
-        [self.queue removeAllObjects];
-        [self saveQueueToDisk];
         [self.queueWindow orderOut:nil];
         [self dispatchItems:batch forceCopy:NO];
         return;
@@ -4942,11 +5588,13 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (void)manageQueue:(id)sender {
+    if (self.continuousAnnotating) [self stopContinuousAnnotation:nil];
+    if (self.recPrepActive) [self cancelRecordingPrep:nil];
     if (self.busy || self.sending || !self.queue.count)
         return;
     if (!self.queueWindow) {
         self.queueWindow = [[ARClientWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, 540, 340)
+            initWithContentRect:NSMakeRect(0, 0, 584, 340)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                 NSWindowStyleMaskFullSizeContentView
                         backing:NSBackingStoreBuffered
@@ -4966,7 +5614,11 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 - (void)redrawQueueWindow {
     if (!self.queueWindow)
         return;
-    CGFloat W = 540;
+    CGFloat W = 584;
+    CGFloat previousOffset=0;
+    for (NSView *view in self.queueWindow.contentView.subviews)
+        if ([view isKindOfClass:NSScrollView.class])
+            previousOffset=((NSScrollView *)view).contentView.bounds.origin.y;
     NSUInteger count = self.queue.count;
     CGFloat listAreaH = MIN(312, MAX(96, count * 74 + 6));
     CGFloat H = 84 + listAreaH + 64;
@@ -4984,12 +5636,15 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
         [NSString stringWithFormat:L(@"待发队列 (%lu)", @"Queue (%lu)"), (unsigned long)count],
         NSMakeRect(58, 32, 220, 22), 16, YES);
     qTitle.font = [NSFont systemFontOfSize:16 weight:NSFontWeightBold];
-    caption(root, L(@"合并后作为同一批次发给 AI", @"Sent together as one batch"),
-            NSMakeRect(58, 53, 240, 15), 11.5, NO);
+    NSArray *nextBatch = [self matchingQueue:YES];
+    BOOL retry = ((NSDictionary *)nextBatch.firstObject)[@"request_id"] != nil;
+    caption(root, retry ? L(@"先核对上次提交，新批注单独发送", @"Retry first, new notes stay queued")
+                        : L(@"仅发送当前对话的批注", @"Only notes for this conversation"),
+            NSMakeRect(58, 53, 245, 15), 11.5, NO);
 
     BOOL linked = self.target.length > 0;
     NSString *agentTag =
-        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : @"T3"]
+        linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : L(@"已连接", @"Connected")]
                : L(@"手动复制", @"Copy MD");
     NSFont *qbf = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     CGFloat bw = MIN(200, MAX(84, ceil([agentTag sizeWithAttributes:@{NSFontAttributeName : qbf}].width) + 34));
@@ -4998,6 +5653,7 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
                   @selector(showComposeReceiverMenu:), linked ? ARBtnTint : ARBtnSubtle,
                   @"chevron.down");
     qSwitch.cornerRadius = 12;
+    qSwitch.enabled=!self.sending && !self.binding && !getenv("AR_MANUAL_ONLY");
     qSwitch.font = qbf;
     qSwitch.symbolTrailing = YES;
     qSwitch.symbolPointSize = 9.5;
@@ -5007,46 +5663,92 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     NSView *doc = list.documentView;
     CGFloat rowW = W - 40;
     NSInteger n = 0;
+    NSString *curDest = [self currentDestination];
     for (NSDictionary *entry in self.queue) {
+        BOOL matchesCur = [(entry[@"target"] ?: @"") isEqual:curDest];
         ARCardView *card = cardBox(doc, NSMakeRect(0, n * 74, rowW, 66));
         card.cornerRadius = 10;
+        if (!matchesCur)
+            card.alphaValue = 0.72;
 
         NSImage *thumb = nil;
         if (entry[@"png"]) {
-            NSData *raw = [[NSData alloc] initWithBase64EncodedString:entry[@"png"] options:0];
+            NSData *raw = [entry[@"png"] isKindOfClass:NSData.class] ? entry[@"png"] :
+                [[NSData alloc] initWithBase64EncodedString:entry[@"png"] options:0];
             if (raw)
                 thumb = [[NSImage alloc] initWithData:raw];
         }
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 11, 64, 44)];
-        iv.image = thumb ?: [NSImage imageWithSystemSymbolName:@"video.fill" accessibilityDescription:nil];
-        iv.imageScaling = thumb ? NSImageScaleProportionallyUpOrDown : NSImageScaleProportionallyDown;
-        iv.wantsLayer = YES;
-        iv.layer.cornerRadius = 7;
-        iv.layer.backgroundColor = arStageBg().CGColor;
-        iv.layer.borderWidth = 0.8;
-        iv.layer.borderColor = arCardBorder().CGColor;
-        iv.layer.masksToBounds = YES;
-        [card addSubview:iv];
+        ARDynamicBox *preview=[[ARDynamicBox alloc] initWithFrame:NSMakeRect(10,11,64,44)];
+        preview.cornerRadius=7;
+        preview.bgColor=arStageBg();
+        preview.borderWidth=1.0;
+        preview.borderColor=arCardBorder();
+        preview.wantsLayer=YES;
+        preview.layer.cornerRadius=7;
+        preview.layer.masksToBounds=YES;
+        NSImageView *iv=[[NSImageView alloc] initWithFrame:NSInsetRect(preview.bounds,1,1)];
+        iv.wantsLayer=YES;
+        iv.layer.cornerRadius=6;
+        iv.layer.masksToBounds=YES;
+        BOOL picture=thumb || entry[@"stored_image"];
+        iv.image=thumb ?: [NSImage imageWithSystemSymbolName:entry[@"media_missing"] ? @"exclamationmark.triangle" :
+            picture ? @"photo" : @"video.fill" accessibilityDescription:nil];
+        iv.imageScaling=picture ? NSImageScaleProportionallyUpOrDown : NSImageScaleProportionallyDown;
+        if (entry[@"stored_image"] && !entry[@"media_missing"]) {
+            __weak NSImageView *weakView=iv;
+            arLoadThumbAsync(arQueueImagePath(entry,NO),150,^(NSImage *image){ weakView.image=image; });
+        }
+        [preview addSubview:iv];
+        [card addSubview:preview];
 
         NSString *txt = entry[@"text"];
         if (!txt.length)
             txt = entry[@"video_path"] ? L(@"选区录屏（无附加文字）", @"Screen recording")
                                        : L(@"桌面批注", @"Desktop annotation");
-        caption(card, txt, NSMakeRect(84, 12, rowW - 134, 19), 13, YES);
+        CGFloat titleMaxW = matchesCur ? (rowW - 170) : (rowW - 246);
+        caption(card, txt, NSMakeRect(84, 12, titleMaxW, 19), 13, YES);
+        if (!matchesCur) {
+            pillBadge(card, L(@"非当前对话", @"Other chat"), NSMakeRect(rowW - 154, 12, 72, 18),
+                      NSColor.secondaryLabelColor, arSubtleSurface());
+        }
         NSString *ctx = entry[@"element_label"] ?: entry[@"url"] ?: entry[@"application"]
                             ?: L(@"桌面选区", @"Screen region");
-        caption(card, ctx, NSMakeRect(84, 35, rowW - 134, 16), 11.5, NO);
+        NSString *receiver = [entry[@"receiver_label"] length] ? entry[@"receiver_label"] : L(@"手动复制", @"Copy MD");
+        NSString *status=entry[@"request_id"] ? self.queueReceipts[entry[@"request_id"]][@"delivery"] : nil;
+        NSDictionary *labels=@{@"local":L(@"可重新复制",@"Ready to copy"),
+               @"launched":L(@"终端已启动",@"Terminal opened"),@"uncertain":L(@"请核对会话",@"Check delivery"),
+               @"blocked":L(@"未发出",@"Blocked"),@"sending":L(@"正在投递",@"Sending"),
+               @"reassigned":L(@"已重新分派",@"Reassigned"),@"changed":L(@"内容已变化",@"Changed")};
+        NSString *state=status && labels[status] ? [labels[status] stringByAppendingString:@" · "] :
+            entry[@"media_missing"] ? L(@"附件缺失 · ", @"Missing file · ") :
+            entry[@"request_id"] ? L(@"待确认 · ", @"Unconfirmed · ") : @"";
+        ctx = [NSString stringWithFormat:@"%@%@ · %@", state, receiver, ctx];
+        caption(card, ctx, NSMakeRect(84, 35, rowW - 170, 16), 11.5, NO);
 
+        ARActionButton *edit=actionBtn(card,@"",NSMakeRect(rowW-72,19,28,28),self,
+            @selector(editQueuedNote:),ARBtnGhost,entry[@"request_id"] ? @"eye" : @"pencil");
+        edit.tag=n;
+        edit.cornerRadius=7;
+        edit.symbolPointSize=12.5;
+        edit.enabled=!self.sending;
+        edit.toolTip=entry[@"request_id"] ? L(@"查看待确认批次",@"Review unconfirmed batch") :
+            L(@"查看、编辑或移到当前会话",@"Review, edit or move to the current conversation");
+        edit.accessibilityLabel=edit.toolTip;
         ARActionButton *del =
             actionBtn(card, @"", NSMakeRect(rowW - 38, 19, 28, 28), self,
                       @selector(removeQueueItem:), ARBtnGhost, @"trash");
         del.tag = n;
         del.cornerRadius = 7;
-        del.toolTip = L(@"移除此条", @"Remove item");
+        del.symbolPointSize = 12.5;
+        del.enabled = !self.sending;
+        del.toolTip = entry[@"request_id"] ? L(@"移除待确认的整批批注", @"Remove unconfirmed batch") : L(@"移除此条", @"Remove item");
+        del.accessibilityLabel=del.toolTip;
         n++;
     }
     doc.frame = NSMakeRect(0, 0, W - 40, MAX(listAreaH, n * 74));
 
+    [list.contentView scrollToPoint:NSMakePoint(0,MIN(previousOffset,MAX(0,NSHeight(doc.bounds)-listAreaH)))];
+    [list reflectScrolledClipView:list.contentView];
     ARDynamicBox *foot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
     foot.flippedCoords = YES;
     foot.bgColor = arCardBg();
@@ -5054,38 +5756,72 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
     hairline(foot, 0, 0, W);
 
     actionBtn(foot, L(@"清空全部", @"Clear All"), NSMakeRect(20, 14, 96, 30), self,
-              @selector(clearQueueAll:), ARBtnDanger, @"trash");
+              @selector(clearQueueAll:), ARBtnDanger, @"trash").enabled = !self.sending;
+    if (self.queueEditBefore && self.queueEdited && !self.queueEdited[@"request_id"] &&
+        [self.queue indexOfObjectIdenticalTo:self.queueEdited]!=NSNotFound) {
+        actionBtn(foot,L(@"撤销修改",@"Undo edit"),NSMakeRect(126,14,118,30),self,
+            @selector(undoQueueEdit:),ARBtnSecondary,@"arrow.uturn.backward").enabled=!self.sending;
+    }
+    ARActionButton *previewBatch=actionBtn(foot,L(@"预览",@"Review"),NSMakeRect(W-297,14,96,30),
+        self,@selector(previewQueuedEvidence:),ARBtnSecondary,@"eye");
+    previewBatch.enabled=!self.sending && !self.binding && !retry && nextBatch.count && !self.queueReadOnly;
+    previewBatch.toolTip=L(@"核对此次发送的所有附件和附加信息",@"Review all attachments and context for this delivery");
     ARActionButton *sendAll =
         actionBtn(foot,
-                  [NSString stringWithFormat:L(@"发送全部 (%lu)", @"Send All (%lu)"),
-                                             (unsigned long)count],
-                  NSMakeRect(W - 150, 14, 130, 30), self, @selector(sendQueueFromSheet:),
+                  [NSString stringWithFormat:retry ? L(@"核对回执 (%lu)", @"Check (%lu)") :
+                              linked ? L(@"发送本对话 (%lu)", @"Send here (%lu)") : L(@"复制批注 (%lu)", @"Copy (%lu)"),
+                                             (unsigned long)nextBatch.count],
+                  NSMakeRect(W - 190, 14, 170, 30), self, @selector(sendQueueFromSheet:),
                   ARBtnPrimary, @"paperplane.fill");
     sendAll.cornerRadius = 8.5;
     sendAll.keyEquivalent = @"\r";
-    sendAll.enabled = count > 0;
+    sendAll.keyEquivalentModifierMask=NSEventModifierFlagCommand;
+    sendAll.enabled = !self.sending && !self.binding && nextBatch.count > 0;
 }
 
+- (BOOL)discardQueueEntries:(NSArray *)entries {
+    // Commit the smaller index before deleting its referenced files. If a
+    // write fails, keep exactly the same batch available for retry on disk.
+    NSMutableArray *old = [self.queue mutableCopy];
+    for (NSMutableDictionary *entry in entries) [self.queue removeObjectIdenticalTo:entry];
+    if (![self saveQueueToDisk]) {
+        self.queue = old;
+        return NO;
+    }
+    for (NSDictionary *entry in entries) {
+        if (entry==self.queueEdited) { self.queueEdited=nil; self.queueEditBefore=nil; }
+        [self removeOwnedRecording:entry];
+    }
+    return YES;
+}
+- (BOOL)confirmRemovingEntries:(NSArray *)entries {
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:L(@"从队列移除 %lu 条批注？", @"Remove %lu queued notes?"), (unsigned long)entries.count];
+    a.informativeText = L(@"本地队列中的附件也会删除。待确认的批次须整体移除，已发出的内容无法撤回。", @"Queued attachments will be deleted. An unconfirmed batch stays together. Sent messages cannot be recalled.");
+    [a addButtonWithTitle:L(@"取消", @"Cancel")];
+    [a addButtonWithTitle:L(@"移除", @"Remove")];
+    return [a runModal] == NSAlertSecondButtonReturn;
+}
 - (void)removeQueueItem:(NSButton *)btn {
-    if (btn.tag < 0 || btn.tag >= (NSInteger)self.queue.count)
-        return;
+    if (self.sending || btn.tag < 0 || btn.tag >= (NSInteger)self.queue.count) return;
     NSDictionary *entry = self.queue[btn.tag];
-    if ([entry[@"video_path"] length])
-        [NSFileManager.defaultManager removeItemAtPath:entry[@"video_path"] error:nil];
-    [self.queue removeObjectAtIndex:btn.tag];
-    [self saveQueueToDisk];
+    NSMutableArray *entries = [NSMutableArray arrayWithObject:entry];
+    if (entry[@"request_id"]) {
+        for (NSDictionary *other in self.queue)
+            if (other != entry && [entry[@"request_id"] isEqual:other[@"request_id"]])
+                [entries addObject:other];
+    }
+    if ((entry[@"request_id"] || entry[@"owned_recording"]) && ![self confirmRemovingEntries:entries]) return;
+    if (![self discardQueueEntries:entries]) return;
     [self updateBadgeTitle];
     [self syncFloatingDock];
-    if (!self.queue.count)
-        [self.queueWindow orderOut:nil];
-    else
-        [self redrawQueueWindow];
+    if (!self.queue.count) [self.queueWindow orderOut:nil];
+    else [self redrawQueueWindow];
 }
-
 - (void)clearQueueAll:(id)sender {
-    [self cleanupQueueVideos];
-    [self.queue removeAllObjects];
-    [self saveQueueToDisk];
+    if (self.sending || !self.queue.count) return;
+    NSArray *entries = [self.queue copy];
+    if (![self confirmRemovingEntries:entries] || ![self discardQueueEntries:entries]) return;
     [self updateBadgeTitle];
     [self syncFloatingDock];
     [self.queueWindow orderOut:nil];
@@ -5097,53 +5833,32 @@ static NSArray<NSDictionary *> *mergeAXWithVisualChain(NSArray<NSDictionary *> *
 }
 
 - (NSDictionary *)bridge:(NSDictionary *)info {
-    NSData *reqData = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
-    int64_t timeoutSec =
-        ([info[@"client"] isEqual:@"apply_update"] || [info[@"client"] isEqual:@"setup_signing"])
-            ? 180
-            : (info[@"client"] || info[@"prewarm"] ? 15 : 48);
+    if (getenv("AR_MANUAL_ONLY")) {
+        NSString *operation=info[@"client"];
+        if ([@[@"bind",@"bind_recent",@"resend_history",@"sessions",@"locate"] containsObject:operation ?: @""])
+            return @{@"error":L(@"本次启动仅支持手动复制",@"Running in copy-only mode")};
+        NSMutableDictionary *copy=[info mutableCopy];
+        copy[@"manual_only"]=@YES;
+        if (!operation || [operation isEqual:@"reject_verify"] || [operation isEqual:@"catalog"]) copy[@"target"]=@"";
+        info=copy;
+    }
+    NSData *reqData = [NSJSONSerialization isValidJSONObject:info] ? [NSJSONSerialization dataWithJSONObject:info options:0 error:nil] : nil;
+    NSString *op = info[@"client"] ?: @"";
+    BOOL maintenance = [@[@"apply_update", @"setup_signing", @"install_extras"] containsObject:op];
+    int64_t timeoutSec = maintenance ? 570 : [op isEqual:@"prepare_recording"] ? 125 : (info[@"client"] || info[@"prewarm"] ? 15 : 120);
 
-    // Fast path: reuse warm local uvicorn server over HTTP Keep-Alive (~1.5 ms vs ~240 ms cold Python)
-    if (reqData && self.rpcSession) {
-        NSString *portEnv = NSProcessInfo.processInfo.environment[@"AGENTREVIEW_PORT"];
-        NSInteger port = portEnv.integerValue;
-        if (port <= 0 || port > 65535)
-            port = 7823;
-        NSURL *rpcURL = [NSURL
-            URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld/api/client/rpc",
-                                                     (long)port]];
-        NSMutableURLRequest *req =
-            [NSMutableURLRequest requestWithURL:rpcURL
-                                    cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                timeoutInterval:(NSTimeInterval)timeoutSec];
-        req.HTTPMethod = @"POST";
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [req setValue:@"1" forHTTPHeaderField:@"X-Review"];
-        req.HTTPBody = reqData;
-
-        __block NSData *httpData = nil;
-        __block NSInteger statusCode = 0;
-        dispatch_semaphore_t httpSem = dispatch_semaphore_create(0);
-        NSURLSessionDataTask *httpTask = [self.rpcSession
-            dataTaskWithRequest:req
-              completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                if (!err && [resp isKindOfClass:NSHTTPURLResponse.class]) {
-                    statusCode = ((NSHTTPURLResponse *)resp).statusCode;
-                    if (statusCode == 200)
-                        httpData = data;
-                }
-                dispatch_semaphore_signal(httpSem);
-              }];
-        [httpTask resume];
-        if (dispatch_semaphore_wait(
-                httpSem, dispatch_time(DISPATCH_TIME_NOW, (timeoutSec + 2) * NSEC_PER_SEC)) == 0 &&
-            statusCode == 200 && httpData.length) {
-            id parsed = [NSJSONSerialization JSONObjectWithData:httpData options:0 error:nil];
-            if ([parsed isKindOfClass:NSDictionary.class])
-                return parsed;
-        } else {
-            [httpTask cancel];
-        }
+    if (!reqData)
+        return @{@"error":@"批注内容格式有误，请检查后重试"};
+    if (!maintenance && !info[@"bootstrap"]) {
+        BOOL sent = NO;
+        NSDictionary *reply = arLocalRPC(reqData, timeoutSec, &sent);
+        if (reply)
+            return reply;
+        if ([op isEqual:@"browser_sessions"] || [op isEqual:@"revoke_browser"])
+            return @{@"error":L(@"未能连接到本机服务，请重启应用后再试。",@"Service unavailable. Restart the app and try again.")};
+        // Only a recorded request ID can safely recover a lost send response.
+        if (sent && !info[@"request_id"])
+            return @{@"error":@"连接中断，操作可能已完成。请刷新历史记录后确认。"};
     }
     if (info[@"prewarm"])
         return nil;

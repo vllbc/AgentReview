@@ -254,8 +254,11 @@ def test_desktop_send_locator_compact_feedback_and_verify_loop(monkeypatch, tmp_
         assert "视觉验收未通过" in rej_s["comments"][0]["text"]
         assert "圆角还是不够明显" in rej_s["comments"][0]["text"]
 
-    # 4) Accept verification marks review approved
-    acc = client.request({"client": "accept_verify", "id": rid})
+    # A stale dialog must never approve a superseded round.
+    import pytest
+    with pytest.raises(ValueError,match="打回"):
+        client.request({"client":"accept_verify","id":rid})
+    acc = client.request({"client": "accept_verify", "id": rej["id"]})
     assert acc["ok"] is True
     assert acc["status"] == "approved"
     assert verify.pending_verification() is None
@@ -310,10 +313,11 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
 
     monkeypatch.delenv("AGENTREVIEW_NO_LIVE_TERMINAL", raising=False)
     monkeypatch.setattr(terminal_bridge, "TUI_SUBMIT_DELAY_SEC", 0.0)
+    host = "tmux"
     monkeypatch.setattr(
         terminal_bridge,
         "_running_agent_ttys",
-        lambda agent, p, session_id=None: [{"pid": 4242, "tty": "/dev/ttys009", "cwd": str(proj)}]
+        lambda agent, p, session_id=None: [{"pid": 4242, "started": 10203, "host":host, "tty": "/dev/ttys009", "cwd": str(proj)}]
         if agent in ("claude", "codex") and terminal_bridge._same_project(str(proj), p)
         else [],
     )
@@ -339,6 +343,7 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     assert any("Enter" in c for c, _ in sent)
 
     # 2) Ghostty 1.3+/1.4+ (native AppleScript input text + send key "enter")
+    host = "Ghostty"
     sent.clear()
     monkeypatch.setattr(terminal_bridge.shutil, "which", lambda _: None)
     monkeypatch.setattr(terminal_bridge.sys, "platform", "darwin")
@@ -352,6 +357,7 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     assert any('send key "enter"' in " ".join(c) and "fix padding" in c for c, _ in sent)
 
     # 3) WezTerm (bracketed paste via stdin + discrete CR --no-paste)
+    host = "WezTerm"
     sent.clear()
     monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda _: False)
     monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/wezterm" if n == "wezterm" else None)
@@ -370,6 +376,7 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     assert any(st == "\r" and "--no-paste" in c for c, st in sent)
 
     # 4) Kitty (two-stage send-text + discrete CR)
+    host = "Kitty"
     sent.clear()
     monkeypatch.setattr(terminal_bridge.shutil, "which", lambda n: "/usr/bin/kitty" if n == "kitty" else None)
     monkeypatch.setattr(
@@ -387,6 +394,7 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     assert any("\r" in c for c, _ in sent)
 
     # 5) iTerm2 (write text without newline + discrete CR)
+    host = "iTerm2"
     sent.clear()
     monkeypatch.setattr(terminal_bridge.shutil, "which", lambda _: None)
     monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "iTerm2")
@@ -399,6 +407,7 @@ def test_terminal_bridge_all_six_mainstream_terminals(monkeypatch, tmp_path):
     assert any("without newline" in " ".join(c) and "fix alignment" in c for c, _ in sent)
 
     # 6) Terminal.app (two-stage do script in tab)
+    host = "Terminal"
     sent.clear()
     monkeypatch.setattr(terminal_bridge, "_is_macos_app_running", lambda app: app == "Terminal")
     assert terminal_bridge.deliver_live_terminal("codex", str(proj), "fix border") == "terminal"
@@ -519,14 +528,88 @@ def test_round1_regressions_locate_verify_terminal_and_resend(monkeypatch, tmp_p
         argv = agents.build_cli_argv(cfg, "fix", {"session_id": "live-tty:/dev/ttys005", "turns": 0})
         assert not any("live-tty:" in a for a in argv)
 
-    # 4) resend_history resets accepted comments back to submitted
-    verify.accept_verification(sent_res["id"])
+    # 4) Reopening finished work for another receiver preserves the original approval.
+    verify.accept_verification(rej["id"])
     monkeypatch.setattr(agents, "deliver_with_reason", lambda tid, s, b: ("sent", None))
     rs = client.request(
-        {"client": "resend_history", "id": sent_res["id"], "target": "t3-thread-123"}
+        {"client": "resend_history", "id": rej["id"], "target": "t3-thread-123"}
     )
     assert rs["ok"] is True
     with server.db() as con:
-        st = server.get(con, sent_res["id"])
+        previous=server.get(con,rej["id"])
+        assert previous["status"]=="transferred"
+        assert all(c["status"]=="accepted" for c in previous["comments"])
+        st=server.get(con,rs["id"])
+        assert rs["id"]!=rej["id"]
         assert st["status"] == "submitted"
         assert all(c["status"] == "submitted" for c in st["comments"])
+
+
+def test_optional_extras_missing_guidance(monkeypatch):
+    """Core desktop stays usable without [docs]/[web] extras, while PDF/HTML/web give clear hints."""
+    import builtins
+
+    import pytest
+
+    from agentreview import live, render
+
+    real_import = builtins.__import__
+
+    def block_optional(name, *args, **kwargs):
+        if name in ("pypdfium2", "playwright", "playwright.sync_api"):
+            raise ImportError(f"blocked {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_optional)
+
+    with pytest.raises(ValueError, match=r"agentreview install-extras docs"):
+        render.render_document("sample.pdf", b"%PDF-1.4")
+
+    with pytest.raises(ValueError, match=r"agentreview install-extras web"):
+        render.render_document("page.html", b"<html><body>hi</body></html>")
+
+    with pytest.raises(ValueError, match=r"agentreview install-extras web"):
+        live.run("http://127.0.0.1:3000")
+
+
+def test_install_extras_preserves_existing_extras_and_rpc(monkeypatch):
+    """Installing one optional extra must union with already-installed extras in uv sync."""
+    import importlib.util
+
+    from agentreview import client
+    from agentreview import install as installer
+
+    seen_cmds: list[list[str]] = []
+    installed_mods: set[str] = {"pypdfium2", "pptx"}
+
+    orig_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name, *args, **kwargs):
+        if name in ("pypdfium2", "pptx", "playwright", "pytest"):
+            return object() if name in installed_mods else None
+        return orig_find_spec(name, *args, **kwargs)
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        installed_mods.add("playwright")
+        return _FakeProc()
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda: "/usr/local/bin/uv")
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    # docs is already installed -> fast no-op
+    res_docs = installer.install_extras("docs")
+    assert res_docs["ok"] is True and res_docs["already_installed"] is True
+    assert not seen_cmds
+
+    # Installing web via RPC must union both --extra docs and --extra web so docs is never removed
+    res_web = client.request({"client": "install_extras", "extra": "web"})
+    assert res_web["ok"] is True and res_web["extras"]["docs"] is True and res_web["extras"]["web"] is True
+    assert len(seen_cmds) == 1
+    assert "--extra" in seen_cmds[0] and "docs" in seen_cmds[0] and "web" in seen_cmds[0]

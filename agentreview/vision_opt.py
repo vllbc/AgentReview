@@ -123,11 +123,13 @@ def optimize_image_for_ai(
         if max_side and max(cur_w, cur_h) > max_side:
             rgb = im.convert("RGB")
             ratio = max_side / float(max(cur_w, cur_h))
-            # Align to 28px grid when large enough so Claude never wastes partial patches
-            raw_w = max(28, round(cur_w * ratio))
-            raw_h = max(28, round(cur_h * ratio))
-            new_w = max(28, (raw_w // 28) * 28) if raw_w >= 84 else raw_w
-            new_h = max(28, (raw_h // 28) * 28) if raw_h >= 84 else raw_h
+            # Align to the patch grid only if it will not distort a narrow crop.
+            # Keep this in sync with pngForAIImage in Desktop.m.
+            def dimension(edge):
+                scaled=max(1,math.floor(edge*ratio+0.5))
+                rounded=scaled//28*28
+                return rounded if rounded>=scaled*.98 else scaled
+            new_w,new_h=dimension(cur_w),dimension(cur_h)
             rgb = rgb.resize((new_w, new_h), Image.Resampling.BICUBIC)
             out = io.BytesIO()
             rgb.save(out, "PNG", optimize=False, compress_level=1)
@@ -236,6 +238,9 @@ def token_savings_stats() -> dict:
     return {
         "vision_mode": mode,
         "tokens_saved_total": total,
+        "estimated_visual_savings": format_tokens(
+            int(stats.get("vision_saved") or 0) + int(stats.get("keyframe_saved") or 0)
+        ),
         "tokens_saved_formatted": format_tokens(total),
         "vision_saved": int(stats.get("vision_saved") or 0),
         "locator_saved": int(stats.get("locator_saved") or 0),

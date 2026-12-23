@@ -9,7 +9,6 @@ import tempfile
 import threading
 from pathlib import Path
 
-import pypdfium2 as pdfium
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 from . import structure
@@ -128,7 +127,9 @@ def _render_html(data: bytes) -> tuple[list[Image.Image], dict[int, list[dict]]]
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        raise ValueError("渲染 HTML 需要安装 Playwright") from exc
+        raise ValueError(
+            "渲染 HTML 需要安装可选扩展，请运行 agentreview install-extras web"
+        ) from exc
 
     html_text = data.decode("utf-8", errors="replace")
     with sync_playwright() as p:
@@ -191,6 +192,12 @@ def render_document(
         return _render_html(data)
 
     if ext == ".pdf":
+        try:
+            import pypdfium2 as pdfium
+        except ImportError as exc:
+            raise ValueError(
+                "渲染 PDF / Office 文档需要安装可选扩展，请运行 agentreview install-extras docs"
+            ) from exc
         images: list[Image.Image] = []
         structs: dict[int, list[dict]] = {}
         with PDF_LOCK:

@@ -1,14 +1,47 @@
 """Interactive Mac smoke test. Uses only synthetic events, a test image and a fake T3."""
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import httpx
+
+
+def native_flags():
+    return [
+        "clang",
+        "-O2",
+        "-fobjc-arc",
+        "-Wno-deprecated-declarations",
+        "-framework",
+        "Cocoa",
+        "-framework",
+        "Security",
+        "-framework",
+        "Carbon",
+        "-framework",
+        "AVFoundation",
+        "-framework",
+        "AVKit",
+        "-framework",
+        "CoreMedia",
+        "-framework",
+        "Vision",
+        "-framework",
+        "ServiceManagement",
+        "-framework",
+        "QuartzCore",
+        "-framework",
+        "ImageIO",
+        "-weak_framework",
+        "ScreenCaptureKit",
+    ]
 
 
 def run(folder):
@@ -27,35 +60,21 @@ fi
     env = {
         **os.environ,
         "AR_PYTHON": sys.executable,
+        "CFFIXED_USER_HOME": str(folder),
+        "AGENTREVIEW_CONFIG_HOME": str(folder / "config"),
         "T3CODE_THREAD_ID": "test",
         "AGENTREVIEW_HOME": str(folder),
         "AGENTREVIEW_T3": str(fake),
         "AGENTREVIEW_PORT": port,
     }
+    if ffmpeg := shutil.which("ffmpeg"):
+        clip = folder / (str(uuid.uuid4())+".mov")
+        subprocess.run([ffmpeg,"-v","error","-y","-f","lavfi","-i",
+                        "testsrc=duration=2:size=640x200:rate=10","-c:v","libx264",
+                        "-pix_fmt","yuv420p",str(clip)],check=True,timeout=10)
+        env["AR_TEST_CLIP"]=str(clip)
     native = folder / "test"
-    flags = [
-        "clang",
-        "-fobjc-arc",
-        "-Wno-deprecated-declarations",
-        "-framework",
-        "Cocoa",
-        "-framework",
-        "Carbon",
-        "-framework",
-        "AVFoundation",
-        "-framework",
-        "CoreMedia",
-        "-framework",
-        "Vision",
-        "-framework",
-        "ServiceManagement",
-        "-framework",
-        "QuartzCore",
-        "-framework",
-        "ImageIO",
-        "-weak_framework",
-        "ScreenCaptureKit",
-    ]
+    flags=native_flags()
     for source in ("client_native", "desktop_native"):
         subprocess.run([*flags, f"tests/{source}.m", "-o", native], check=True)
         if source == "client_native":
@@ -75,14 +94,19 @@ fi
                     time.sleep(0.05)
             else:
                 raise RuntimeError("No test server")
-            subprocess.run([native], env=env, check=True, timeout=12)
+            subprocess.run([native], env=env, check=True, timeout=22)
             messages = (folder / "messages").read_text().splitlines()
-            assert len(messages) == 1
-            rid = messages[0].split("桌面批注 ")[1].split("，")[0]
-            c = client.get(f"/api/reviews/{rid}/feedback").json()["comments"][0]
-            assert c["text"] == "shorten the title" and client.get(
-                c["crop"]
-            ).content.startswith(b"\x89PNG")
+            assert len(messages) == 2
+            previous,rid=[m.split("桌面批注 ")[1].split("，")[0] for m in messages]
+            assert previous!=rid
+            # An unrelated process listening on the public web port must never get native data.
+            assert client.get(f"/api/reviews/{rid}/feedback").status_code == 403
+            from agentreview import access
+            os.environ["AGENTREVIEW_HOME"] = str(folder)
+            with access.client(int(port)) as reader:
+                assert reader.get(f"/api/reviews/{previous}/feedback").json()["comments"][0]["text"]=="recover receipt"
+                c = reader.get(f"/api/reviews/{rid}/feedback").json()["comments"][0]
+                assert c["text"] == "shorten the title" and reader.get(c["crop"]).content.startswith(b"\x89PNG")
             print("Native overlay, cancel, dialog, IPC, T3 handoff and PNG OK")
     finally:
         server.terminate()

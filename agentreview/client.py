@@ -1,26 +1,30 @@
 """Private request handlers for the macOS settings window."""
 
+import hashlib
 import json
 import os
 import shutil
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 
 from . import (
     agents,
+    artifacts,
     desktop,
     discovery,
     inbox,
     locate,
     messages,
+    privacy,
+    providers,
     server,
     updater,
     verify,
     vision_opt,
+    work,
 )
 from . import install as installer
 
@@ -41,6 +45,7 @@ def invalidate_caches(*, signing: bool = False, storage: bool = False, sessions:
             _SIGNING_CACHE = None
         if storage:
             _STORAGE_CACHE.clear()
+            _HISTORY_CACHE.clear()
         if sessions:
             _SESSIONS_CACHE.clear()
             _SCAN_CACHE = None
@@ -71,43 +76,71 @@ def _cached_storage_stats() -> dict:
     return val
 
 
-def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
-    if name == "t3":
-        rows = discovery.t3_sessions(folder, history=True)
-    elif name == "agy":
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_t3 = pool.submit(discovery.t3_sessions, folder, history=True)
-            f_agy = pool.submit(discovery.recent, name, folder, include_meta=True)
-            hosted = [
-                r
-                for r in f_t3.result()
-                if r["provider"].lower().startswith("antigravity")
-            ]
-            rows = hosted + f_agy.result()
-    else:
-        rows = discovery.recent(name, folder, include_meta=True)
-    tid = os.getenv("T3CODE_THREAD_ID")
-    if name == "t3" and tid and not folder:
-        current = next((r for r in rows if r["id"] == tid), None)
-        first = current or {
-            "id": tid,
-            "title": "启动 AgentReview 的 T3 对话",
-            "project": "",
-        }
-        rows = [first, *(r for r in rows if r["id"] != tid)]
+def _cached_or_fetch_t3(folder: str | None) -> list[dict]:
+    """Reuse fresh T3 sessions cache; 0ms no-op when optional T3 host is absent."""
+    if not providers.t3_available():
+        return []
+    t3_key = (str(agents.home()), "t3", folder or "")
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _SESSIONS_CACHE.get(t3_key)
+    if hit and (now - hit[0]) < _FRESH_TTL:
+        return hit[1]
+    rows = discovery.t3_sessions(folder, history=True)
+    with _CACHE_LOCK:
+        _SESSIONS_CACHE[t3_key] = (time.monotonic(), rows)
     return rows
 
 
+def _fetch_sessions_raw(name: str, folder: str | None) -> list[dict]:
+    prefixes = providers.hosted_provider_prefixes(name)
+    if name == "t3":
+        rows = discovery.t3_sessions(folder, history=True) if providers.t3_available() else []
+    elif prefixes and providers.t3_available():
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_t3 = pool.submit(_cached_or_fetch_t3, folder)
+            f_local = pool.submit(discovery.recent, name, folder, include_meta=True)
+            hosted = [
+                r
+                for r in f_t3.result()
+                if str(r.get("provider") or "").lower().startswith(prefixes)
+            ]
+            local_rows = f_local.result()
+            seen = {r.get("id") for r in hosted if r.get("id")}
+            rows = [*hosted, *(r for r in local_rows if r.get("id") not in seen)]
+        if len(rows) > 1 and any(r.get("updated_at") for r in rows):
+            rows.sort(key=lambda r: float(r.get("updated_at") or 0), reverse=True)
+    else:
+        rows = discovery.recent(name, folder, include_meta=True)
+    tid = os.getenv("T3CODE_THREAD_ID")
+    if name == "t3" and tid and not folder and providers.t3_available():
+        current = next((r for r in rows if r["id"] == tid), None)
+        first = current or {
+            "id": tid,
+            "title": "启动 AgentReview 的当前对话",
+            "project": "",
+            "source": "t3",
+            "surface": "gui_t3",
+        }
+        rows = [first, *(r for r in rows if r["id"] != tid)]
+    return [providers.enrich_session_row(r, name) for r in rows]
+
+
 def _merge_live_sessions(name: str, folder: str | None, rows: list[dict]) -> list[dict]:
-    """Always overlay ~0.7ms live running TUI sessions so newly opened/closed tabs reflect instantly."""
-    if name in ("t3", "agy", "manual") or name.startswith("online:"):
+    """Always overlay ~0.7ms live running TUI sessions & OpenCode GUI HTTP sessions."""
+    if not providers.capabilities_for(name).get("supports_live_tui") or name.startswith("online:"):
         return rows
     from . import terminal_bridge
 
     live_rows = terminal_bridge.list_live_sessions(name, folder)
-    if not live_rows:
+    extra_live: list[dict] = []
+    if name == "opencode":
+        extra_live = discovery.opencode_live_http_sessions(folder)
+    combined_live = [providers.enrich_session_row(r, name) for r in (*live_rows, *extra_live)]
+    if not combined_live:
         return rows
-    return [*live_rows, *rows]
+    seen_ids = {r.get("id") for r in combined_live if r.get("id")}
+    return [*combined_live, *(r for r in rows if r.get("id") not in seen_ids)]
 
 
 def _sessions_swr(name: str, folder: str | None, *, force: bool = False) -> list[dict]:
@@ -149,9 +182,13 @@ def _refresh_sessions_bg(key: tuple[str, str, str], name: str, folder: str | Non
 
 
 def prewarm_async() -> None:
-    """Warm slow session sources in background right after app startup so clicks are instant."""
+    """Warm only actually-installed session sources in background right after startup."""
     home_key = str(agents.home())
-    for name in ("t3", "codex", "claude", "agy"):
+    installed_map = agents.available()
+    warm_list = [k for k in ("claude", "codex", "opencode", "agy") if installed_map.get(k)]
+    if providers.t3_available():
+        warm_list.insert(0, "t3")
+    for name in warm_list:
         key = (home_key, name, "")
         with _CACHE_LOCK:
             hit = _SESSIONS_CACHE.get(key)
@@ -160,10 +197,12 @@ def prewarm_async() -> None:
         _refresh_sessions_bg(key, name, None)
 
 
-def catalog(target, *, force: bool = False):
+def catalog(target, *, force: bool = False, manual_only: bool = False):
+    if manual_only:
+        target=None
     rows = []
     now = time.time()
-    for item in inbox.available():
+    for item in (inbox.available() if not manual_only else ()):
         ttl = max(0, int(float(item.get("until", 0)) - now))
         rows.append(
             {
@@ -176,8 +215,8 @@ def catalog(target, *, force: bool = False):
     copies = []
     global _SCAN_CACHE
     now = time.monotonic()
-    scanned = None
-    if not force:
+    scanned = [] if manual_only else None
+    if not force and not manual_only:
         with _CACHE_LOCK:
             if _SCAN_CACHE and (now - _SCAN_CACHE[0]) < 30.0:
                 scanned = _SCAN_CACHE[1]
@@ -192,23 +231,23 @@ def catalog(target, *, force: bool = False):
             row = {k: item[k] for k in ("id", "name", "mode")}
             if item.get("app"):
                 row["app"] = item["app"]
+            row.update(providers.capabilities_for(row["id"]))
             rows.append(row)
     rows.append(
         {
             "id": "manual",
             "name": "手动复制",
             "mode": "、".join(copies) or "任意本机 Agent",
+            **providers.capabilities_for("manual"),
         }
     )
-    active = "manual"
+    active = agents.target_agent(target)
     sid = project = ""
     if agents.is_cli(target):
         cfg = json.loads(target)
         sid = cfg.get("session_id", "")
         project = cfg.get("project", "")
-        active = "online:" + sid if cfg["agent"] == "inbox" else cfg["agent"]
     elif target:
-        active = "t3"
         sid = target
         project = resolve_active_project() or ""
     return {
@@ -219,6 +258,7 @@ def catalog(target, *, force: bool = False):
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "version": updater.current_version(),
         "integrations": installer.integration_status(),
+        "extras": installer.extras_status(),
         "signing_stable": _cached_signing_stable(),
         "storage": _cached_storage_stats(),
         "token_savings": vision_opt.token_savings_stats(),
@@ -268,16 +308,30 @@ def resolve_active_project(
     return None
 
 
+def project_for_target(target,explicit=None,*,document=None):
+    """Never resolve a previously queued recipient from another active session."""
+    if agents.is_cli(target):
+        cfg=json.loads(target)
+        root=locate.project_root(cfg.get("project"))
+        return str(root) if root else None
+    if target:
+        cfg=agents.settings()
+        if cfg.get("agent") not in ("auto","t3") or (cfg.get("session_id") or os.environ.get("T3CODE_THREAD_ID"))!=target:
+            return None
+    # An explicit local folder is also used by the CLI for project-scoped retention.
+    return resolve_active_project(explicit, document=document) if not explicit else explicit
+
+
 def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> str:
     """Return an on-disk PNG path for a comment, lazily extracting from SQLite images if needed."""
-    if existing_path and Path(existing_path).is_file():
+    if artifacts.trusted_file(rid,existing_path,"crops"):
         return existing_path
     v = int(comment.get("version") or 1)
     p = int(comment.get("page") or 1)
     cid = str(comment.get("id") or f"{v}-{p}")
     safe_cid = "".join(ch for ch in cid if ch.isalnum() or ch in "-_")[:32] or f"{v}-{p}"
-    out = agents.home() / "artifacts" / rid / "crops" / f"history-v{v}-p{p}-{safe_cid}.png"
-    if out.is_file():
+    out = artifacts.folder(rid,"crops") / f"history-v{v}-p{p}-{safe_cid}.png"
+    if artifacts.trusted_file(rid,out,"crops"):
         return str(out)
     row = con.execute(
         "SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, v, p)
@@ -309,7 +363,7 @@ def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> 
                 im.crop((left, top, right, bottom)).save(buf, format="PNG")
                 raw_bytes = buf.getvalue()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(raw_bytes)
+    artifacts.write(out,raw_bytes)
     return str(out)
 
 
@@ -331,36 +385,50 @@ def _db_signature() -> tuple:
 
 def _history_files_present(result: dict) -> bool:
     for item in result.get("items") or ():
+        rid=item["id"]
+        if item.get("lease") and item["lease"]["expires"]<=work._now():
+            return False
+        if item.get("delivery")=="sending":
+            return False
         tp = item.get("thumb_path")
-        if tp and not Path(tp).is_file():
+        if tp and not any(artifacts.trusted_file(rid,tp,d) for d in ("crops","recordings")):
             return False
         for ent in item.get("entries") or ():
             cp = ent.get("crop_path")
-            if cp and not Path(cp).is_file():
+            if cp and not artifacts.trusted_file(rid,cp,"crops"):
+                return False
+            if any(not artifacts.trusted_file(rid,p,"recordings") for p in ent.get("keyframe_paths",())):
                 return False
             vp = ent.get("video_path")
-            if vp and not Path(vp).is_file():
+            if vp and not artifacts.trusted_file(rid,vp,"recordings"):
                 return False
     return True
 
 
-def history(limit: int = 30):
+def history(limit: int = 30, *, review_id=None):
     from .server import db, page_elements
 
     cache_key = (str(agents.home()), int(limit))
-    sig = _db_signature()
+    retention_days=server.retention_config()["days"]
+    sig = (_db_signature(),retention_days)
     with _CACHE_LOCK:
-        cached = _HISTORY_CACHE.get(cache_key)
+        cached = _HISTORY_CACHE.get(cache_key) if review_id is None else None
         if cached and cached[0] == sig and _history_files_present(cached[1]):
             return cached[1]
 
     items = []
     with db() as con:
-        rows = con.execute(
-            "SELECT data FROM reviews ORDER BY rowid DESC LIMIT ?", (int(limit),)
-        ).fetchall()
+        if review_id is not None:
+            rows=con.execute("SELECT data FROM reviews WHERE id=?",(review_id,)).fetchall()
+        else:
+            rows=con.execute("SELECT data FROM reviews ORDER BY rowid DESC LIMIT ?",(int(limit),)).fetchall()
         for (raw,) in rows:
             s = json.loads(raw)
+            if s.get("lease") and not work.current(s):
+                s=work.expire(s["id"])
+                raw=json.dumps(s)
+            if s.get("delivery")=="sending" and time.time()-s.get("sending_at",0)>90:
+                s["delivery"]="uncertain"
             rid = s["id"]
             comments = s.get("comments") or []
             recs = s.get("recordings") or []
@@ -370,7 +438,7 @@ def history(limit: int = 30):
                 first_text = comments[0].get("text", "")
             elif recs:
                 first_text = recs[0].get("note", "")
-            batch = s.get("batch") or s.get("completed") or ""
+            batch = s.get("batch") or s.get("completed") or s.get("receipt") or ""
             if not batch:
                 continue
             kind = (
@@ -390,13 +458,21 @@ def history(limit: int = 30):
             md = ""
             detail_entries: list[dict] = []
             first_screen_rect = None
+            first_cid = None
             if kind == "desktop" and batch:
                 entries = []
                 for idx_c, c in enumerate(comments):
                     elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
                     el = elems[0] if elems else {}
-                    if idx_c == 0 and isinstance(el.get("screen_rect"), list) and len(el["screen_rect"]) == 4:
-                        first_screen_rect = el["screen_rect"]
+                    if (
+                        not first_cid
+                        and c["status"] != "accepted"
+                        and not c.get("follow_up")
+                        and isinstance(el.get("screen_rect"), list)
+                        and len(el["screen_rect"]) == 4
+                    ):
+                        first_screen_rect = verify.anchor_info(el,c)["screen_rect"]
+                        first_cid = c["id"]
                     crop_p = _materialize_crop(con, rid, c, el.get("crop_path") or "")
                     entries.append(
                         {
@@ -431,8 +507,16 @@ def history(limit: int = 30):
                     detail_entries.append(
                         {
                             "type": "comment",
+                            "comment_id": c["id"],
+                            "status": c["status"],
+                            "screen_rect": [],
+                            **verify.anchor_info(el,c),
+                            "follow_up": c.get("follow_up", ""),
+                            "progress": c.get("progress", ""),
+                            "reply": c.get("reply", ""),
                             "text": c.get("text", ""),
                             "context": " · ".join(ctx_parts),
+                            "source_label":messages.source_label(el),
                             "crop_path": crop_p,
                             "ocr_text": (el.get("ocr_text") or "")[:240],
                             "created": float(c.get("created") or 0),
@@ -440,9 +524,9 @@ def history(limit: int = 30):
                     )
                 for r in recs:
                     vp = r.get("path") or ""
-                    if vp and not Path(vp).is_file():
+                    if vp and not artifacts.trusted_file(rid,vp,"recordings"):
                         vp = ""
-                    kfs = [k for k in (r.get("keyframe_paths") or []) if Path(k).is_file()]
+                    kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid,k,"recordings")]
                     entries.append(
                         {
                             "text": r.get("note", ""),
@@ -453,6 +537,10 @@ def history(limit: int = 30):
                     detail_entries.append(
                         {
                             "type": "recording",
+                            "comment_id": r["id"],
+                            "status": r["status"],
+                            "progress": r.get("progress", ""),
+                            "reply": r.get("reply", ""),
                             "text": r.get("note", ""),
                             "duration_ms": int(r.get("duration_ms") or 0),
                             "video_path": vp,
@@ -462,13 +550,56 @@ def history(limit: int = 30):
                     )
                 md = messages.desktop_markdown(rid, batch, entries)
             else:
+                web_entries=[]
+                dock_entries=[]
                 for c in comments:
-                    crop_p = _materialize_crop(con, rid, c)
+                    cap = c.get("desktop_capture") if isinstance(c.get("desktop_capture"), dict) else None
+                    crop_p = _materialize_crop(con, rid, c, cap.get("crop_path") if cap else "")
+                    element = cap or {}
+                    if cap:
+                        if (
+                            not first_cid
+                            and c["status"] != "accepted"
+                            and not c.get("follow_up")
+                            and isinstance(cap.get("screen_rect"), list)
+                            and len(cap["screen_rect"]) == 4
+                        ):
+                            first_screen_rect = verify.anchor_info(cap, c)["screen_rect"]
+                            first_cid = c["id"]
+                        dock_entries.append({**cap, "text": c.get("text", ""), "crop_path": crop_p or None})
+                        dm = cap.get("document_match") if isinstance(cap.get("document_match"), dict) else None
+                        ctx_text = (
+                            dm.get("reason")
+                            if dm and dm.get("reason")
+                            else (cap.get("deliverable_url") or cap.get("deliverable_name") or f"v{s.get('version', 1)}")
+                        )
+                        detail_entries.append(
+                            {
+                                "type": "comment",
+                                "comment_id": c["id"],
+                                "status": c["status"],
+                                "screen_rect": [],
+                                **verify.anchor_info(cap, c),
+                                "follow_up": c.get("follow_up", ""),
+                                "text": c.get("text", ""),
+                                "context": ctx_text,
+                                "source_label": (dm.get("match_label") or "") if dm else messages.source_label(cap),
+                                "crop_path": crop_p,
+                                "ocr_text": (cap.get("ocr_text") or "")[:240],
+                                "created": float(c.get("created") or 0),
+                            }
+                        )
+                        continue
+                    if kind=="web":
+                        elements=page_elements(con,rid,c.get("version",1),c.get("page",1))
+                        element=elements[0] if elements else {}
+                        web_entries.append({**element,"text":c.get("text",""),"crop_path":crop_p})
                     detail_entries.append(
                         {
                             "type": "comment",
                             "text": c.get("text", ""),
-                            "context": f"Page {c.get('page', 1)}",
+                            "context": element.get("url") or f"Page {c.get('page', 1)}",
+                            "source_label":messages.source_label(element) if kind=="web" else "",
                             "crop_path": crop_p,
                             "ocr_text": "",
                             "created": float(c.get("created") or 0),
@@ -476,9 +607,11 @@ def history(limit: int = 30):
                     )
                 for r in recs:
                     vp = r.get("path") or ""
-                    if vp and not Path(vp).is_file():
+                    if vp and not artifacts.trusted_file(rid,vp,"recordings"):
                         vp = ""
-                    kfs = [k for k in (r.get("keyframe_paths") or []) if Path(k).is_file()]
+                    kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid,k,"recordings")]
+                    if dock_entries:
+                        dock_entries.append({"text": r.get("note", ""), "video_file_path": vp or None, "keyframe_paths": kfs})
                     detail_entries.append(
                         {
                             "type": "recording",
@@ -489,6 +622,20 @@ def history(limit: int = 30):
                             "created": float(r.get("created") or 0),
                         }
                     )
+                if dock_entries:
+                    md = messages.desktop_markdown(
+                        rid,
+                        batch,
+                        dock_entries,
+                        deliverable_kind="web" if kind == "web" else "file",
+                        version=s.get("version", 1),
+                    )
+                elif kind=="web":
+                    safe_recs=[{"note":entry["text"],"path":entry["video_path"],"keyframe_paths":entry["keyframe_paths"]} for entry in detail_entries if entry["type"]=="recording"]
+                    md=messages.web_markdown(rid,batch,web_entries,safe_recs)
+            for entry,record in zip(detail_entries, comments + recs):
+                entry.update(comment_id=record["id"],progress=record.get("progress",""),reply=record.get("reply",""),
+                             status=record.get("status",""),thread=record.get("thread",[]))
             thumb_path = ""
             for de in detail_entries:
                 if de["type"] == "comment" and de.get("crop_path"):
@@ -497,13 +644,26 @@ def history(limit: int = 30):
                 if de["type"] == "recording" and de.get("keyframe_paths"):
                     thumb_path = de["keyframe_paths"][0]
                     break
+            row=con.execute("SELECT thread FROM bindings WHERE id=?",(rid,)).fetchone()
+            target=(row[0] if row else None) or ""
+            receiver=s.get("agent") or "手动复制"
+            with suppress(ValueError,TypeError,KeyError):
+                if target:
+                    receiver=agents.desktop_label(target)
             items.append(
                 {
                     "id": rid,
+                    "receiver_hash":hashlib.sha256(target.encode()).hexdigest(),
+                    "receiver_label":privacy.clean(receiver),
                     "name": s.get("name", "未命名"),
                     "kind": kind,
+                    "batch":s.get("batch",""),
+                    "lease":work.current(s) or {},
+                    "tracked":bool(s.get("tracked_batch")),
+                    "activity":s.get("activity",[])[-50:],
                     "status": s.get("status", "draft"),
-                    "delivery": s.get("delivery") or ("local" if not s.get("linked") else ""),
+                    "delivery": s.get("delivery")
+                    or ("local" if not s.get("linked") else ""),
                     "delivery_error": s.get("delivery_error") or "",
                     "completed": bool(s.get("completed")),
                     "agent": s.get("agent") or "手动复制",
@@ -513,24 +673,48 @@ def history(limit: int = 30):
                     "thumb_path": thumb_path,
                     "entries": detail_entries,
                     "verification": s.get("verification"),
+                    "project":s.get("project") or "",
+                    "retention":server.retention_state(s,retention_days),
+                    "revision":server.row_revision(raw),
+                    "comment_id": first_cid or "",
+                    "remaining": len(verify._waiting(s)),
                     "can_verify": bool(first_screen_rect),
                     "screen_rect": first_screen_rect,
                     "created": max(times) if times else 0,
                     "preview": " ".join(first_text.split())[:100],
-                    "message": msg,
-                    "markdown": md or msg,
+                    "message": "" if s.get("status") in ("transferred","returned") else msg,
+                    "markdown": "" if s.get("status") in ("transferred","returned") else (md or msg),
                 }
             )
     result = {"items": items}
     with _CACHE_LOCK:
-        _HISTORY_CACHE[cache_key] = (_db_signature(), result)
+        if review_id is None:
+            _HISTORY_CACHE[cache_key] = (sig, result)
     return result
 
 
 def request(data):
     op = data["client"]
+    if op in ("browser_sessions","revoke_browser"):
+        from . import browser_sessions
+        if op=="browser_sessions":
+            return browser_sessions.listing()
+        return browser_sessions.revoke(data.get("id"),all_tabs=data.get("all") is True, ids=data.get("ids"))
+    if op=="bind_recent":
+        cfg=agents.restore_receiver(data.get("target"),data.get("folder"))
+        target=agents.resolve(cfg=cfg)
+        return {"target":target or "","label":agents.desktop_label(target),
+                "session":cfg.get("session_id",""),"agent":cfg["agent"],"folder":cfg.get("project","")}
+    if op=="preview_evidence":
+        from .evidence import preview
+        return preview(data)
+    if op=="receipts":
+        return desktop.receipts(data["batches"])
+    if op=="prepare_recording":
+        from .media import prepare
+        return prepare(data["entry"])
     if op == "catalog":
-        return catalog(data.get("target"), force=bool(data.get("force")))
+        return catalog(data.get("target"), force=bool(data.get("force")),manual_only=bool(data.get("manual_only")))
     if op == "history":
         return history(int(data.get("limit") or 30))
     if op == "check_update":
@@ -549,80 +733,42 @@ def request(data):
         if t not in ("claude", "codex", "cursor", "gemini", "windsurf", "opencode", "skill"):
             raise ValueError(f"不支持的解绑目标: {t}")
         return installer.disconnect(target=t)
+    if op == "install_extras":
+        ext = str(data.get("extra") or "")
+        return installer.install_extras(ext)
     if op == "delete_history":
         rid = str(data.get("id") or "")
-        res = server.delete_review(rid)
+        res = server.delete_review(rid,revision=data.get("revision"))
         invalidate_caches(storage=True)
         return res
+    if op == "release_work":
+        return work.handback(data.get("id"),data.get("batch"),None,by_user=True,claim_id=data.get("claim_id") or None)
     if op == "resend_history":
-        rid = str(data.get("id") or "")
-        tid = data.get("target") or None
-        if not tid:
-            raise ValueError("当前未绑定接收者，请先选择目标 Agent 会话")
-        if agents.is_cli(tid):
-            cfg = json.loads(tid)
-            if cfg.get("agent") != "inbox":
-                agents.validate(cfg)
-        with server.db(True) as con:
-            s = server.get(con, rid)
-            comments = s.get("comments") or []
-            recs = s.get("recordings") or []
-            if not comments and not recs:
-                raise ValueError("该历史记录没有可重发的批注内容")
-            batch = s.get("batch") or s.get("completed") or uuid.uuid4().hex
-            for c in comments:
-                c["status"] = "submitted"
-            for r in recs:
-                r["status"] = "submitted"
-            s["status"] = "submitted"
-            s["pending_verify"] = False
-            s["linked"] = True
-            s["agent"] = agents.label(tid)
-            s["batch"] = batch
-            s["delivery"] = "sending"
-            s["sending_at"] = time.time()
-            s.pop("delivery_error", None)
-            server.save(con, s)
-            con.execute(
-                "INSERT OR REPLACE INTO bindings VALUES(?,?,?,?)",
-                (rid, tid, s.get("version", 1), ""),
-            )
-            snapshot_s = dict(s)
-        delivery, err = agents.deliver_with_reason(tid, snapshot_s, batch)
-        with server.db(True) as con:
-            s = server.get(con, rid)
-            if s.get("batch") == batch:
-                s.pop("sending_at", None)
-                s["delivery"] = delivery
-                if err:
-                    s["delivery_error"] = err
-                else:
-                    s.pop("delivery_error", None)
-                server.save(con, s)
-        out = {
-            "ok": delivery in ("sent", "launched"),
-            "delivery": delivery,
-            "agent": agents.label(tid),
-        }
-        if err:
-            out["delivery_error"] = err
-        return out
+        from .handoff import resend
+        result=resend(data.get("id"),data.get("target"),data.get("revision"))
+        invalidate_caches(storage=True)
+        return result
     if op == "setup_signing":
         res = desktop.setup_local_signing()
         invalidate_caches(signing=True)
         return res
-    if op == "set_retention":
-        res = server.set_retention_days(int(data.get("days", 30)))
-        invalidate_caches(storage=True)
-        return res
-    if op == "prune_history":
-        res = server.prune_expired(clear_all=bool(data.get("clear_all")), vacuum=True)
-        invalidate_caches(storage=True)
+    if op in ("set_retention","prune_history"):
+        confirm={"dry_run":bool(data.get("dry_run")),"snapshot":data.get("snapshot")}
+        if op=="set_retention":
+            res=server.set_retention_days(int(data.get("days",30)),**confirm)
+        else:
+            res=server.prune_expired(clear_all=bool(data.get("clear_all")),
+                project=data.get("project") or None,**confirm)
+        if not confirm["dry_run"]:
+            invalidate_caches(storage=True)
+            pending=data.get("pending_id")
+            if pending:
+                with server.db() as con:
+                    if not con.execute("SELECT 1 FROM reviews WHERE id=?",(pending,)).fetchone():
+                        res["removed_pending"]=pending
         return res
     if op == "locate":
-        proj = resolve_active_project(
-            data.get("project"), document=data.get("document")
-        )
+        proj=project_for_target(data.get("target") or None,data.get("project"),document=data.get("document"))
         cands = locate.locate_source(
             proj,
             url=data.get("url"),
@@ -631,26 +777,58 @@ def request(data):
             document=data.get("document"),
             limit=3,
         )
-        return {"candidates": cands, "project": proj or ""}
+        return {"candidates": privacy.clean(cands), "project": proj or ""}
     if op == "set_vision_mode":
         return vision_opt.set_vision_mode(str(data.get("mode") or "balanced"))
     if op == "pending_verify":
-        return {"pending": verify.pending_verification()}
-    if op == "verify_capture":
+        return {"pending": verify.pending_verification(review_id=data.get("review_id") or None)}
+    if op == "active_review":
+        from . import deliverable
+
+        return {"active": deliverable.get_active_review()}
+    if op == "exit_review":
+        from . import deliverable
+
+        return deliverable.clear_active_review(data.get("id") or None)
+    if op == "reopen_review":
+        from . import deliverable
+
+        return deliverable.reopen_active_review(data.get("id") or None)
+    if op == "open_review_web":
+        from . import access, deliverable
+
+        state = deliverable.get_active_review()
+        rid = str(data.get("id") or (state or {}).get("review_id") or "").strip()
+        if not rid:
+            raise ValueError("当前没有正在审阅的交付物")
+        port = int(os.getenv("AGENTREVIEW_PORT", "7823"))
+        pair_url = f"http://127.0.0.1:{port}/#{rid}&pair={access.issue_pairing(rid)}"
+        res = deliverable.open_deliverable(pair_url, kind="web", viewer="native")
+        return {"ok": True, "id": rid, "url": f"http://127.0.0.1:{port}/#{rid}", **res}
+    if op in ("verify_capture","verify_ignore"):
         import base64
 
         rid = str(data.get("id") or "")
-        raw_png = base64.b64decode(str(data.get("png") or ""), validate=True)
-        res = verify.verify_desktop_capture(rid, raw_png)
+        raw_png = None if op=="verify_ignore" else base64.b64decode(str(data.get("png") or ""), validate=True)
+        res = verify.verify_desktop_capture(rid, raw_png, data.get("comment_id"),
+                expected=data.get("report_id"),ignore_regions=data.get("ignore_regions"),anchor=data.get("anchor"))
         invalidate_caches(storage=True)
         return res
+    if op == "answer_question":
+        rid = str(data.get("id") or "")
+        return work.answer(rid,data.get("comment_id"),data.get("answer"),data.get("expected"))
     if op == "accept_verify":
-        return verify.accept_verification(str(data.get("id") or ""))
+        res = verify.accept_verification(
+            str(data.get("id") or ""), data.get("comment_id"),expected=data.get("report_id")
+        )
+        invalidate_caches(storage=True)
+        return res
     if op == "reject_verify":
         res = verify.reject_verification(
             str(data.get("id") or ""),
             str(data.get("reason") or ""),
             data.get("target") or None,
+            data.get("comment_id"),expected=data.get("report_id")
         )
         invalidate_caches(storage=True)
         return res
@@ -687,7 +865,15 @@ def request(data):
                         break
         cfg = agents.configure(name, project=t3_proj, session_id=sid)
     elif name in agents.CLIENTS and folder and Path(folder).is_absolute():
-        cfg = agents.configure(name, folder, session_id=sid, reset=not sid)
+        cfg = agents.configure(
+            name,
+            folder,
+            session_id=sid,
+            reset=not sid,
+            surface=data.get("surface") or None,
+            surface_label=data.get("surface_label") or None,
+            server_url=data.get("server_url") or None,
+        )
     else:
         raise ValueError("请选择会话或项目目录")
     target = agents.resolve(cfg=cfg)

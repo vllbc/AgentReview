@@ -5,8 +5,30 @@
   const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5];
   const BASE_STAGE_WIDTH = 820;
   const POLL_INTERVAL_MS = 2000;
+  // A non-secret routing identifier, scoped by origin and tab. The HttpOnly
+  // cookie for this path stays in the browser and is never read by JS.
+  const viewKey = 'agentreview.view';
+  const selectorPattern = /^[a-f0-9]{32}$/;
+  let channel = '';
+  let checkingSession = false;
+  let sessionTimer = null;
+  let disconnected = false;
+
+  function tabEndpoint(url) {
+    if (!selectorPattern.test(channel) || !url.startsWith('/api/')) throw new Error('请重新连接 AgentReview。');
+    return '/api/view/' + channel + url.slice(4);
+  }
+
+  function rememberChannel(value) {
+    channel = value || '';
+    try {
+      if (value) sessionStorage.setItem(viewKey, value);
+      else sessionStorage.removeItem(viewKey);
+    } catch { /* Storage disabled. Access lasts only for the open page. */ }
+  }
 
   const store = {
+    scope: null,
     reviews: [],
     allReviews: [],
     agentData: null,
@@ -185,7 +207,7 @@
   }
 
   function pageImageUrl(reviewId, version, page) {
-    return `/api/reviews/${encodeURIComponent(reviewId)}/pages/${version}/${page}`;
+    return tabEndpoint(`/api/reviews/${encodeURIComponent(reviewId)}/pages/${version}/${page}`);
   }
 
   function pageElementsUrl(reviewId, version, page) {
@@ -325,11 +347,15 @@
     if (isWrite) headers.set('X-Review', '1');
     if (options.json !== undefined) headers.set('Content-Type', 'application/json');
 
-    const res = await fetch(url, {
+    const res = await fetch(tabEndpoint(url), {
       method,
       headers,
       body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
     });
+    if (res.status === 403) {
+      void checkSession();
+      throw new Error('当前连接已过期或超出授权范围，请用 agentreview browser 重新打开。');
+    }
     if (!res.ok) throw new Error(await extractErrorDetail(res));
     return res.json();
   }
@@ -397,7 +423,7 @@
       getActiveComments(s).some((c) => c.status === 'submitted') ||
       getActiveRecordings(s).some((r) => r.status === 'submitted')
     );
-    const shouldPoll = Boolean(s && (s.linked || hasSubmitted || store.awaitingRevision));
+    const shouldPoll = Boolean(s && s.status !== 'transferred' && (s.linked || hasSubmitted || store.awaitingRevision));
     if (!shouldPoll) {
       stopPolling();
       return;
@@ -410,12 +436,14 @@
         stopPolling();
         return;
       }
-      if (store.pollInFlight || store.busy || store.draftBox || store.recording || document.hidden) return;
+      if (store.pollInFlight || store.busy || store.draftBox || store.recording || document.hidden ||
+          document.activeElement?.closest('.answer-form')) return;
       const current = store.state;
       store.pollInFlight = true;
       try {
         const fresh = await apiRequest(`/api/reviews/${encodeURIComponent(targetId)}`);
-        if (store.state !== current || store.busy || store.draftBox || store.recording) return;
+        if (store.state !== current || store.busy || store.draftBox || store.recording ||
+            document.activeElement?.closest('.answer-form')) return;
         const nextSig = JSON.stringify(fresh);
         if (nextSig !== store.lastStateSignature) {
           const updatedVersion = fresh.version > current.version;
@@ -485,12 +513,19 @@
   }
 
   async function loadAgentConfig() {
+    if (store.scope) {
+      el.agentPillBtn.hidden = true;
+      el.hubAgentConfigBtn.hidden = true;
+      el.webLaunchForm.hidden = true;
+      return;
+    }
     try {
       const data = await apiRequest('/api/agent');
       store.agentData = data;
       renderAgentSummary();
     } catch {
-      // keep fallback label if server is older
+      el.agentPillBtn.hidden = true;
+      el.hubAgentConfigBtn.hidden = true;
     }
   }
 
@@ -544,7 +579,7 @@
     } else {
       el.hubAgentSub.textContent = agent === 'manual'
         ? '每次提交生成简短指令，可粘贴到任意 AI 对话'
-        : '优先回传当前 T3 会话，或点击右侧绑定本机 Claude Code / Codex / Gemini';
+        : '优先识别当前活跃对话，或点击右侧绑定本机 Claude Code / Codex / OpenCode / Gemini';
       el.hubSessionBadge.hidden = true;
       el.hubNewSessionBtn.hidden = true;
     }
@@ -571,14 +606,21 @@
     const options = [
       { id: 'claude', name: 'Claude Code', desc: '同一项目自动用 --resume 延续对话', cli: true },
       { id: 'codex', name: 'Codex CLI', desc: '选择指定会话后排队续发', cli: true },
+      { id: 'opencode', name: 'OpenCode', desc: '本地 HTTP/终端直投原对话', cli: true },
       { id: 'gemini', name: 'Gemini CLI', desc: '指定会话 ID 后续接', cli: true },
       { id: 'pi', name: 'Pi', desc: '按会话 ID 续接', cli: true },
       { id: 'agy', name: 'Antigravity CLI', desc: '指定对话 ID 续接，否则开启新对话', cli: true },
-      { id: 'auto', name: '自动适配', desc: 'T3 会话内自动回传，其他环境复制指令', cli: false },
+      { id: 'auto', name: '自动适配', desc: '自动识别当前活跃对话，其他环境生成复制指令', cli: false },
       { id: 'manual', name: '手动复制', desc: '不唤起终端，生成安全指令手动粘贴', cli: false },
     ];
     if (data.has_t3) {
-      options.splice(3, 0, { id: 't3', name: 'T3 Code', desc: '固定回传启动时的 T3 原对话', cli: false });
+      const autoIdx = options.findIndex((o) => o.id === 'auto');
+      options.splice(autoIdx >= 0 ? autoIdx : options.length, 0, {
+        id: 't3',
+        name: 'T3 Code',
+        desc: '固定回传启动时的 T3 原对话',
+        cli: false,
+      });
     }
 
     el.agentOptionsGrid.innerHTML = '';
@@ -747,6 +789,7 @@
   }
 
   async function loadReviewById(id) {
+    if (store.scope) id = store.scope;
     if (!id) {
       stopPolling();
       store.state = null;
@@ -838,7 +881,7 @@
 
   async function handleSubmitBatch() {
     const s = store.state;
-    if (s?.managed && s.status === 'submitted') {
+    if (s?.managed && !s.linked && s.status === 'submitted') {
       const prompt = `用 AgentReview 读取审阅 ${s.id} 的反馈，确认版本 ${s.version} 和批次 ${s.batch} 仍有效，仅处理 submitted 项，另存修改后的副本并带 batch 回传到原页面。`;
       try {
         await navigator.clipboard.writeText(prompt);
@@ -900,7 +943,7 @@
   /* ---------------- Recording Tool (Canvas + Live Pointer, Laser & Optional Voice) ---------------- */
 
   function startRecording() {
-    if (!store.state || store.recording) return;
+    if (!store.state || store.state.status === 'transferred' || store.recording) return;
     if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) {
       showError('当前浏览器不支持录制功能');
       return;
@@ -1365,8 +1408,17 @@
     }
 
     el.app.dataset.reviewStatus = state.status || 'draft';
-    el.reviewSwitcherWrap.hidden = false;
-    el.reviewActions.hidden = false;
+    el.reviewSwitcherWrap.hidden = Boolean(store.scope);
+    const transferred = state.status === 'transferred';
+    el.reviewActions.hidden = transferred;
+    el.recordBtn.disabled = transferred;
+    if (transferred) {
+      el.reviewStatusBadge.hidden = false;
+      el.reviewStatusBadge.dataset.status = 'readonly';
+      el.reviewStatusBadge.textContent = '已转交 · 此页只读';
+      el.submitBatchBtn.hidden = true;
+      return;
+    }
 
     const activeComments = getActiveComments(state);
     const activeRecordings = getActiveRecordings(state);
@@ -1382,7 +1434,11 @@
       el.reviewStatusBadge.hidden = false;
     } else if (state.status === 'submitted' && openCount === 0) {
       el.reviewStatusBadge.dataset.status = 'submitted';
-      el.reviewStatusBadge.textContent = state.delivery === 'launched' ? '请查看终端' : state.linked ? 'AI 修改中' : '等待 AI 更新';
+      const pending = activeComments.concat(activeRecordings);
+      el.reviewStatusBadge.textContent = pending.some((c) => c.progress === 'question') ? '等你回复'
+        : state.lease?.worker ? state.lease.worker + ' 已领取'
+        : state.tracked_batch ? '等待重新领取'
+        : state.delivery === 'launched' ? '请查看终端' : state.linked ? '已发出' : '等待 AI 更新';
       el.reviewStatusBadge.hidden = false;
     } else {
       el.reviewStatusBadge.hidden = true;
@@ -1402,7 +1458,7 @@
         ? `提交意见 (${openCount})`
         : '等待 AI 更新';
     }
-    if (state.managed && state.status === 'submitted') {
+    if (state.managed && !state.linked && state.status === 'submitted') {
       el.reviewStatusBadge.textContent = '已提交';
       el.submitBatchLabel.textContent = '复制给 AI';
       el.submitBatchBtn.disabled = false;
@@ -1571,6 +1627,73 @@
     }
   }
 
+  // Draft replies stay in memory, keyed by question. A refresh or a new
+  // question cannot silently attach an earlier answer to the wrong item.
+  const replyDrafts = new Map();
+  const progressLabels = {
+    received: '已收到', working: '处理中', ready: '已处理', failed: '需要跟进', question: '等你回复',
+  };
+  function appendDiscussion(card, item, state) {
+    const messages = item.thread || [];
+    if (messages.length) {
+      const discussion = document.createElement('details');
+      discussion.className = 'comment-thread';
+      discussion.open = item.progress === 'question';
+      const summary = document.createElement('summary');
+      summary.textContent = '讨论 (' + messages.length + ')';
+      discussion.append(summary);
+      for (const row of messages) {
+        const message = document.createElement('p');
+        const actor = document.createElement('strong');
+        actor.textContent = (row.actor || 'Agent') + '  ';
+        message.append(actor, document.createTextNode(row.message || ''));
+        discussion.append(message);
+      }
+      discussion.addEventListener('click', (e) => e.stopPropagation());
+      card.append(discussion);
+    }
+    if (item.progress !== 'question' || item.status !== 'submitted') return;
+    const expected = messages.at(-1)?.seq || 0;
+    const draftKey = [state.id, item.id, expected].join('/');
+    const form = document.createElement('form');
+    form.className = 'answer-form';
+    const field = document.createElement('textarea');
+    field.placeholder = '在这条反馈下回复…';
+    field.setAttribute('aria-label', '回复处理者的问题');
+    field.value = replyDrafts.get(draftKey) || '';
+    field.maxLength = 2000;
+    field.rows = 2;
+    field.addEventListener('input', () => {
+      if (!field.value) replyDrafts.delete(draftKey);
+      else replyDrafts.set(draftKey, field.value);
+    });
+    const save = document.createElement('button');
+    save.type = 'submit';
+    save.className = 'btn btn-primary btn-xs';
+    save.textContent = '保存回复';
+    form.append(field, save);
+    form.addEventListener('click', (e) => e.stopPropagation());
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (save.disabled || !field.value.trim()) return field.focus();
+      save.disabled = true;
+      field.readOnly = true;
+      try {
+        await apiRequest('/api/reviews/' + state.id + '/answers/' + item.id, {
+          method: 'POST', json: { message: field.value, expected },
+        });
+        replyDrafts.delete(draftKey);
+        if (store.state?.id === state.id) await loadReviewById(state.id);
+        showToast('回复已保存，处理者下次读取即可看到');
+      } catch (error) {
+        showError(error.message);
+        field.readOnly = false;
+        save.disabled = false;
+      }
+    });
+    card.append(form);
+  }
+
   function renderSidebar() {
     const state = store.state;
     if (!state) return;
@@ -1631,7 +1754,7 @@
       } else {
         const sent = document.createElement('span');
         sent.className = 'comment-sent-tag';
-        sent.textContent = '已发送';
+        sent.textContent = progressLabels[comment.progress] || '已发送';
         header.append(sent);
       }
 
@@ -1640,6 +1763,7 @@
       textP.textContent = comment.text || '';
 
       card.append(header, textP);
+      appendDiscussion(card, comment, state);
       card.addEventListener('click', () => {
         selectComment(comment.id, { navigatePage: true, scrollCanvas: true });
       });
@@ -1684,7 +1808,7 @@
       } else {
         const sent = document.createElement('span');
         sent.className = 'comment-sent-tag';
-        sent.textContent = '已发送';
+        sent.textContent = progressLabels[rec.progress] || '已发送';
         header.append(sent);
       }
 
@@ -1693,7 +1817,7 @@
       video.controls = true;
       video.playsInline = true;
       video.preload = 'metadata';
-      video.src = `/api/reviews/${encodeURIComponent(state.id)}/recordings/${encodeURIComponent(rec.id)}`;
+      video.src = tabEndpoint(`/api/reviews/${encodeURIComponent(state.id)}/recordings/${encodeURIComponent(rec.id)}`);
       video.addEventListener('click', (e) => e.stopPropagation());
 
       card.append(header, video);
@@ -1704,6 +1828,7 @@
         noteP.textContent = descText;
         card.append(noteP);
       }
+      appendDiscussion(card, rec, state);
       el.commentsList.appendChild(card);
     });
   }
@@ -1754,6 +1879,7 @@
   }
 
   function openComposerForBox(box, label = '') {
+    if (store.state?.status === 'transferred') return;
     setHoveredElement(null);
     store.draftBox = box;
     el.draftBox.hidden = false;
@@ -1838,7 +1964,7 @@
     });
 
     el.pageOverlay.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || !store.state) return;
+      if (e.button !== 0 || !store.state || store.state.status === 'transferred') return;
       e.preventDefault();
       const pt = getNormPoint(e.clientX, e.clientY);
       if (!pt) return;
@@ -1930,6 +2056,7 @@
   function bindEvents() {
     el.brandHome.addEventListener('click', (e) => {
       e.preventDefault();
+      if (store.scope) return;
       if (store.recording) stopRecording();
       setHashSilently('');
       loadReviewById('');
@@ -1948,7 +2075,12 @@
 
     window.addEventListener('hashchange', () => {
       if (store.suppressHashChange) return;
+      if (location.hash.includes('pair=')) { location.reload(); return; }
       const id = getHashReviewId();
+      if (store.scope && id !== store.scope) {
+        history.replaceState(null, '', location.pathname + '#' + store.scope);
+        return;
+      }
       if (!id) loadReviewById('');
       else if (!store.state || store.state.id !== id) loadReviewById(id);
     });
@@ -2043,6 +2175,7 @@
       handleCreateComment(el.commentInput.value);
     });
     el.commentInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
         handleCreateComment(el.commentInput.value);
@@ -2098,6 +2231,7 @@
 
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
         if (e.key === 'Escape' && !el.agentModal.hidden) closeAgentModal();
@@ -2120,9 +2254,97 @@
 
   /* ---------------- Bootstrap ---------------- */
 
+  function showConnectionNotice(reason = '') {
+    if (disconnected) return;
+    disconnected = true;
+    clearInterval(sessionTimer);
+    stopPolling();
+    if (store.recording) stopRecording();
+    if (store.pendingRecording?.url) URL.revokeObjectURL(store.pendingRecording.url);
+    for (const video of document.querySelectorAll('video')) {
+      video.pause();
+      video.removeAttribute('src');
+    }
+    store.state = null;
+    store.elementsCache.clear();
+    store.reviews = store.allReviews = [];
+    const notice = document.createElement('main');
+    notice.className = 'connection-notice';
+    notice.innerHTML = '<h1>连接本机 AgentReview</h1><p role="status"></p><p>在终端运行下面的命令打开已授权窗口。配对链接在 2 分钟内可用一次，窗口授权最长为 8 小时。</p><code>agentreview browser</code><div><button class="btn btn-primary">复制命令</button><button class="btn btn-subtle">检查连接</button></div>';
+    notice.querySelector('[role=status]').textContent = reason;
+    const code = notice.querySelector('code');
+    if (/^#[0-9a-f]{32}$/.test(location.hash)) code.textContent += ' ' + location.hash.slice(1);
+    const [copy, check] = notice.querySelectorAll('button');
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(code.textContent); copy.textContent = '已复制'; }
+      catch { window.prompt('复制命令', code.textContent); }
+    };
+    check.onclick = () => location.reload();
+    document.body.replaceChildren(notice);
+  }
+
+  async function checkSession() {
+    if (checkingSession || !channel || disconnected || document.hidden) return;
+    checkingSession = true;
+    try {
+      const response = await fetch(tabEndpoint('/api/session'), {cache:'no-store'});
+      if (response.status === 403) {
+        rememberChannel('');
+        showConnectionNotice('当前窗口已断开或授权已过期。');
+      }
+    } catch { /* A temporary outage should not erase an unsent note. */ }
+    finally { checkingSession = false; }
+  }
+
   async function init() {
+    const match = location.hash.match(/^#([0-9a-f]{32}&)?pair=([0-9a-f]{48})$/);
+    try {
+      if (match) {
+        history.replaceState(null, '', location.pathname + (match[1] ? '#' + match[1].slice(0,-1) : ''));
+        rememberChannel('');
+        const paired = await fetch('/api/pair', {method:'POST', headers:{'X-Review':'1','Content-Type':'application/json'},
+          body:JSON.stringify({code:match[2]})});
+        const selector = paired.headers.get('X-AgentReview-Channel');
+        if (!paired.ok || !selectorPattern.test(selector || '')) {
+          showConnectionNotice('配对链接已失效或已经使用。');
+          return;
+        }
+        rememberChannel(selector);
+      } else {
+        try { channel = sessionStorage.getItem(viewKey) || ''; } catch {}
+      }
+      if (!selectorPattern.test(channel)) { showConnectionNotice(); return; }
+      const session = await fetch(tabEndpoint('/api/session'));
+      if (!session.ok) {
+        if (session.status === 403) rememberChannel('');
+        showConnectionNotice('请重新连接这个窗口。');
+        return;
+      }
+      store.scope = (await session.json()).review_id;
+    } catch {
+      showConnectionNotice('未能连接到本机服务，请检查连接。');
+      return;
+    }
+    if (store.scope) history.replaceState(null, '', location.pathname + '#' + store.scope);
+    sessionTimer = setInterval(checkSession, 15000);
+    window.addEventListener('pageshow', checkSession);
+    document.addEventListener('visibilitychange', checkSession);
+    document.getElementById('logout-btn').addEventListener('click', async () => {
+      if (store.recording || store.pendingRecording) {
+        showError('请先完成或取消当前录制。');
+        return;
+      }
+      try {
+        const response = await fetch(tabEndpoint('/api/logout'), {method:'POST', headers:{'X-Review':'1'}});
+        if (response.ok || response.status === 403) {
+          rememberChannel('');
+          showConnectionNotice('此窗口已断开。');
+        }
+        else showError('断开失败，请重试。');
+      } catch { showError('本机服务暂不可用，请关闭当前页面。'); }
+    });
     bindEvents();
-    const initialId = getHashReviewId();
+    const initialId = store.scope || getHashReviewId();
     await Promise.all([loadReviewsList(), loadAgentConfig()]);
     if (initialId) await loadReviewById(initialId);
     else render();

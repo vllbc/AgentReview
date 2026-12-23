@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -141,8 +142,15 @@ def test_interrupted_delivery(client, tmp_path, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(t3, "deliver", interrupted)
     body = {"version": 1, "notify": True}
-    with pytest.raises(RuntimeError, match="interrupted"):
-        client.post(api + "/submit", json=body)
+    # A hard process exit after the durable write cannot execute exception
+    # handlers. The subprocess exits before any external message can be sent.
+    result = subprocess.run([sys.executable,"-c", """
+import os,sys
+from agentreview import agents, server
+agents.deliver_with_reason = lambda *args: os._exit(42)
+server.submit(sys.argv[1],server.Submission(version=1,notify=True))
+""",rid],timeout=8,check=False)
+    assert result.returncode==42
     state = client.get(api).json()
     assert state["delivery"] == "sending"
     body["retry"] = state["batch"]
@@ -154,5 +162,10 @@ def test_interrupted_delivery(client, tmp_path, monkeypatch):  # noqa: F811
         state["sending_at"] -= 91
         save(con, state)
     assert client.get(api).json()["delivery"] == "uncertain"
+    # A caught transport failure can be reported immediately. Retrying is
+    # always explicit and keeps the exact submitted batch.
+    failed=client.post(api+"/submit",json=body).raise_for_status().json()
+    assert failed["delivery"]=="uncertain" and failed["batch"]==body["retry"]
+    assert "核对" in failed["delivery_error"]
     monkeypatch.setattr(t3, "deliver", lambda *args: "sent")
     assert client.post(api + "/submit", json=body).json()["delivery"] == "sent"

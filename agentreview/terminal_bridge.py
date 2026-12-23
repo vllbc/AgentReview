@@ -1,26 +1,14 @@
-"""Ultra-fast, safe live-terminal IPC bridge for Coding Agent TUIs.
+"""Live terminal discovery and delivery to one explicitly matched process.
 
-Discovery on macOS uses pure in-process `libSystem.B.dylib` syscalls
-(`proc_listallpids` + `proc_pidinfo` + `sysctl(KERN_PROCARGS2)` + `devname` + `ppid` walk):
-  - 0 subprocesses (no ps / lsof / osascript / pgrep during discovery)
-  - ~0.7 ms total (~500x faster than shelling out!)
-
-Uniformly supports all 6 mainstream developer terminals via official native IPC
-with two-stage TUI submission (literal/bracketed text -> 60ms settle -> discrete Enter)
-so full-screen Ink / Ratatui TUIs (Claude Code, Codex, OpenCode, Gemini CLI, Pi)
-reliably submit instead of leaving pasted text stuck in the input box:
-
-  1. tmux        (`tmux send-keys -l` -> 60ms -> `tmux send-keys Enter`)
-  2. Ghostty     (v1.3+ AppleScript `input text` -> 60ms -> `send key "enter"`)
-  3. WezTerm     (`wezterm cli send-text` -> 60ms -> `--no-paste` CR)
-  4. Kitty       (`kitty @ send-text` -> 60ms -> CR)
-  5. iTerm2      (AppleScript `write text ... without newline` -> 60ms -> `write text ""`)
-  6. Terminal.app(AppleScript `do script ... in tab` -> 60ms -> `do script "" in tab`)
+macOS uses libproc for discovery without shell commands. Session identifiers
+bind a terminal to an agent, host, PID and process start time. A reused TTY,
+unknown host or ambiguous match must never receive another session's text.
 """
 
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import shlex
@@ -37,13 +25,14 @@ _AGENT_TOKENS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "codex": ("codex",),
     "opencode": ("opencode",),
+    "agy": ("agy",),
     "gemini": ("gemini",),
     "pi": ("pi",),
 }
 
 _RUNTIMES = {"node", "bun", "deno", "tsx", "python", "python3", "env", "npx", "uv", "uvx"}
 
-TUI_SUBMIT_DELAY_SEC = 0.06
+TUI_SUBMIT_DELAY_SEC = 0.12
 
 # ── Pure in-process macOS libproc bindings (~0.7 ms, zero subprocesses) ───────
 
@@ -190,11 +179,12 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
         return []
     arr = (ctypes.c_int * (n + 64))()
     got = lib.proc_listallpids(arr, ctypes.sizeof(arr))
-    count = got // ctypes.sizeof(ctypes.c_int)
+    # proc_listallpids returns a PID count (unlike proc_listpids, which returns bytes).
+    count = min(got,len(arr))
     bsd = ctypes.create_string_buffer(_BSD_SIZE)
 
     tree: dict[int, tuple[int, str]] = {}
-    tty_candidates: list[tuple[int, int, str]] = []
+    tty_candidates: list[tuple[int, int, str, int]] = []
     for i in range(count):
         pid = arr[i]
         if pid <= 0:
@@ -211,14 +201,22 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
         tree[pid] = (ppid, name)
         # Only ~5-20 processes on a Mac hold a TTY (tdev != -1); check all of them via sysctl
         # so symlinked/versioned binaries (e.g. Claude's `2.1.353` with argv[0]=`claude`) always match!
-        if tdev != -1:
-            tty_candidates.append((pid, tdev, name))
+        if tdev == -1:
+            continue
+        # Never target previous/background jobs or another user's process.
+        uid,ruid=struct.unpack_from("<I4xI",raw,20)
+        pgid,tpgid=struct.unpack_from("<I8xI",raw,100)
+        if uid!=os.getuid() or ruid!=os.getuid() or not pgid or pgid!=tpgid:
+            continue
+        sec,usec=struct.unpack_from("<QQ",raw,120)
+        if sec:
+            tty_candidates.append((pid, tdev, name, sec*1_000_000+usec))
 
     if not tty_candidates:
         return []
 
     found: list[dict] = []
-    for pid, tdev, name in tty_candidates:
+    for pid, tdev, name, started in tty_candidates:
         argv = _macos_proc_args(lib, pid)
         if not _match_agent_argv(agent, argv if argv else [name]):
             continue
@@ -237,7 +235,8 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
                 "pid": pid,
                 "tty": tty,
                 "cwd": cwd,
-                "cmd": " ".join(argv) if argv else name,
+                "argv": argv,
+                "started": started,
                 "host": host,
             }
         )
@@ -300,6 +299,8 @@ def _match_agent_argv(agent: str, argv: list[str]) -> bool:
     """Strictly verify the process argv itself is the target agent (never `grep claude` etc.)."""
     if agent not in _AGENT_TOKENS or not argv:
         return False
+    if agent == "agy" and len(argv) > 1 and argv[1] in ("acp", "conversations", "mcp"):
+        return False
     first_base = Path(argv[0]).name.lower().lstrip("-")
     if _token_matches_agent(agent, first_base):
         return True
@@ -358,59 +359,38 @@ def _exec_cmd(
 
 
 def _scan_posix_live_procs(agent: str) -> list[dict]:
-    """Portable POSIX fallback (Linux) when macOS libproc is unavailable."""
-    rc, out = _exec_cmd(["/bin/ps", "-eo", "pid=,ppid=,tty=,comm=,args="], timeout=1.5)
-    if rc != 0:
+    """Linux fallback. Use per-user procfs records and preserve argv boundaries."""
+    proc=Path("/proc")
+    if not sys.platform.startswith("linux") or not proc.is_dir():
         return []
-    tree: dict[int, tuple[int, str]] = {}
-    candidates: list[tuple[int, str, str]] = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 4)
-        if len(parts) < 5:
-            continue
-        with suppress(ValueError):
-            pid, ppid = int(parts[0]), int(parts[1])
-            tty = _norm_tty(parts[2])
-            comm = Path(parts[3]).name
-            cmd = parts[4]
-            tree[pid] = (ppid, comm)
-            if tty and _match_agent_cmdline(agent, cmd):
-                candidates.append((pid, tty, cmd))
-    if not candidates:
-        return []
-
-    lsof = shutil.which("lsof") or (
-        "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else None
-    )
-    cwds: dict[int, str] = {}
-    if lsof:
-        pid_arg = ",".join(str(p) for p, _, _ in candidates)
-        rc2, out2 = _exec_cmd([lsof, "-a", "-d", "cwd", "-Fn", "-p", pid_arg], timeout=1.8)
-        if rc2 == 0:
-            cur_pid = 0
-            for raw in out2.splitlines():
-                if raw.startswith("p"):
-                    with suppress(ValueError):
-                        cur_pid = int(raw[1:])
-                elif raw.startswith("n") and cur_pid:
-                    cwds[cur_pid] = raw[1:].strip()
-
-    found: list[dict] = []
-    for pid, tty, cmd in candidates:
-        cwd = cwds.get(pid) or (
-            os.readlink(f"/proc/{pid}/cwd") if Path(f"/proc/{pid}/cwd").exists() else ""
-        )
-        if not cwd:
-            continue
-        found.append(
-            {
-                "pid": pid,
-                "tty": tty,
-                "cwd": cwd,
-                "cmd": cmd,
-                "host": _host_from_ppid_chain(pid, tree),
-            }
-        )
+    tree={}
+    found=[]
+    with suppress(OSError):
+        for root in proc.iterdir():
+            if not root.name.isdecimal():
+                continue
+            with suppress(OSError,ValueError,IndexError):
+                if root.stat().st_uid!=os.getuid():
+                    continue
+                raw=(root/"stat").read_text()
+                # Field 2 (comm) may contain spaces and closing parentheses.
+                end=raw.rindex(")")
+                values=raw[end+1:].split()
+                pid=int(root.name)
+                tree[pid]=(int(values[1]),raw[raw.index("(")+1:end])
+                if values[4]=="0" or values[2]!=values[5] or values[0] in ("T","t","Z"):
+                    continue
+                with (root/"cmdline").open("rb") as stream:
+                    argv=[os.fsdecode(arg) for arg in stream.read(65536).split(b"\0")[:12]]
+                if not _match_agent_argv(agent,argv):
+                    continue
+                tty=os.readlink(root/"fd/0")
+                if not tty.startswith("/dev/pts/") or not tty[9:].isdecimal():
+                    continue
+                found.append({"pid":pid,"tty":tty,"started":int(values[19]),
+                    "cwd":os.readlink(root/"cwd"),"argv":argv})
+    for item in found:
+        item["host"]=_host_from_ppid_chain(item["pid"],tree)
     return found
 
 
@@ -423,19 +403,121 @@ def _scan_live_procs(agent: str) -> list[dict]:
     return _scan_posix_live_procs(agent)
 
 
+def _live_id(agent,proc):
+    """Keep process details private. The tag is an identity check, not a credential."""
+    if not proc.get("tty") or not proc.get("pid") or not proc.get("started"):
+        return None
+    details=(agent,proc["pid"],proc["started"],proc["tty"],proc.get("host"),proc.get("cwd"))
+    tag=hashlib.sha256(json.dumps(details).encode()).hexdigest()[:24]
+    return f'live-tty:{proc["tty"]}#{tag}'
+
+
+def _names_session(argv,sid):
+    """Only an explicit resume argument identifies a conversation. A prompt never does."""
+    names={"--session-id","--conversation","--resume","--session","resume","-r"}
+    for idx,token in enumerate(argv[1:],1):
+        if token=="--":
+            break
+        if token in names and idx+1<len(argv) and argv[idx+1]==sid:
+            return True
+        flag,sep,value=token.partition("=")
+        if sep and flag in names and value==sid:
+            return True
+    return False
+
+
 def _running_agent_ttys(
     agent: str, project: str, *, session_id: str | None = None
 ) -> list[dict]:
-    """Return running agent processes matching (agent, project), ranked by exact match."""
-    procs = _scan_live_procs(agent)
-    matched: list[dict] = []
-    for p in procs:
-        rank = _project_match_rank(p.get("cwd", ""), project)
-        if rank > 0:
-            sid_bonus = 1 if (session_id and session_id in (p.get("cmd") or "")) else 0
-            matched.append({**p, "rank": (sid_bonus, rank)})
-    matched.sort(key=lambda x: x["rank"], reverse=True)
+    matched=[]
+    for p in _scan_live_procs(agent):
+        if p.get("host") not in _INJECTABLE_HOSTS or not _live_id(agent,p):
+            continue
+        if _project_match_rank(p.get("cwd",""),project)!=2:
+            continue
+        if session_id:
+            if session_id.startswith("live-tty:"):
+                if session_id!=_live_id(agent,p):
+                    continue
+            elif not _names_session(p.get("argv",[]),session_id):
+                continue
+        matched.append(p)
     return matched
+
+
+def validate_live_binding(agent,project,session_id):
+    if not session_id or not session_id.startswith("live-tty:"):
+        return
+    if (os.environ.get("AGENTREVIEW_NO_LIVE_TERMINAL")=="1" or "#" not in session_id or
+        len(_running_agent_ttys(agent,project,session_id=session_id))!=1):
+        raise ValueError("终端会话已变化，请在 AgentReview 中重新选择会话")
+
+
+def detect_caller_agent(start_pid: int | None = None) -> dict | None:
+    """Detect if the current command was invoked from inside a live injectable agent TUI.
+
+    Walks the process's own ancestor chain only (never guesses from unrelated terminals).
+    """
+    if sys.platform != "darwin" or os.environ.get("AGENTREVIEW_NO_LIVE_TERMINAL") == "1":
+        return None
+    lib = _macos_lib()
+    if not lib:
+        return None
+    uid_me = os.getuid()
+    bsd = ctypes.create_string_buffer(_BSD_SIZE)
+    cur = int(start_pid or os.getpid())
+    visited: set[int] = set()
+    chain: list[tuple[int, int, str, int, int]] = []
+    tree: dict[int, tuple[int, str]] = {}
+    for _ in range(16):
+        if cur <= 1 or cur in visited:
+            break
+        visited.add(cur)
+        if lib.proc_pidinfo(cur, _PROC_PIDTBSDINFO, 0, bsd, _BSD_SIZE) == _BSD_SIZE:
+            raw = bsd.raw
+            ppid = struct.unpack_from("<I", raw, 16)[0]
+            uid, ruid = struct.unpack_from("<I4xI", raw, 20)
+            tdev = struct.unpack_from("<i", raw, 108)[0]
+            sec, usec = struct.unpack_from("<QQ", raw, 120)
+            name = (
+                raw[64:96].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+                or raw[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+            )
+            tree[cur] = (ppid, name)
+            if uid == uid_me and ruid == uid_me and tdev != -1 and sec:
+                chain.append((cur, tdev, name, sec * 1_000_000 + usec, ppid))
+            cur = ppid
+        else:
+            kinfo = _macos_kinfo_parent(lib, cur)
+            if not kinfo:
+                break
+            tree[cur] = kinfo
+            cur = kinfo[0]
+
+    for pid, tdev, name, started, _ppid in chain[1:]:
+        argv = _macos_proc_args(lib, pid)
+        for agent in ("claude", "codex", "opencode", "agy", "gemini", "pi"):
+            if not _match_agent_argv(agent, argv if argv else [name]):
+                continue
+            dn = lib.devname(tdev, stat.S_IFCHR)
+            if not dn:
+                continue
+            tty = _norm_tty(dn.decode("utf-8", errors="ignore"))
+            cwd = _macos_proc_cwd(lib, pid)
+            if not tty or not cwd:
+                continue
+            host = _host_from_ppid_chain(pid, tree, lib=lib)
+            if host not in _INJECTABLE_HOSTS:
+                continue
+            proc = {"pid": pid, "tty": tty, "cwd": cwd, "started": started, "host": host}
+            lid = _live_id(agent, proc)
+            if lid:
+                return {"agent": agent, "project": cwd, "session_id": lid, "host": host}
+    return None
+
+
+class DeliveryUnconfirmed(RuntimeError):
+    """The terminal may have received text. Do not open another tab or retry."""
 
 
 def _sanitize_prompt(prompt: str) -> str:
@@ -445,7 +527,7 @@ def _sanitize_prompt(prompt: str) -> str:
 # ── Per-terminal two-stage TUI senders ────────────────────────────────────────
 
 
-def _try_tmux(ttys: list[str], prompt: str) -> bool:
+def _try_tmux(ttys: list[str], prompt: str, *, valid) -> bool:
     tmux = shutil.which("tmux")
     if not tmux or not ttys:
         return False
@@ -470,19 +552,24 @@ def _try_tmux(ttys: list[str], prompt: str) -> bool:
         pane_id = tty_to_pane.get(tty)
         if not pane_id:
             continue
+        if not valid():
+            return False
         r1, _ = _exec_cmd(
             [tmux, "send-keys", "-t", pane_id, "-l", "--", clean], timeout=2.0
         )
         if r1 != 0:
-            continue
+            raise DeliveryUnconfirmed
         time.sleep(TUI_SUBMIT_DELAY_SEC)
+        if not valid():
+            raise DeliveryUnconfirmed
         r2, _ = _exec_cmd([tmux, "send-keys", "-t", pane_id, "Enter"], timeout=2.0)
-        if r2 == 0:
-            return True
+        if r2 != 0:
+            raise DeliveryUnconfirmed
+        return True
     return False
 
 
-def _try_wezterm(ttys: list[str], prompt: str) -> bool:
+def _try_wezterm(ttys: list[str], prompt: str, *, valid) -> bool:
     wez = shutil.which("wezterm")
     if not wez or not ttys:
         return False
@@ -504,25 +591,30 @@ def _try_wezterm(ttys: list[str], prompt: str) -> bool:
         pane_id = tty_to_pane.get(tty)
         if not pane_id:
             continue
+        if not valid():
+            return False
         r1, _ = _exec_cmd(
             [wez, "cli", "send-text", "--pane-id", pane_id],
             timeout=2.0,
             stdin_text=clean,
         )
         if r1 != 0:
-            continue
+            raise DeliveryUnconfirmed
         time.sleep(TUI_SUBMIT_DELAY_SEC)
+        if not valid():
+            raise DeliveryUnconfirmed
         r2, _ = _exec_cmd(
             [wez, "cli", "send-text", "--pane-id", pane_id, "--no-paste"],
             timeout=2.0,
             stdin_text="\r",
         )
-        if r2 == 0:
-            return True
+        if r2 != 0:
+            raise DeliveryUnconfirmed
+        return True
     return False
 
 
-def _try_kitty(pids: list[int], prompt: str) -> bool:
+def _try_kitty(pids: list[int], prompt: str, *, valid) -> bool:
     kitty = shutil.which("kitty")
     if not kitty or not pids:
         return False
@@ -547,19 +639,24 @@ def _try_kitty(pids: list[int], prompt: str) -> bool:
         wid = pid_to_wid.get(pid)
         if not wid:
             continue
+        if not valid():
+            return False
         r1, _ = _exec_cmd(
             [kitty, "@", "send-text", "--match", f"id:{wid}", "--", clean],
             timeout=2.0,
         )
         if r1 != 0:
-            continue
+            raise DeliveryUnconfirmed
         time.sleep(TUI_SUBMIT_DELAY_SEC)
+        if not valid():
+            raise DeliveryUnconfirmed
         r2, _ = _exec_cmd(
             [kitty, "@", "send-text", "--match", f"id:{wid}", "--", "\r"],
             timeout=2.0,
         )
-        if r2 == 0:
-            return True
+        if r2 != 0:
+            raise DeliveryUnconfirmed
+        return True
     return False
 
 
@@ -587,10 +684,14 @@ on run argv
                 repeat with term in terminals of t
                     try
                         if ((tty of term) as text) is targetTty then
-                            input text msgText to term
-                            delay 0.06
-                            send key "enter" to term
-                            return "SENT"
+                            try
+                                input text msgText to term
+                                delay 0.12
+                                send key "enter" to term
+                                return "SENT"
+                            on error
+                                return "UNCONFIRMED"
+                            end try
                         end if
                     end try
                 end repeat
@@ -604,7 +705,9 @@ end run
         rc, out = _exec_cmd(
             ["/usr/bin/osascript", "-e", script, tty, clean], timeout=3.5
         )
-        if rc == 0 and out.strip() == "SENT":
+        if rc != 0 or out.strip() not in ("SENT","MISS"):
+            raise DeliveryUnconfirmed
+        if out.strip() == "SENT":
             return True
     return False
 
@@ -626,10 +729,14 @@ on run argv
                 repeat with s in sessions of t
                     try
                         if (tty of s) is targetTty then
-                            tell s to write text msgText without newline
-                            delay 0.06
-                            tell s to write text ""
-                            return "SENT"
+                            try
+                                tell s to write text msgText without newline
+                                delay 0.12
+                                tell s to write text ""
+                                return "SENT"
+                            on error
+                                return "UNCONFIRMED"
+                            end try
                         end if
                     end try
                 end repeat
@@ -643,7 +750,9 @@ end run
         rc, out = _exec_cmd(
             ["/usr/bin/osascript", "-e", script, tty, clean], timeout=3.5
         )
-        if rc == 0 and out.strip() == "SENT":
+        if rc != 0 or out.strip() not in ("SENT","MISS"):
+            raise DeliveryUnconfirmed
+        if out.strip() == "SENT":
             return True
     return False
 
@@ -664,10 +773,14 @@ on run argv
             repeat with t in tabs of w
                 try
                     if (tty of t) is targetTty then
-                        do script msgText in t
-                        delay 0.06
-                        do script "" in t
-                        return "SENT"
+                        try
+                            do script msgText in t
+                            delay 0.12
+                            do script "" in t
+                            return "SENT"
+                        on error
+                            return "UNCONFIRMED"
+                        end try
                     end if
                 end try
             end repeat
@@ -680,7 +793,9 @@ end run
         rc, out = _exec_cmd(
             ["/usr/bin/osascript", "-e", script, tty, clean], timeout=3.5
         )
-        if rc == 0 and out.strip() == "SENT":
+        if rc != 0 or out.strip() not in ("SENT","MISS"):
+            raise DeliveryUnconfirmed
+        if out.strip() == "SENT":
             return True
     return False
 
@@ -704,7 +819,7 @@ def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
         host = p.get("host") or "Unknown"
         if host not in _INJECTABLE_HOSTS:
             continue
-        if not tty or tty in seen_ttys or not cwd or not Path(cwd).is_dir():
+        if not _live_id(agent,p) or tty in seen_ttys or not cwd or not Path(cwd).is_dir():
             continue
         if folder and not _same_project(cwd, folder):
             continue
@@ -713,12 +828,15 @@ def list_live_sessions(agent: str, folder: str | None = None) -> list[dict]:
         proj_name = "~" if cwd_path == home_dir else cwd_path.name
         rows.append(
             {
-                "id": f"live-tty:{tty}",
+                "id": _live_id(agent,p),
                 "title": f"{proj_name} · 终端对话",
                 "project": str(cwd_path),
                 "host": host,
                 "updated_at": 0,
                 "live_tty": tty,
+                "surface": "tui_live",
+                "surface_label": host,
+                "delivery_mode": "tty_inject",
             }
         )
     return rows
@@ -732,59 +850,41 @@ def deliver_live_terminal(
     session_id: str | None = None,
     preferred_tty: str | None = None,
 ) -> str | None:
-    """Deliver directly into a matching live terminal TUI session.
-
-    Jumps straight to the process's detected host terminal (from ~0.7 ms ppid walk)
-    before falling back across the remaining mainstream terminals.
-    """
+    """Deliver only to a unique matched foreground process on its own host."""
     if os.environ.get("AGENTREVIEW_NO_LIVE_TERMINAL") == "1":
         return None
     if agent not in _AGENT_TOKENS or not project or not prompt:
         return None
-    procs = _running_agent_ttys(agent, project, session_id=session_id)
-    if not procs:
+    if preferred_tty and not (session_id or "").startswith("live-tty:"):
         return None
-    pref = _norm_tty(preferred_tty or "")
-    if pref:
-        # Strictly target the user-bound TTY; NEVER hijack an unrelated live tab if closed!
-        procs = [p for p in procs if p.get("tty") == pref]
-        if not procs:
+    pref=_norm_tty(preferred_tty or "")
+    def resolve():
+        procs=_running_agent_ttys(agent,project,session_id=session_id)
+        if pref:
+            procs=[p for p in procs if p.get("tty")==pref]
+        if len(procs)!=1 or procs[0].get("host") not in _INJECTABLE_HOSTS:
             return None
-    procs = [p for p in procs if (p.get("host") or "") in _INJECTABLE_HOSTS or not p.get("host")]
-    if not procs:
-        return None
-    ttys = [p["tty"] for p in procs if p.get("tty")]
-    pids = [int(p["pid"]) for p in procs if p.get("pid")]
+        return procs[0]
 
-    # Direct host-targeted fast path (0 wasted pgrep/which probes!)
-    hint_host = (procs[0].get("host") or "").lower()
-    if hint_host == "ghostty" and _try_ghostty(ttys, prompt, skip_check=True):
-        return "ghostty"
-    if hint_host == "tmux" and _try_tmux(ttys, prompt):
-        return "tmux"
-    if hint_host == "wezterm" and _try_wezterm(ttys, prompt):
-        return "wezterm"
-    if hint_host == "kitty" and _try_kitty(pids, prompt):
-        return "kitty"
-    if hint_host == "iterm2" and _try_iterm2(ttys, prompt, skip_check=True):
-        return "iterm2"
-    if hint_host == "terminal" and _try_terminal_app(ttys, prompt, skip_check=True):
-        return "terminal"
-    # Only fall back across remaining terminals when host wasn't positively identified
-    if hint_host in ("ghostty", "tmux", "wezterm", "kitty", "iterm2", "terminal"):
+    proc=resolve()
+    if not proc or not (fingerprint:=_live_id(agent,proc)):
         return None
 
-    # Full fallback scan across all 6 mainstream terminals
-    if hint_host != "tmux" and _try_tmux(ttys, prompt):
-        return "tmux"
-    if hint_host != "ghostty" and _try_ghostty(ttys, prompt):
-        return "ghostty"
-    if hint_host != "wezterm" and _try_wezterm(ttys, prompt):
-        return "wezterm"
-    if hint_host != "kitty" and _try_kitty(pids, prompt):
-        return "kitty"
-    if hint_host != "iterm2" and _try_iterm2(ttys, prompt):
-        return "iterm2"
-    if hint_host != "terminal" and _try_terminal_app(ttys, prompt):
-        return "terminal"
-    return None
+    def valid():
+        current=resolve()
+        return bool(current and _live_id(agent,current)==fingerprint)
+
+    host=proc["host"]
+    ttys=[proc["tty"]]
+    if host=="tmux":
+        ok=_try_tmux(ttys,prompt,valid=valid)
+    elif host=="WezTerm":
+        ok=_try_wezterm(ttys,prompt,valid=valid)
+    elif host=="Kitty":
+        ok=_try_kitty([proc["pid"]],prompt,valid=valid)
+    else:
+        if not valid():
+            return None
+        send={"Ghostty":_try_ghostty,"iTerm2":_try_iterm2,"Terminal":_try_terminal_app}[host]
+        ok=send(ttys,prompt,skip_check=True)
+    return host.lower() if ok else None
