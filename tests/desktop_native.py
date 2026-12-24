@@ -94,7 +94,9 @@ fi
                     time.sleep(0.05)
             else:
                 raise RuntimeError("No test server")
-            subprocess.run([native], env=env, check=True, timeout=22)
+            # macOS hosted runners can spend extra time tearing down AppKit and
+            # the local service after the native assertions have passed.
+            subprocess.run([native], env=env, check=True, timeout=45)
             messages = (folder / "messages").read_text().splitlines()
             assert len(messages) == 2
             previous,rid=[m.split("桌面批注 ")[1].split("，")[0] for m in messages]
