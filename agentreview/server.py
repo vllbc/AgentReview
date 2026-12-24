@@ -6,6 +6,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -196,7 +197,16 @@ async def local(request, call_next):
     return response
 
 
-_INIT_DBS: set[str] = set()
+_INIT_DBS: set[tuple[str, int, int]] = set()
+_DB_LOCAL = threading.local()
+
+
+def _close_cached_db():
+    cached = getattr(_DB_LOCAL, "cached", None)
+    if cached is not None:
+        _DB_LOCAL.cached = None
+        with suppress(sqlite3.Error):
+            cached[3].close()
 
 
 @contextmanager
@@ -204,40 +214,73 @@ def db(write=False):
     folder = agents.home()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     db_file = folder / "review.db"
-    if db_file.is_symlink():
-        raise ValueError("数据库不能使用符号链接")
-    key = str(db_file)
-    need_init = key not in _INIT_DBS or not db_file.exists()
-    con = sqlite3.connect(db_file, timeout=100)
+    st = None
     try:
-        if need_init:
+        st = os.lstat(db_file)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError("数据库不能使用符号链接")
+    except FileNotFoundError:
+        st = None
+    key = str(db_file)
+    cached = getattr(_DB_LOCAL, "cached", None)
+    reused = False
+    con = None
+    if cached is not None:
+        if st is not None and cached[0] == key and cached[1] == st.st_dev and cached[2] == st.st_ino:
+            _DB_LOCAL.cached = None
+            con = cached[3]
+            reused = True
+        else:
+            _close_cached_db()
+    if con is None:
+        con = sqlite3.connect(db_file, timeout=100)
+        try:
+            st = os.lstat(db_file)
+            sig = (key, st.st_dev, st.st_ino)
+            if sig not in _INIT_DBS:
+                with suppress(sqlite3.Error):
+                    con.execute("PRAGMA journal_mode=WAL")
+                with con:
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY,data TEXT)"
+                    )
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS images(id TEXT,v INTEGER,p INTEGER,data BLOB,PRIMARY KEY(id,v,p))"
+                    )
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,thread TEXT,v INTEGER,path TEXT)"
+                    )
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
+                    )
+                    con.execute("CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY,ticket TEXT NOT NULL)")
+                _INIT_DBS.add(sig)
             with suppress(sqlite3.Error):
-                con.execute("PRAGMA journal_mode=WAL")
-            with con:
-                con.execute(
-                    "CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY,data TEXT)"
-                )
-                con.execute(
-                    "CREATE TABLE IF NOT EXISTS images(id TEXT,v INTEGER,p INTEGER,data BLOB,PRIMARY KEY(id,v,p))"
-                )
-                con.execute(
-                    "CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY,thread TEXT,v INTEGER,path TEXT)"
-                )
-                con.execute(
-                    "CREATE TABLE IF NOT EXISTS structures(id TEXT,v INTEGER,p INTEGER,data TEXT,PRIMARY KEY(id,v,p))"
-                )
-                con.execute("CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY,ticket TEXT NOT NULL)")
-            _INIT_DBS.add(key)
-        with suppress(sqlite3.Error):
-            con.execute("PRAGMA synchronous=NORMAL")
-            con.execute("PRAGMA temp_store=MEMORY")
-            con.execute("PRAGMA mmap_size=67108864")
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.execute("PRAGMA temp_store=MEMORY")
+                con.execute("PRAGMA mmap_size=67108864")
+        except Exception:
+            with suppress(sqlite3.Error):
+                con.close()
+            raise
+    broken = False
+    try:
         with con:
             if write:
                 con.execute("BEGIN IMMEDIATE")
             yield con
+    except BaseException:
+        broken = True
+        raise
     finally:
-        con.close()
+        if not broken and st is not None and getattr(_DB_LOCAL, "cached", None) is None and not con.in_transaction:
+            _DB_LOCAL.cached = (key, st.st_dev, st.st_ino, con)
+        elif reused or not broken:
+            with suppress(sqlite3.Error):
+                con.close()
+        else:
+            with suppress(sqlite3.Error):
+                con.close()
 
 
 def get(con, rid, version=None):
@@ -1320,12 +1363,18 @@ def _dir_bytes(path: Path) -> int:
     if not path.exists() or path.is_symlink():
         return 0
     total = 0
-    for root, _dirs, files in os.walk(path):
-        for fn in files:
-            with suppress(OSError):
-                entry=Path(root)/fn
-                if not entry.is_symlink():
-                    total += entry.stat().st_size
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        with suppress(OSError), os.scandir(cur) as it:
+            for entry in it:
+                with suppress(OSError):
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
     return total
 
 

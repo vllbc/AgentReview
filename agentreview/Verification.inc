@@ -458,6 +458,13 @@
         });
     });
 }
+- (void)clearPendingVerifyIfMatching:(NSString *)rid {
+    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+        self.pendingVerifyInfo = nil;
+        [self layoutFloatingDock];
+        [self syncFloatingDock];
+    }
+}
 - (void)acceptVerifyNow:(id)sender {
     if (self.verifying) return;
     NSDictionary *report=self.verifyReport;
@@ -468,11 +475,7 @@
     [self.verifyPanel orderOut:nil];
     if (!rid.length)
         return;
-    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-        self.pendingVerifyInfo = nil;
-        [self layoutFloatingDock];
-        [self syncFloatingDock];
-    }
+    [self clearPendingVerifyIfMatching:rid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *result = [self bridge:@{@"client" : @"accept_verify", @"id" : rid, @"comment_id":cid, @"report_id":version}];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -509,11 +512,7 @@
     [self.verifyPanel orderOut:nil];
     if (!rid.length)
         return;
-    if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
-        self.pendingVerifyInfo = nil;
-        [self layoutFloatingDock];
-        [self syncFloatingDock];
-    }
+    [self clearPendingVerifyIfMatching:rid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *rep = [self bridge:@{
           @"client" : @"reject_verify", @"comment_id":cid, @"report_id":version,

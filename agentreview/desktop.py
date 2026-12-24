@@ -414,6 +414,80 @@ def _locate_document_crop(rid, version, item, probe):
         }
 
 
+def _prepare_entry_image(
+    crop_dir: Path,
+    entry: dict,
+    fields: dict,
+    active_vision_mode: str,
+    *,
+    suffix: str,
+) -> tuple[bytes, dict, dict, list[Path]]:
+    """Mask, vision-optimize, and persist an annotation crop and optional clean baseline."""
+    raw = privacy.mask_image(
+        media.read_queue_image(entry)
+        if entry.get("stored_image")
+        else base64.b64decode(entry["png"], validate=True),
+        entry.get("masks"),
+    )
+    png_bytes, opt_info = vision_opt.optimize_image_for_ai(
+        raw, mode=active_vision_mode, orig_size=entry.get("orig_size")
+    )
+    crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    crop_file = crop_dir / f"crop-{suffix}.png"
+    artifacts.write(crop_file, png_bytes)
+    created = [crop_file]
+
+    raw_before_file = None
+    if entry.get("stored_baseline") or entry.get("safe_baseline_png"):
+        # The native client exports a second image with masks only. Apply
+        # masks here too, before resampling or writing anything to disk.
+        clean = privacy.mask_image(
+            media.read_queue_image(entry, baseline=True)
+            if entry.get("stored_baseline")
+            else base64.b64decode(entry["safe_baseline_png"], validate=True),
+            entry.get("masks"),
+        )
+        with Image.open(io.BytesIO(clean)) as baseline, Image.open(io.BytesIO(raw)) as marked:
+            if baseline.format != "PNG" or baseline.size != marked.size:
+                raise ValueError("验收底图与批注图尺寸不一致，请重新框选")
+        raw_opt, _ = vision_opt.optimize_image_for_ai(
+            clean, mode=active_vision_mode, orig_size=entry.get("orig_size")
+        )
+        raw_before_file = crop_dir / f"baseline-{suffix}.png"
+        artifacts.write(raw_before_file, raw_opt)
+        created.append(raw_before_file)
+    elif isinstance(entry.get("raw_png"), str) and entry["raw_png"]:
+        with suppress(ValueError, OSError):
+            raw_before_bytes = base64.b64decode(entry["raw_png"], validate=True)
+            raw_opt, _ = vision_opt.optimize_image_for_ai(
+                raw_before_bytes, mode=active_vision_mode, orig_size=entry.get("orig_size")
+            )
+            raw_before_file = crop_dir / f"raw-{suffix}.png"
+            artifacts.write(raw_before_file, raw_opt)
+            created.append(raw_before_file)
+
+    item = {
+        **fields,
+        "baseline_safe": True,
+        "orig_size": opt_info["orig_size"],
+        "crop_path": str(crop_file),
+        "vision_opt": {
+            "mode": opt_info["mode"],
+            "ai_size": opt_info["ai_size"],
+            "tokens_saved": opt_info["tokens_saved"],
+        },
+        "type": "desktop",
+        "box": [0, 0, 1, 1],
+    }
+    if entry.get("masks"):
+        item["masks"] = entry["masks"]
+    if type(entry.get("window_id")) is int and entry["window_id"] > 0:
+        item["window_id"] = entry["window_id"]
+    if raw_before_file:
+        item["raw_before_path"] = str(raw_before_file)
+    return png_bytes, opt_info, item, created
+
+
 def _prepare_bound_batch(
     rid,
     parent_state,
@@ -434,6 +508,7 @@ def _prepare_bound_batch(
     current_version = int(parent_state.get("version") or 1)
     deliv_kind = "web" if parent_state.get("web") else "file"
     active_project = evidence.active_project(data, entries, tid) or parent_state.get("project")
+    active_vision_mode = vision_opt.vision_mode()
 
     try:
         for entry in entries:
@@ -458,61 +533,13 @@ def _prepare_bound_batch(
             text = meta["text"]
             if not 0 < len(text) <= 4000:
                 raise ValueError("请填写 1 至 4000 字批注")
-            raw = privacy.mask_image(
-                media.read_queue_image(entry)
-                if entry.get("stored_image")
-                else base64.b64decode(entry["png"], validate=True),
-                entry.get("masks"),
-            )
-            png_bytes, opt_info = vision_opt.optimize_image_for_ai(
-                raw, orig_size=entry.get("orig_size")
+            cid = uuid.uuid4().hex
+            png_bytes, opt_info, item, created = _prepare_entry_image(
+                crop_dir, entry, fields, active_vision_mode, suffix=cid
             )
             total_vision_saved += int(opt_info.get("tokens_saved") or 0)
-            crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cid = uuid.uuid4().hex
-            crop_file = crop_dir / f"crop-{cid}.png"
-            artifacts.write(crop_file, png_bytes)
-            created_files.append(crop_file)
-
-            raw_before_file = None
-            if entry.get("stored_baseline") or entry.get("safe_baseline_png"):
-                clean = privacy.mask_image(
-                    media.read_queue_image(entry, baseline=True)
-                    if entry.get("stored_baseline")
-                    else base64.b64decode(entry["safe_baseline_png"], validate=True),
-                    entry.get("masks"),
-                )
-                with Image.open(io.BytesIO(clean)) as baseline, Image.open(io.BytesIO(raw)) as marked:
-                    if baseline.format != "PNG" or baseline.size != marked.size:
-                        raise ValueError("验收底图与批注图尺寸不一致，请重新框选")
-                raw_opt, _ = vision_opt.optimize_image_for_ai(clean, orig_size=entry.get("orig_size"))
-                raw_before_file = crop_dir / f"baseline-{cid}.png"
-                artifacts.write(raw_before_file, raw_opt)
-                created_files.append(raw_before_file)
-            elif isinstance(entry.get("raw_png"), str) and entry["raw_png"]:
-                with suppress(ValueError, OSError):
-                    raw_before_bytes = base64.b64decode(entry["raw_png"], validate=True)
-                    raw_opt, _ = vision_opt.optimize_image_for_ai(
-                        raw_before_bytes, orig_size=entry.get("orig_size")
-                    )
-                    raw_before_file = crop_dir / f"raw-{cid}.png"
-                    artifacts.write(raw_before_file, raw_opt)
-                    created_files.append(raw_before_file)
-
-            item = {**fields, "baseline_safe": True, "orig_size": opt_info["orig_size"]}
-            if entry.get("masks"):
-                item["masks"] = entry["masks"]
-            if type(entry.get("window_id")) is int and entry["window_id"] > 0:
-                item["window_id"] = entry["window_id"]
-            item["crop_path"] = str(crop_file)
-            if raw_before_file:
-                item["raw_before_path"] = str(raw_before_file)
-            item["vision_opt"] = {
-                "mode": opt_info["mode"],
-                "ai_size": opt_info["ai_size"],
-                "tokens_saved": opt_info["tokens_saved"],
-            }
-            item.update(type="desktop", box=[0, 0, 1, 1])
+            created_files.extend(created)
+            raw_before_path = item.get("raw_before_path")
 
             doc_box = None
             doc_match = item.get("document_match") if isinstance(item.get("document_match"), dict) else None
@@ -521,7 +548,7 @@ def _prepare_bound_batch(
                 and not entry.get("minimal")
                 and not entry.get("masks")
             ):
-                probe = raw_before_file.read_bytes() if raw_before_file else png_bytes
+                probe = Path(raw_before_path).read_bytes() if raw_before_path else png_bytes
                 doc_match = _locate_document_crop(rid, current_version, item, probe)
                 if doc_match:
                     doc_box = doc_match.get("doc_box")
@@ -539,7 +566,7 @@ def _prepare_bound_batch(
             if doc_box:
                 comment_rec["doc_box"] = doc_box
             staged.comments.append(comment_rec)
-            meta["crop_path"] = str(crop_file)
+            meta["crop_path"] = item["crop_path"]
             rich_entries.append(meta)
 
         target, state = commit_submission(
@@ -600,14 +627,20 @@ def _prepare_batch(rid, data, entries, tid):
             review["project"] = str(Path(active_project).expanduser().resolve())
             save(con, review)
 
+    active_vision_mode = vision_opt.vision_mode()
+    staged_annotations: list[tuple[dict, str, bytes]] = []
+
     for idx, entry in enumerate(entries, 1):
-        proj_dir=evidence.entry_project(entry,active_project,tid,data.get("manual_only"))
-        fields=evidence.context(entry,proj_dir)
-        meta={**fields,"text":(entry.get("text") or "").strip()}
+        proj_dir = evidence.entry_project(entry, active_project, tid, data.get("manual_only"))
+        fields = evidence.context(entry, proj_dir)
+        meta = {**fields, "text": (entry.get("text") or "").strip()}
         if entry.get("video_path"):
+            if staged_annotations:
+                live.annotate_batch(rid, staged_annotations)
+                staged_annotations.clear()
             rec = _attach_recording(rid, entry)
             if rec:
-                meta["text"]=rec.get("note") or meta["text"]
+                meta["text"] = rec.get("note") or meta["text"]
                 meta["video_file_path"] = rec.get("path")
                 meta["keyframe_paths"] = rec.get("keyframe_paths") or []
             rich_entries.append(meta)
@@ -615,54 +648,16 @@ def _prepare_batch(rid, data, entries, tid):
         text = meta["text"]
         if not 0 < len(text) <= 4000:
             raise ValueError("请填写 1 至 4000 字批注")
-        raw = privacy.mask_image(
-            media.read_queue_image(entry) if entry.get("stored_image") else base64.b64decode(entry["png"], validate=True), entry.get("masks")
-        )
-        png_bytes, opt_info = vision_opt.optimize_image_for_ai(
-            raw, orig_size=entry.get("orig_size")
+        png_bytes, opt_info, item, _ = _prepare_entry_image(
+            crop_dir, entry, fields, active_vision_mode, suffix=str(idx)
         )
         total_vision_saved += int(opt_info.get("tokens_saved") or 0)
-        crop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        crop_file = crop_dir / f"crop-{idx}.png"
-        artifacts.write(crop_file,png_bytes)
-
-        raw_before_file = None
-        if entry.get("stored_baseline") or entry.get("safe_baseline_png"):
-            # The native client exports a second image with masks only. Apply
-            # masks here too, before resampling or writing anything to disk.
-            clean = privacy.mask_image(media.read_queue_image(entry,baseline=True) if entry.get("stored_baseline") else base64.b64decode(entry["safe_baseline_png"], validate=True), entry.get("masks"))
-            with Image.open(io.BytesIO(clean)) as baseline, Image.open(io.BytesIO(raw)) as marked:
-                if baseline.format != "PNG" or baseline.size != marked.size:
-                    raise ValueError("验收底图与批注图尺寸不一致，请重新框选")
-            raw_opt, _ = vision_opt.optimize_image_for_ai(clean, orig_size=entry.get("orig_size"))
-            raw_before_file = crop_dir / f"baseline-{idx}.png"
-            artifacts.write(raw_before_file, raw_opt)
-        elif isinstance(entry.get("raw_png"), str) and entry["raw_png"]:
-            with suppress(ValueError, OSError):
-                raw_before_bytes = base64.b64decode(entry["raw_png"], validate=True)
-                raw_opt, _ = vision_opt.optimize_image_for_ai(
-                    raw_before_bytes, orig_size=entry.get("orig_size")
-                )
-                raw_before_file = crop_dir / f"raw-{idx}.png"
-                artifacts.write(raw_before_file,raw_opt)
-
-        item={**fields, "baseline_safe": True,"orig_size":opt_info["orig_size"]}
-        if entry.get("masks"):
-            item["masks"]=entry["masks"]
-        if type(entry.get("window_id")) is int and entry["window_id"]>0:
-            item["window_id"]=entry["window_id"]
-        item["crop_path"] = str(crop_file)
-        if raw_before_file:
-            item["raw_before_path"] = str(raw_before_file)
-        item["vision_opt"] = {
-            "mode": opt_info["mode"],
-            "ai_size": opt_info["ai_size"],
-            "tokens_saved": opt_info["tokens_saved"],
-        }
-        item.update(type="desktop", box=[0, 0, 1, 1])
-        live.annotate(rid, item, text, png_bytes)
-        meta["crop_path"]=str(crop_file)
+        staged_annotations.append((item, text, png_bytes))
+        meta["crop_path"] = item["crop_path"]
         rich_entries.append(meta)
+
+    if staged_annotations:
+        live.annotate_batch(rid, staged_annotations)
 
     vision_opt.record_token_savings(vision_saved=total_vision_saved)
     state = submit_review(rid, Submission(version=1, notify=bool(tid)))
@@ -1151,7 +1146,7 @@ def _compile_bundle(bundle, digest, *, portable, universal, standalone=False):
         "CFBundleName": "AgentReview",
         "CFBundleDisplayName": "AgentReview",
         "CFBundleShortVersionString": updater.current_version(),
-        "CFBundleVersion": "16",
+        "CFBundleVersion": "17",
         "CFBundlePackageType": "APPL",
         "CFBundleIconFile": "AppIcon",
         "CFBundleURLTypes": [{

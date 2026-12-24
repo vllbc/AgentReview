@@ -43,7 +43,7 @@ def current_version() -> str:
                 return m.group(1)
     with suppress(importlib.metadata.PackageNotFoundError):
         return importlib.metadata.version("agentreview-local")
-    return "0.8.0"
+    return "0.8.1"
 
 
 def parse_version(raw: str) -> tuple[int, int, int, int, int]:
@@ -173,6 +173,16 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
     release_url = releases_fallback
     notes = ""
     published_at = ""
+    def _err(msg: str) -> dict:
+        return {
+            "current": cur,
+            "latest": cur,
+            "has_update": False,
+            "release_url": releases_fallback,
+            "error": msg,
+            **inst,
+        }
+
     try:
         with httpx.Client(timeout=6.0, follow_redirects=True) as client:
             res = client.get(api_url, headers=headers)
@@ -187,25 +197,11 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
                 tag = loc.rsplit("/releases/tag/", 1)[-1].split("?", 1)[0].strip()
                 release_url = loc
             elif redir.status_code == 404:
-                return {
-                    "current": cur,
-                    "latest": cur,
-                    "has_update": False,
-                    "release_url": releases_fallback,
-                    "error": "未找到公开 Release（仓库可能尚未公开发布）",
-                    **inst,
-                }
+                return _err("未找到公开 Release（仓库可能尚未公开发布）")
             else:
                 res.raise_for_status()
         elif res.status_code == 404:
-            return {
-                "current": cur,
-                "latest": cur,
-                "has_update": False,
-                "release_url": releases_fallback,
-                "error": "未找到公开 Release（仓库可能尚未公开发布）",
-                **inst,
-            }
+            return _err("未找到公开 Release（仓库可能尚未公开发布）")
         else:
             res.raise_for_status()
             rel = res.json()
@@ -214,14 +210,7 @@ def check_update(*, force: bool = False, repo: str | None = None) -> dict:
             notes = str(rel.get("body") or "").strip()[:600]
             published_at = str(rel.get("published_at") or "")
     except (httpx.HTTPError, ValueError) as exc:
-        return {
-            "current": cur,
-            "latest": cur,
-            "has_update": False,
-            "release_url": releases_fallback,
-            "error": f"检查更新失败：{str(exc)[:140]}",
-            **inst,
-        }
+        return _err(f"检查更新失败：{str(exc)[:140]}")
 
     latest = tag.lstrip("vV") or cur
     now = int(time.time())

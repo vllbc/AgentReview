@@ -10,9 +10,10 @@ typedef struct { int start, end, index; } ARSpan;
 
 static inline BOOL arNearColor(uint32_t a, uint32_t b, int tol) {
     if (a==b) return YES;
-    return abs((int)(a&255)-(int)(b&255))<=tol &&
-           abs((int)((a>>8)&255)-(int)((b>>8)&255))<=tol &&
-           abs((int)((a>>16)&255)-(int)((b>>16)&255))<=tol;
+    unsigned span=(unsigned)(tol*2);
+    return (unsigned)((int)(a&255)-(int)(b&255)+tol)<=span &&
+           (unsigned)((int)((a>>8)&255)-(int)((b>>8)&255)+tol)<=span &&
+           (unsigned)((int)((a>>16)&255)-(int)((b>>16)&255)+tol)<=span;
 }
 
 static int arFillRoot(ARFill *fills, int i) {
@@ -210,7 +211,7 @@ static NSArray *arVisualRegions(CGImageRef image,NSRect viewport,NSArray **bands
     int width=(int)round(NSWidth(viewport)*ratio);
     int height=(int)round(NSHeight(viewport)*ratio);
     if (width<16 || height<16) return @[];
-    uint32_t *pixels=calloc(width*height,sizeof(uint32_t));
+    uint32_t *pixels=malloc((size_t)width*(size_t)height*sizeof(uint32_t));
     ARFill *fills=malloc(maxFills*sizeof(ARFill));
     if (!pixels || !fills) { free(fills); free(pixels); return @[]; }
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
@@ -224,8 +225,18 @@ static NSArray *arVisualRegions(CGImageRef image,NSRect viewport,NSArray **bands
     CGContextRelease(ctx);
     const CGFloat sx=NSWidth(viewport)/width,sy=NSHeight(viewport)/height;
     NSMutableArray *nodes=[NSMutableArray array];
-    *bands=arTextBands(pixels,width,height,viewport,nodes);
-    int total=arFindFills(pixels,width,height,fills,maxFills);
+    __block NSArray *localBands=nil;
+    __block int total=0;
+    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t pass) {
+        if (pass==0) {
+            @autoreleasepool {
+                localBands=arTextBands(pixels,width,height,viewport,nodes);
+            }
+        } else {
+            total=arFindFills(pixels,width,height,fills,maxFills);
+        }
+    });
+    *bands=localBands;
     for (int i=0;i<total && nodes.count<600;i++) {
         const ARFill *f=fills+i;
         int w=f->right-f->left,h=f->bottom-f->top;

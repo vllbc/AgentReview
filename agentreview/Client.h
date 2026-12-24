@@ -314,16 +314,9 @@ static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat
     }
 
     // 2. Fall back to installed macOS .app icon if no bundled logo exists for this key.
-    if (appPath.length && [NSFileManager.defaultManager fileExistsAtPath:appPath]) {
-        NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:appPath];
-        if (realIcon) {
-            NSImage *sized = [realIcon copy];
-            sized.size = NSMakeSize(size, size);
-            [arAgentIconCache() setObject:sized forKey:cacheKey];
-            return sized;
-        }
-    }
-    // Check common app bundle locations (/Applications and ~/Applications)
+    NSMutableArray<NSString *> *appCandidates = [NSMutableArray array];
+    if (appPath.length)
+        [appCandidates addObject:appPath];
     NSDictionary<NSString *, NSArray<NSString *> *> *knownApps = @{
         @"t3" : @[ @"T3 Code.app", @"T3 Code (Beta).app" ],
         @"claude" : @[ @"Claude.app" ],
@@ -341,15 +334,17 @@ static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat
     ];
     for (NSString *appName in knownApps[key] ?: @[]) {
         for (NSString *root in appRoots) {
-            NSString *cand = [root stringByAppendingPathComponent:appName];
-            if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
-                NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:cand];
-                if (realIcon) {
-                    NSImage *sized = [realIcon copy];
-                    sized.size = NSMakeSize(size, size);
-                    [arAgentIconCache() setObject:sized forKey:cacheKey];
-                    return sized;
-                }
+            [appCandidates addObject:[root stringByAppendingPathComponent:appName]];
+        }
+    }
+    for (NSString *cand in appCandidates) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
+            NSImage *realIcon = [NSWorkspace.sharedWorkspace iconForFile:cand];
+            if (realIcon) {
+                NSImage *sized = [realIcon copy];
+                sized.size = NSMakeSize(size, size);
+                [arAgentIconCache() setObject:sized forKey:cacheKey];
+                return sized;
             }
         }
     }
@@ -2034,20 +2029,6 @@ static ARPillView *pillBadge(NSView *view, NSString *text, NSRect frame, NSColor
     [view addSubview:badge];
     return badge;
 }
-static ARPillView *keyCap(NSView *view, NSString *text, CGFloat x, CGFloat y) {
-    NSFont *font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
-    NSSize sz = [text sizeWithAttributes:@{NSFontAttributeName : font}];
-    CGFloat w = MAX(26, ceil(sz.width) + 14);
-    ARPillView *cap = [[ARPillView alloc] initWithFrame:NSMakeRect(x, y, w, 22)];
-    cap.text = text;
-    cap.font = font;
-    cap.fgColor = NSColor.labelColor;
-    cap.bgColor = [NSColor.labelColor colorWithAlphaComponent:0.06];
-    cap.borderColor = [NSColor.labelColor colorWithAlphaComponent:0.18];
-    cap.radius = 5.5;
-    [view addSubview:cap];
-    return cap;
-}
 static inline NSString *L(NSString *zh, NSString *en);
 static ARActionButton *actionBtn(NSView *view, NSString *text, NSRect frame, id owner, SEL action,
                                  ARBtnStyle style, NSString *symbol) {
@@ -2124,12 +2105,6 @@ static NSScrollView *scroller(NSView *parent, NSRect frame) {
         [[ARStack alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
     [parent addSubview:scroll];
     return scroll;
-}
-static NSBox *rule(NSView *parent, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
-    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(x, y, w, h)];
-    line.boxType = NSBoxSeparator;
-    [parent addSubview:line];
-    return line;
 }
 
 // --- Bilingual UI (auto-detects system locale; overridable in Settings) ---

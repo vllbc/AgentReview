@@ -48,19 +48,18 @@
               }
               return NO;
           }
-          if (!s.filteredSessions.count) {
-              if (ev.keyCode == kVK_Escape) {
-                  if (s.search.stringValue.length) {
-                      s.search.stringValue = @"";
-                      [s.searchBar syncAccessories];
-                      [s drawSessions];
-                      return YES;
-                  }
-                  [s.client performClose:nil];
+          if (ev.keyCode == kVK_Escape) {
+              if (s.search.stringValue.length) {
+                  s.search.stringValue = @"";
+                  [s.searchBar syncAccessories];
+                  [s drawSessions];
                   return YES;
               }
-              return NO;
+              [s.client performClose:nil];
+              return YES;
           }
+          if (!s.filteredSessions.count)
+              return NO;
           if (ev.keyCode == kVK_DownArrow || ev.keyCode == kVK_UpArrow) {
               NSInteger cur = s.chosen ? [s.filteredSessions indexOfObject:s.chosen] : NSNotFound;
               NSInteger next = 0;
@@ -124,16 +123,6 @@
                   [s bindClient:nil];
                   return YES;
               }
-          }
-          if (ev.keyCode == kVK_Escape) {
-              if (s.search.stringValue.length) {
-                  s.search.stringValue = @"";
-                  [s.searchBar syncAccessories];
-                  [s drawSessions];
-                  return YES;
-              }
-              [s.client performClose:nil];
-              return YES;
           }
           return NO;
         };
@@ -368,7 +357,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     brandBadge.cornerRadius = 7.5;
     NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 114, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.0"];
+    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.1"];
     NSTextField *verLbl = caption(side, verTag, NSMakeRect(sw - 64, 46, 48, 16), 10.5, NO);
     verLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
     verLbl.textColor = NSColor.tertiaryLabelColor;
@@ -2643,7 +2632,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.8.0";
+            ?: @"0.8.1";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";

@@ -2,16 +2,22 @@
 HTML DOM) and match them against normalized user annotation boxes.
 """
 
+import ctypes
+import hashlib
 import io
 import math
 import posixpath
 import re
+import sys
 import threading
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+from array import array
 from collections import Counter
 from contextlib import closing, suppress
+from itertools import accumulate
+from operator import add, mul
 
 from . import markup
 
@@ -841,24 +847,72 @@ def parse_native_page_hint(
     return None
 
 
+_VDSP_LOCK = threading.Lock()
+_VDSP_FUNCS: tuple | None | bool = False
+_PAGE_THUMB_LOCK = threading.Lock()
+_PAGE_THUMB_CACHE: dict[tuple[int, bytes], tuple] = {}
+_MAX_PAGE_THUMB_CACHE = 128
+
+
+def _get_vdsp():
+    """Lazily load macOS Accelerate vDSP_conv + vDSP_vfltu8 (zero dependencies)."""
+    global _VDSP_FUNCS
+    if _VDSP_FUNCS is not False:
+        return _VDSP_FUNCS
+    with _VDSP_LOCK:
+        if _VDSP_FUNCS is not False:
+            return _VDSP_FUNCS
+        if sys.platform != "darwin":
+            _VDSP_FUNCS = None
+            return None
+        try:
+            acc = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+            conv = acc.vDSP_conv
+            conv.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_long,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_long,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_long,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            conv.restype = None
+            vfltu8 = acc.vDSP_vfltu8
+            vfltu8.argtypes = [
+                ctypes.POINTER(ctypes.c_ubyte),
+                ctypes.c_long,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_long,
+                ctypes.c_ulong,
+            ]
+            vfltu8.restype = None
+            _VDSP_FUNCS = (conv, vfltu8)
+        except (OSError, AttributeError):
+            _VDSP_FUNCS = None
+        return _VDSP_FUNCS
+
+
 def _integral_luma(pixels: bytes, w: int, h: int) -> tuple[list[int], list[int]]:
     """Build 2D prefix sums of luminance and luminance^2 for O(1) patch mean/variance."""
     stride = w + 1
-    s1 = [0] * (stride * (h + 1))
-    s2 = [0] * (stride * (h + 1))
+    zeros = [0] * stride
+    s1 = list(zeros)
+    s2 = list(zeros)
+    prev1 = zeros
+    prev2 = zeros
+    mv = memoryview(pixels)
     for y in range(h):
-        row_p = y * w
-        row_cur = (y + 1) * stride
-        row_prev = y * stride
-        acc1 = 0
-        acc2 = 0
-        for x in range(w):
-            v = pixels[row_p + x]
-            acc1 += v
-            acc2 += v * v
-            idx = row_cur + x + 1
-            s1[idx] = s1[row_prev + x + 1] + acc1
-            s2[idx] = s2[row_prev + x + 1] + acc2
+        row = mv[y * w : (y + 1) * w]
+        r1 = [0, *accumulate(row)]
+        r2 = [0, *accumulate(map(mul, row, row))]
+        cur1 = list(map(add, prev1, r1))
+        cur2 = list(map(add, prev2, r2))
+        s1.extend(cur1)
+        s2.extend(cur2)
+        prev1 = cur1
+        prev2 = cur2
     return s1, s2
 
 
@@ -869,9 +923,7 @@ def _match_template_on_page(
     width_fracs: list[float],
     target_w: int = 96,
 ) -> tuple[float, list[float]] | None:
-    """Coarse-to-fine Normalized Cross-Correlation (NCC) template search in pure Pillow."""
-    from operator import mul
-
+    """Coarse-to-fine Normalized Cross-Correlation (NCC) template search (vDSP-accelerated on macOS)."""
     from PIL import Image
 
     pw, ph = page_l.size
@@ -881,10 +933,21 @@ def _match_template_on_page(
     scale_p = target_w / float(pw)
     sw = max(24, round(pw * scale_p))
     sh = max(24, round(ph * scale_p))
-    page_small = page_l.resize((sw, sh), Image.Resampling.BILINEAR)
+    page_small = page_l if (pw == sw and ph == sh) else page_l.resize((sw, sh), Image.Resampling.BILINEAR)
     p_bytes = page_small.tobytes()
     s1, s2 = _integral_luma(p_bytes, sw, sh)
     stride = sw + 1
+
+    vdsp = _get_vdsp()
+    a_ptr = None
+    a_arr = None
+    if vdsp is not None:
+        v_conv, v_fltu8 = vdsp
+        n_pix = sw * sh
+        a_arr = array("f", [0.0]) * n_pix
+        a_ptr = (ctypes.c_float * n_pix).from_buffer(a_arr)
+        u8_buf = (ctypes.c_ubyte * n_pix).from_buffer_copy(p_bytes)
+        v_fltu8(u8_buf, 1, a_ptr, 1, n_pix)
 
     crop_aspect = ch / float(cw)
     best_ncc = -1.0
@@ -897,7 +960,7 @@ def _match_template_on_page(
         if th > sh or (tw, th) in seen_dims:
             continue
         seen_dims.add((tw, th))
-        tmpl = crop_l.resize((tw, th), Image.Resampling.BILINEAR)
+        tmpl = crop_l.resize((tw, th), Image.Resampling.BILINEAR, reducing_gap=2.0)
         t_bytes = tmpl.tobytes()
         n = tw * th
         t_mean = sum(t_bytes) / n
@@ -907,56 +970,112 @@ def _match_template_on_page(
         if t_var < n * 25.0:
             continue
         t_norm = math.sqrt(t_var)
-        t_rows = [t_zero[dy * tw : (dy + 1) * tw] for dy in range(th)]
+        min_pvar = n * 16.0
+        inv_n = 1.0 / n
+        max_y = sh - th
+        max_x = sw - tw
 
-        def eval_at(
-            x0: int,
-            y0: int,
-            _tw=tw,
-            _th=th,
-            _n=n,
-            _trows=t_rows,
-            _tn=t_norm,
-        ) -> float:
-            x1 = x0 + _tw
-            y1 = y0 + _th
-            i00 = y0 * stride + x0
-            i10 = y0 * stride + x1
-            i01 = y1 * stride + x0
-            i11 = y1 * stride + x1
-            ps = s1[i11] - s1[i10] - s1[i01] + s1[i00]
-            ps2 = s2[i11] - s2[i10] - s2[i01] + s2[i00]
-            p_var = ps2 - (ps * ps) / _n
-            if p_var < _n * 16.0:
-                return -1.0
-            dot = 0.0
-            row_off = y0 * sw + x0
-            for t_row in _trows:
-                dot += sum(map(mul, t_row, p_bytes[row_off : row_off + _tw]))
-                row_off += sw
-            return dot / (_tn * math.sqrt(p_var))
+        top_sc = -1.0
+        top_x = 0
+        top_y = 0
 
-        step = 3 if (sw - tw > 12 or sh - th > 12) else 1
-        top_local = (-1.0, 0, 0)
-        for y0 in range(0, sh - th + 1, step):
-            for x0 in range(0, sw - tw + 1, step):
-                sc = eval_at(x0, y0)
-                if sc > top_local[0]:
-                    top_local = (sc, x0, y0)
+        if vdsp is not None and a_ptr is not None:
+            v_conv = vdsp[0]
+            flen = (th - 1) * sw + tw
+            out_len = sw * sh - flen + 1
+            f_arr = array("f", [0.0]) * flen
+            for dy in range(th):
+                f_arr[dy * sw : dy * sw + tw] = array("f", t_zero[dy * tw : (dy + 1) * tw])
+            c_arr = array("f", [0.0]) * out_len
+            f_ptr = (ctypes.c_float * flen).from_buffer(f_arr)
+            c_ptr = (ctypes.c_float * out_len).from_buffer(c_arr)
+            v_conv(a_ptr, 1, f_ptr, 1, c_ptr, 1, out_len, flen)
 
-        if step > 1 and top_local[0] > 0.45:
-            cx, cy = top_local[1], top_local[2]
-            for y0 in range(max(0, cy - step), min(sh - th, cy + step) + 1):
-                for x0 in range(max(0, cx - step), min(sw - tw, cx + step) + 1):
+            min_pvar_sqrt = math.sqrt(min_pvar)
+            thresh_dot = 0.0
+            step = 2 if (max_x > 8 or max_y > 8) else 1
+            passes = [(0, max_y + 1, 0, max_x + 1, step)]
+            for idx_pass in range(2):
+                if idx_pass == 1:
+                    if step <= 1 or top_sc <= 0.45:
+                        break
+                    passes.append((
+                        max(0, top_y - step),
+                        min(max_y, top_y + step) + 1,
+                        max(0, top_x - step),
+                        min(max_x, top_x + step) + 1,
+                        1,
+                    ))
+                y_start, y_end, x_start, x_end, step_sz = passes[idx_pass]
+                for y0 in range(y_start, y_end, step_sz):
+                    row_c = y0 * sw
+                    y0_s = y0 * stride
+                    y1_s = (y0 + th) * stride
+                    for x0 in range(x_start, x_end, step_sz):
+                        dot = c_arr[row_c + x0]
+                        if dot <= thresh_dot:
+                            continue
+                        x1 = x0 + tw
+                        ps = s1[y1_s + x1] - s1[y0_s + x1] - s1[y1_s + x0] + s1[y0_s + x0]
+                        ps2 = s2[y1_s + x1] - s2[y0_s + x1] - s2[y1_s + x0] + s2[y0_s + x0]
+                        p_var = ps2 - ps * ps * inv_n
+                        if p_var < min_pvar:
+                            continue
+                        sc = dot / (t_norm * math.sqrt(p_var))
+                        if sc > top_sc:
+                            top_sc, top_x, top_y = sc, x0, y0
+                            thresh_dot = top_sc * t_norm * min_pvar_sqrt
+        else:
+            t_rows = [t_zero[dy * tw : (dy + 1) * tw] for dy in range(th)]
+
+            def eval_at(
+                x0: int,
+                y0: int,
+                _tw=tw,
+                _th=th,
+                _inv_n=inv_n,
+                _min_pvar=min_pvar,
+                _trows=t_rows,
+                _tn=t_norm,
+            ) -> float:
+                x1 = x0 + _tw
+                y1 = y0 + _th
+                i00 = y0 * stride + x0
+                i10 = y0 * stride + x1
+                i01 = y1 * stride + x0
+                i11 = y1 * stride + x1
+                ps = s1[i11] - s1[i10] - s1[i01] + s1[i00]
+                ps2 = s2[i11] - s2[i10] - s2[i01] + s2[i00]
+                p_var = ps2 - ps * ps * _inv_n
+                if p_var < _min_pvar:
+                    return -1.0
+                dot = 0.0
+                row_off = y0 * sw + x0
+                for t_row in _trows:
+                    dot += sum(map(mul, t_row, p_bytes[row_off : row_off + _tw]))
+                    row_off += sw
+                return dot / (_tn * math.sqrt(p_var))
+
+            step = 3 if (max_x > 12 or max_y > 12) else 1
+            for y0 in range(0, max_y + 1, step):
+                for x0 in range(0, max_x + 1, step):
                     sc = eval_at(x0, y0)
-                    if sc > top_local[0]:
-                        top_local = (sc, x0, y0)
+                    if sc > top_sc:
+                        top_sc, top_x, top_y = sc, x0, y0
 
-        if top_local[0] > best_ncc:
-            best_ncc = top_local[0]
+            if step > 1 and top_sc > 0.45:
+                cx, cy = top_x, top_y
+                for y0 in range(max(0, cy - step), min(max_y, cy + step) + 1):
+                    for x0 in range(max(0, cx - step), min(max_x, cx + step) + 1):
+                        sc = eval_at(x0, y0)
+                        if sc > top_sc:
+                            top_sc, top_x, top_y = sc, x0, y0
+
+        if top_sc > best_ncc:
+            best_ncc = top_sc
             best_box = _norm_box(
-                top_local[1] / float(sw),
-                top_local[2] / float(sh),
+                top_x / float(sw),
+                top_y / float(sh),
                 tw / float(sw),
                 th / float(sh),
             )
@@ -966,6 +1085,35 @@ def _match_template_on_page(
     if best_box is None:
         return None
     return best_ncc, best_box
+
+
+def _page_thumb_cached(raw_page: bytes):
+    """Decode & cache 96px grayscale thumbnail by content digest so repeat matches skip PNG decode."""
+    from PIL import Image, ImageStat
+
+    key = (len(raw_page), hashlib.blake2b(raw_page, digest_size=16).digest())
+    with _PAGE_THUMB_LOCK:
+        hit = _PAGE_THUMB_CACHE.get(key)
+    if hit is not None:
+        return hit
+    val = None
+    try:
+        with Image.open(io.BytesIO(raw_page)) as im:
+            if min(im.size) >= 16 and im.height <= 5 * im.width:
+                thumb = im.resize(
+                    (96, max(24, round(96 * im.height / im.width))),
+                    Image.Resampling.BILINEAR,
+                    reducing_gap=2.0,
+                ).convert("L")
+                if ImageStat.Stat(thumb).stddev[0] >= 1:
+                    val = (thumb, thumb.tobytes())
+    except (OSError, ValueError):
+        val = None
+    with _PAGE_THUMB_LOCK:
+        if len(_PAGE_THUMB_CACHE) >= _MAX_PAGE_THUMB_CACHE:
+            _PAGE_THUMB_CACHE.clear()
+        _PAGE_THUMB_CACHE[key] = val
+    return val
 
 
 def match_crop_visually(
@@ -998,22 +1146,18 @@ def match_crop_visually(
     # At most 100 rendered pages. Keep just the thumbnails, never all full-size PNGs.
     rows = page_images.items() if isinstance(page_images, dict) else page_images
     thumbs = {}
+    by_pixels: dict[bytes, list[int]] = {}
     for pnum, raw_page in rows:
         if not raw_page:
             continue
-        try:
-            with Image.open(io.BytesIO(raw_page)) as im:
-                if min(im.size) < 16 or im.height > 5 * im.width:
-                    continue
-                thumb = im.resize((96, max(24, round(96 * im.height / im.width))), Image.Resampling.BILINEAR).convert("L")
-        except (OSError, ValueError):
+        cached = _page_thumb_cached(raw_page)
+        if cached is None:
             continue
-        if ImageStat.Stat(thumb).stddev[0] >= 1:
-            thumbs[int(pnum)] = thumb
+        thumb, tbytes = cached
+        pnum_i = int(pnum)
+        thumbs[pnum_i] = thumb
+        by_pixels.setdefault(tbytes, []).append(pnum_i)
     # Identical pages must remain separate candidates, but need only one search.
-    by_pixels = {}
-    for pnum, thumb in thumbs.items():
-        by_pixels.setdefault(thumb.tobytes(), []).append(pnum)
     candidates = list(by_pixels.values())
     if len(candidates) > 6:
         coarse = []

@@ -169,6 +169,39 @@ def _host_from_ppid_chain(pid: int, tree: dict[int, tuple[int, str]], lib=None) 
     return "Unknown"
 
 
+def _macos_bsd_fields(raw: bytes) -> tuple[int, int, int, int, int, int, int, str]:
+    ppid = struct.unpack_from("<I", raw, 16)[0]
+    uid, ruid = struct.unpack_from("<I4xI", raw, 20)
+    pgid, tpgid = struct.unpack_from("<I8xI", raw, 100)
+    tdev = struct.unpack_from("<i", raw, 108)[0]
+    sec, usec = struct.unpack_from("<QQ", raw, 120)
+    name = (
+        raw[64:96].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        or raw[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    )
+    return ppid, uid, ruid, pgid, tpgid, tdev, (sec * 1_000_000 + usec if sec else 0), name
+
+
+def _macos_proc_record(
+    lib, pid: int, tdev: int, started: int, argv: list[str], tree: dict[int, tuple[int, str]]
+) -> dict | None:
+    dn = lib.devname(tdev, stat.S_IFCHR)
+    if not dn:
+        return None
+    tty = _norm_tty(dn.decode("utf-8", errors="ignore"))
+    cwd = _macos_proc_cwd(lib, pid) if tty else ""
+    if not tty or not cwd:
+        return None
+    return {
+        "pid": pid,
+        "tty": tty,
+        "cwd": cwd,
+        "argv": argv,
+        "started": started,
+        "host": _host_from_ppid_chain(pid, tree, lib=lib),
+    }
+
+
 def _scan_macos_live_procs(agent: str) -> list[dict] | None:
     """Zero-subprocess macOS live agent scan (~0.7 ms)."""
     lib = _macos_lib()
@@ -180,8 +213,9 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
     arr = (ctypes.c_int * (n + 64))()
     got = lib.proc_listallpids(arr, ctypes.sizeof(arr))
     # proc_listallpids returns a PID count (unlike proc_listpids, which returns bytes).
-    count = min(got,len(arr))
+    count = min(got, len(arr))
     bsd = ctypes.create_string_buffer(_BSD_SIZE)
+    uid_me = os.getuid()
 
     tree: dict[int, tuple[int, str]] = {}
     tty_candidates: list[tuple[int, int, str, int]] = []
@@ -191,55 +225,22 @@ def _scan_macos_live_procs(agent: str) -> list[dict] | None:
             continue
         if lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, bsd, _BSD_SIZE) != _BSD_SIZE:
             continue
-        raw = bsd.raw
-        ppid = struct.unpack_from("<I", raw, 16)[0]
-        tdev = struct.unpack_from("<i", raw, 108)[0]
-        name = (
-            raw[64:96].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
-            or raw[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
-        )
+        ppid, uid, ruid, pgid, tpgid, tdev, started, name = _macos_bsd_fields(bsd.raw)
         tree[pid] = (ppid, name)
         # Only ~5-20 processes on a Mac hold a TTY (tdev != -1); check all of them via sysctl
         # so symlinked/versioned binaries (e.g. Claude's `2.1.353` with argv[0]=`claude`) always match!
-        if tdev == -1:
+        if tdev == -1 or uid != uid_me or ruid != uid_me or not pgid or pgid != tpgid or not started:
             continue
-        # Never target previous/background jobs or another user's process.
-        uid,ruid=struct.unpack_from("<I4xI",raw,20)
-        pgid,tpgid=struct.unpack_from("<I8xI",raw,100)
-        if uid!=os.getuid() or ruid!=os.getuid() or not pgid or pgid!=tpgid:
-            continue
-        sec,usec=struct.unpack_from("<QQ",raw,120)
-        if sec:
-            tty_candidates.append((pid, tdev, name, sec*1_000_000+usec))
-
-    if not tty_candidates:
-        return []
+        tty_candidates.append((pid, tdev, name, started))
 
     found: list[dict] = []
     for pid, tdev, name, started in tty_candidates:
         argv = _macos_proc_args(lib, pid)
         if not _match_agent_argv(agent, argv if argv else [name]):
             continue
-        dn = lib.devname(tdev, stat.S_IFCHR)
-        if not dn:
-            continue
-        tty = _norm_tty(dn.decode("utf-8", errors="ignore"))
-        if not tty:
-            continue
-        cwd = _macos_proc_cwd(lib, pid)
-        if not cwd:
-            continue
-        host = _host_from_ppid_chain(pid, tree, lib=lib)
-        found.append(
-            {
-                "pid": pid,
-                "tty": tty,
-                "cwd": cwd,
-                "argv": argv,
-                "started": started,
-                "host": host,
-            }
-        )
+        proc = _macos_proc_record(lib, pid, tdev, started, argv, tree)
+        if proc:
+            found.append(proc)
     return found
 
 
@@ -474,18 +475,10 @@ def detect_caller_agent(start_pid: int | None = None) -> dict | None:
             break
         visited.add(cur)
         if lib.proc_pidinfo(cur, _PROC_PIDTBSDINFO, 0, bsd, _BSD_SIZE) == _BSD_SIZE:
-            raw = bsd.raw
-            ppid = struct.unpack_from("<I", raw, 16)[0]
-            uid, ruid = struct.unpack_from("<I4xI", raw, 20)
-            tdev = struct.unpack_from("<i", raw, 108)[0]
-            sec, usec = struct.unpack_from("<QQ", raw, 120)
-            name = (
-                raw[64:96].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
-                or raw[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
-            )
+            ppid, uid, ruid, _pgid, _tpgid, tdev, started, name = _macos_bsd_fields(bsd.raw)
             tree[cur] = (ppid, name)
-            if uid == uid_me and ruid == uid_me and tdev != -1 and sec:
-                chain.append((cur, tdev, name, sec * 1_000_000 + usec, ppid))
+            if uid == uid_me and ruid == uid_me and tdev != -1 and started:
+                chain.append((cur, tdev, name, started, ppid))
             cur = ppid
         else:
             kinfo = _macos_kinfo_parent(lib, cur)
@@ -499,20 +492,12 @@ def detect_caller_agent(start_pid: int | None = None) -> dict | None:
         for agent in ("claude", "codex", "opencode", "agy", "gemini", "pi"):
             if not _match_agent_argv(agent, argv if argv else [name]):
                 continue
-            dn = lib.devname(tdev, stat.S_IFCHR)
-            if not dn:
+            proc = _macos_proc_record(lib, pid, tdev, started, argv, tree)
+            if not proc or proc["host"] not in _INJECTABLE_HOSTS:
                 continue
-            tty = _norm_tty(dn.decode("utf-8", errors="ignore"))
-            cwd = _macos_proc_cwd(lib, pid)
-            if not tty or not cwd:
-                continue
-            host = _host_from_ppid_chain(pid, tree, lib=lib)
-            if host not in _INJECTABLE_HOSTS:
-                continue
-            proc = {"pid": pid, "tty": tty, "cwd": cwd, "started": started, "host": host}
             lid = _live_id(agent, proc)
             if lid:
-                return {"agent": agent, "project": cwd, "session_id": lid, "host": host}
+                return {"agent": agent, "project": proc["cwd"], "session_id": lid, "host": proc["host"]}
     return None
 
 

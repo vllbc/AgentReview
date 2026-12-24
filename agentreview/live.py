@@ -139,26 +139,38 @@ def complete(rid, batch, kind="web",ticket=None):
 
 
 def annotate(rid, item, text, png):
+    annotate_batch(rid, [(item, text, png)])
+
+
+def annotate_batch(rid, batch_items):
+    """Persist multiple desktop/web annotations in one atomic SQLite transaction."""
+    if not batch_items:
+        return
     with db(True) as con:
         s = get(con, rid, 1)
-        s["versions"][0]["pages"] += 1
-        n = s["versions"][0]["pages"]
-        con.execute("INSERT INTO images VALUES(?,?,?,?)", (rid, 1, n, png))
-        con.execute(
-            "INSERT INTO structures VALUES(?,?,?,?)", (rid, 1, n, json.dumps([item]))
-        )
-        s["comments"].append(
-            {
-                "id": uuid.uuid4().hex,
-                "version": 1,
-                "page": n,
-                "box": item["box"],
-                "text": text,
-                "status": "open",
-                "replies": [],
-                "created": time.time(),
-            }
-        )
+        page_num = int(s["versions"][0]["pages"])
+        now = time.time()
+        img_rows = []
+        struct_rows = []
+        for item, text, png in batch_items:
+            page_num += 1
+            img_rows.append((rid, 1, page_num, png))
+            struct_rows.append((rid, 1, page_num, json.dumps([item])))
+            s["comments"].append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "version": 1,
+                    "page": page_num,
+                    "box": item["box"],
+                    "text": text,
+                    "status": "open",
+                    "replies": [],
+                    "created": now,
+                }
+            )
+        s["versions"][0]["pages"] = page_num
+        con.executemany("INSERT INTO images VALUES(?,?,?,?)", img_rows)
+        con.executemany("INSERT INTO structures VALUES(?,?,?,?)", struct_rows)
         s["status"] = "draft"
         save(con, s)
 

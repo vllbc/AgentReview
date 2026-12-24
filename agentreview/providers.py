@@ -12,81 +12,38 @@ import os
 import shutil
 from pathlib import Path
 
+
+def _cap(
+    *,
+    new_chat: bool = False,
+    session_input: bool = False,
+    mcp: bool = False,
+    live_tui: bool = False,
+    hosted: tuple[str, ...] = (),
+    **extra,
+) -> dict:
+    return {
+        "supports_new_chat": new_chat,
+        "supports_session_input": session_input,
+        "supports_mcp": mcp,
+        "supports_live_tui": live_tui,
+        "hosted_prefixes": hosted,
+        **extra,
+    }
+
+
 # Declarative per-agent capabilities shared by CLI, RPC catalog, and native UI.
 CAPABILITIES: dict[str, dict] = {
-    "claude": {
-        "supports_new_chat": True,
-        "supports_session_input": False,
-        "supports_mcp": True,
-        "supports_live_tui": True,
-        "hosted_prefixes": ("claude",),
-    },
-    "codex": {
-        "supports_new_chat": True,
-        "supports_session_input": False,
-        "supports_mcp": True,
-        "supports_live_tui": True,
-        "hosted_prefixes": ("codex",),
-    },
-    "opencode": {
-        "supports_new_chat": True,
-        "supports_session_input": False,
-        "supports_mcp": True,
-        "supports_live_tui": True,
-        "hosted_prefixes": (),
-    },
-    "agy": {
-        "supports_new_chat": True,
-        "supports_session_input": False,
-        "supports_mcp": False,
-        "supports_live_tui": True,
-        "needs_project_for_offline": True,
-        "hosted_prefixes": ("antigravity", "agy"),
-    },
-    "pi": {
-        "supports_new_chat": True,
-        "supports_session_input": False,
-        "supports_mcp": False,
-        "supports_live_tui": True,
-        "hosted_prefixes": (),
-    },
-    "gemini": {
-        "supports_new_chat": True,
-        "supports_session_input": True,
-        "supports_mcp": True,
-        "supports_live_tui": True,
-        "hosted_prefixes": ("gemini",),
-    },
-    "cursor": {
-        "supports_new_chat": False,
-        "supports_session_input": False,
-        "supports_mcp": True,
-        "supports_live_tui": False,
-        "hosted_prefixes": (),
-    },
-    "windsurf": {
-        "supports_new_chat": False,
-        "supports_session_input": False,
-        "supports_mcp": True,
-        "supports_live_tui": False,
-        "hosted_prefixes": (),
-    },
-    "t3": {
-        "kind": "aggregator",
-        "supports_new_chat": False,
-        "supports_session_input": False,
-        "supports_mcp": False,
-        "supports_live_tui": False,
-        "hosted_prefixes": (),
-    },
-    "manual": {
-        "kind": "manual",
-        "supports_new_chat": False,
-        "supports_session_input": False,
-        "supports_mcp": False,
-        "supports_live_tui": False,
-        "hosted_prefixes": (),
-    },
+    "claude": _cap(new_chat=True, mcp=True, live_tui=True, hosted=("claude",)),
+    "codex": _cap(new_chat=True, mcp=True, live_tui=True, hosted=("codex",)),
+    "opencode": _cap(new_chat=True, mcp=True, live_tui=True),
+    "agy": _cap(new_chat=True, live_tui=True, hosted=("antigravity", "agy"), needs_project_for_offline=True),
+    "pi": _cap(new_chat=True, live_tui=True),
+    "gemini": _cap(new_chat=True, session_input=True, mcp=True, live_tui=True, hosted=("gemini",)),
+    "cursor": _cap(mcp=True),
+    "windsurf": _cap(mcp=True),
+    "t3": _cap(kind="aggregator"),
+    "manual": _cap(kind="manual"),
 }
 
 

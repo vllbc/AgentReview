@@ -4,73 +4,93 @@ from __future__ import annotations
 
 import io
 import math
+import struct
+import sys
 import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageMath
 
 from . import (
     agents,
     artifacts,
     desktop,
     evidence,
-    messages,
     privacy,
     server,
     structure,
     work,
 )
 
+_SSIM_GRID = 12
+_SSIM_FMT = f"{'<' if sys.byteorder == 'little' else '>'}{_SSIM_GRID * _SSIM_GRID}f"
+_DIM_LUT = (
+    [round((v * 191 + 12 * 64) / 255) for v in range(256)]
+    + [round((v * 191 + 16 * 64) / 255) for v in range(256)]
+    + [round((v * 191 + 28 * 64) / 255) for v in range(256)]
+)
+_HL_LUT = (
+    [round((v * 55 + 245 * 200) / 255) for v in range(256)]
+    + [round((v * 55 + 158 * 200) / 255) for v in range(256)]
+    + [round((v * 55 + 11 * 200) / 255) for v in range(256)]
+)
+
+
+def _ssim_block(mu_a: float, mu_b: float, ea2: float, eb2: float, eab: float) -> float:
+    c1 = (0.01 * 255) ** 2
+    c2 = (0.03 * 255) ** 2
+    var_a = max(0.0, ea2 - mu_a * mu_a)
+    var_b = max(0.0, eb2 - mu_b * mu_b)
+    cov = eab - mu_a * mu_b
+    num = (2 * mu_a * mu_b + c1) * (2 * cov + c2)
+    den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2)
+    return 1.0 if den <= 0 else max(0.0, min(1.0, num / den))
+
 
 def _compute_ssim_fast(img_a: Image.Image, img_b: Image.Image, valid: Image.Image | None = None) -> float:
-    """Fast local 8x8 block luminance SSIM (0.0..1.0) in pure Python + PIL."""
+    """Fast local 8x8 block luminance SSIM (0.0..1.0) using C-accelerated Pillow BOX pooling."""
     size = 96
-    bs = 8
+    grid = _SSIM_GRID
+    box = Image.Resampling.BOX
+
     def thumbnail(image):
         grey = image.convert("L")
         if valid is None:
-            return grey.resize((size,size),Image.Resampling.BILINEAR)
+            return grey.resize((size, size), Image.Resampling.BILINEAR, reducing_gap=2.0).convert("F")
         # Let Pillow resample premultiplied alpha so excluded colors cannot
         # bleed into the luminance statistics of adjacent areas.
         grey.putalpha(valid)
-        return grey.resize((size,size),Image.Resampling.BILINEAR).getchannel("L")
-    ga,gb = thumbnail(img_a),thumbnail(img_b)
-    weights = valid.resize((size,size),Image.Resampling.BILINEAR).tobytes() if valid is not None else None
-    pa = ga.tobytes()
-    pb = gb.tobytes()
-    c1 = (0.01 * 255) ** 2
-    c2 = (0.03 * 255) ** 2
+        return grey.resize((size, size), Image.Resampling.BILINEAR, reducing_gap=2.0).getchannel("L").convert("F")
+
+    def pool(im):
+        return struct.unpack(_SSIM_FMT, im.resize((grid, grid), box).tobytes())
+
+    ga, gb = thumbnail(img_a), thumbnail(img_b)
+    if valid is None:
+        ma_v, mb_v = pool(ga), pool(gb)
+        ea2_v = pool(ImageMath.lambda_eval(lambda d: d["a"] * d["a"], a=ga))
+        eb2_v = pool(ImageMath.lambda_eval(lambda d: d["b"] * d["b"], b=gb))
+        eab_v = pool(ImageMath.lambda_eval(lambda d: d["a"] * d["b"], a=ga, b=gb))
+        return sum(map(_ssim_block, ma_v, mb_v, ea2_v, eb2_v, eab_v)) / (grid * grid)
+
+    gw = valid.resize((size, size), Image.Resampling.BILINEAR, reducing_gap=2.0).convert("F")
+    nw = ImageMath.lambda_eval(lambda d: d["w"] / 255.0, w=gw)
+    mw_v = pool(nw)
+    ma_v = pool(ImageMath.lambda_eval(lambda d: d["a"] * d["w"], a=ga, w=nw))
+    mb_v = pool(ImageMath.lambda_eval(lambda d: d["b"] * d["w"], b=gb, w=nw))
+    ea2_v = pool(ImageMath.lambda_eval(lambda d: d["a"] * d["a"] * d["w"], a=ga, w=nw))
+    eb2_v = pool(ImageMath.lambda_eval(lambda d: d["b"] * d["b"] * d["w"], b=gb, w=nw))
+    eab_v = pool(ImageMath.lambda_eval(lambda d: d["a"] * d["b"] * d["w"], a=ga, b=gb, w=nw))
     total_ssim = 0.0
-    blocks = 0
-    for by in range(0, size, bs):
-        for bx in range(0, size, bs):
-            sa = sb = sa2 = sb2 = sab = n = 0.0
-            for dy in range(bs):
-                row = (by + dy) * size + bx
-                for dx in range(bs):
-                    va = pa[row + dx]
-                    vb = pb[row + dx]
-                    weight = weights[row + dx] / 255 if weights else 1
-                    n += weight
-                    sa += va * weight
-                    sb += vb * weight
-                    sa2 += va * va * weight
-                    sb2 += vb * vb * weight
-                    sab += va * vb * weight
-            if not n:
-                continue
-            mu_a = sa / n
-            mu_b = sb / n
-            var_a = max(0.0, sa2 / n - mu_a * mu_a)
-            var_b = max(0.0, sb2 / n - mu_b * mu_b)
-            cov = sab / n - mu_a * mu_b
-            num = (2 * mu_a * mu_b + c1) * (2 * cov + c2)
-            den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2)
-            total_ssim += n * (1.0 if den <= 0 else max(0.0, min(1.0, num / den)))
-            blocks += n
-    return total_ssim / max(1, blocks)
+    blocks = 0.0
+    for n, sa, sb, s2a, s2b, sab in zip(mw_v, ma_v, mb_v, ea2_v, eb2_v, eab_v):
+        if n <= 1e-7:
+            continue
+        total_ssim += n * _ssim_block(sa / n, sb / n, s2a / n, s2b / n, sab / n)
+        blocks += n
+    return total_ssim / max(1e-7, blocks)
 
 
 def _included(size,regions):
@@ -135,15 +155,13 @@ def compare_crops(
             ]
 
         # Color marks differences only. The user decides whether a fix is correct.
-        base = after.convert("RGBA")
-        # Dim unchanged background slightly so diffs pop
-        dim = Image.new("RGBA", (w, h), (12, 16, 28, 64))
-        overlay = Image.alpha_composite(base, dim)
+        # Pure-RGB LUT dimming + highlight avoids 4-channel RGBA allocations & alpha_composite.
+        overlay = after.point(_DIM_LUT)
         if valid is not None:
-            overlay.paste((58,64,77,255),(0,0,w,h),ImageChops.invert(valid))
-        highlight_color = (245,158,11,200)
-        hl = Image.new("RGBA", (w, h), highlight_color)
-        overlay.paste(hl, (0, 0), mask)
+            overlay.paste((58, 64, 77), (0, 0, w, h), ImageChops.invert(valid))
+        if changed_px:
+            hl = overlay.point(_HL_LUT)
+            overlay.paste(hl, (0, 0), mask)
         if bbox:
             draw = ImageDraw.Draw(overlay)
             pad = max(2, int(min(w, h) * 0.01))
@@ -154,11 +172,11 @@ def compare_crops(
                     min(w - 1, bbox[2] + pad),
                     min(h - 1, bbox[3] + pad),
                 ),
-                outline=(255, 181, 55, 240),
+                outline=(255, 181, 55),
                 width=max(2, round(min(w, h) / 220.0)),
             )
         buf = io.BytesIO()
-        overlay.convert("RGB").save(buf, "PNG", compress_level=3)
+        overlay.save(buf, "PNG", compress_level=1)
         diff_png = buf.getvalue()
 
         if changed_ratio < 0.002:
@@ -900,13 +918,3 @@ def review_verify_anchor(rid: str, cid=None) -> dict | None:
             "verification": c.get("verification"),
             "comment_id": c["id"],
         }
-
-
-def format_verify_markdown(rep: dict) -> str:
-    return (
-        f"# AgentReview 视觉验收报告\n"
-        f"- **结果**: {rep.get('summary', '')}\n"
-        f"- **Before**: {messages._code_span(rep.get('before_path', ''))}\n"
-        f"- **After**: {messages._code_span(rep.get('after_path', ''))}\n"
-        f"- **Diff**: {messages._code_span(rep.get('diff_path', ''))}\n"
-    )

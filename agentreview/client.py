@@ -421,6 +421,27 @@ def _receipt_entries(state, receipt_id):
     return comments, recs
 
 
+def _history_recording_entry(rid: str, r: dict) -> tuple[dict, dict]:
+    vp = r.get("path") or ""
+    if vp and not artifacts.trusted_file(rid, vp, "recordings"):
+        vp = ""
+    kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid, k, "recordings")]
+    md_item = {"text": r.get("note", ""), "video_file_path": vp or None, "keyframe_paths": kfs}
+    detail = {
+        "type": "recording",
+        "comment_id": r["id"],
+        "status": r["status"],
+        "progress": r.get("progress", ""),
+        "reply": r.get("reply", ""),
+        "text": r.get("note", ""),
+        "duration_ms": int(r.get("duration_ms") or 0),
+        "video_path": vp,
+        "keyframe_paths": kfs,
+        "created": float(r.get("created") or 0),
+    }
+    return md_item, detail
+
+
 def history(limit: int = 30, *, review_id=None, receipt_id=None):
     from .server import db, page_elements
 
@@ -440,8 +461,30 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
             rows=con.execute("SELECT data FROM reviews WHERE id=?",(review_id,)).fetchall()
         else:
             rows=con.execute("SELECT data FROM reviews ORDER BY rowid DESC LIMIT ?",(int(limit),)).fetchall()
-        for (raw,) in rows:
-            s = json.loads(raw)
+        parsed_rows = [(raw, json.loads(raw)) for (raw,) in rows]
+        rids = [s["id"] for _, s in parsed_rows if isinstance(s, dict) and s.get("id")]
+        bindings_map: dict[str, str] = {}
+        struct_map: dict[tuple[str, int, int], list] = {}
+        if rids:
+            placeholders = ",".join("?" for _ in rids)
+            for bid, thread_val in con.execute(
+                f"SELECT id, thread FROM bindings WHERE id IN ({placeholders})", rids
+            ):
+                if thread_val:
+                    bindings_map[bid] = thread_val
+            for sid, sv, sp, sdata in con.execute(
+                f"SELECT id, v, p, data FROM structures WHERE id IN ({placeholders})", rids
+            ):
+                with suppress(ValueError):
+                    struct_map[(sid, int(sv), int(sp))] = json.loads(sdata)
+
+        def _elems(rid_: str, v_: int, p_: int) -> list:
+            hit = struct_map.get((rid_, v_, p_))
+            if hit is not None:
+                return hit
+            return page_elements(con, rid_, v_, p_)
+
+        for raw, s in parsed_rows:
             if s.get("lease") and not work.current(s):
                 s=work.expire(s["id"])
                 raw=json.dumps(s)
@@ -479,7 +522,7 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
             if kind == "desktop" and batch:
                 entries = []
                 for idx_c, c in enumerate(comments):
-                    elems = page_elements(con, rid, c.get("version", 1), c.get("page", 1))
+                    elems = _elems(rid, int(c.get("version", 1)), int(c.get("page", 1)))
                     el = elems[0] if elems else {}
                     if (
                         not first_cid
@@ -540,31 +583,9 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
                         }
                     )
                 for r in recs:
-                    vp = r.get("path") or ""
-                    if vp and not artifacts.trusted_file(rid,vp,"recordings"):
-                        vp = ""
-                    kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid,k,"recordings")]
-                    entries.append(
-                        {
-                            "text": r.get("note", ""),
-                            "video_file_path": vp or None,
-                            "keyframe_paths": kfs,
-                        }
-                    )
-                    detail_entries.append(
-                        {
-                            "type": "recording",
-                            "comment_id": r["id"],
-                            "status": r["status"],
-                            "progress": r.get("progress", ""),
-                            "reply": r.get("reply", ""),
-                            "text": r.get("note", ""),
-                            "duration_ms": int(r.get("duration_ms") or 0),
-                            "video_path": vp,
-                            "keyframe_paths": kfs,
-                            "created": float(r.get("created") or 0),
-                        }
-                    )
+                    md_item, detail = _history_recording_entry(rid, r)
+                    entries.append(md_item)
+                    detail_entries.append(detail)
                 md = messages.desktop_markdown(rid, batch, entries)
             else:
                 web_entries=[]
@@ -608,7 +629,7 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
                         )
                         continue
                     if kind=="web":
-                        elements=page_elements(con,rid,c.get("version",1),c.get("page",1))
+                        elements=_elems(rid,int(c.get("version",1)),int(c.get("page",1)))
                         element=elements[0] if elements else {}
                         web_entries.append({**element,"text":c.get("text",""),"crop_path":crop_p})
                     detail_entries.append(
@@ -623,22 +644,10 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
                         }
                     )
                 for r in recs:
-                    vp = r.get("path") or ""
-                    if vp and not artifacts.trusted_file(rid,vp,"recordings"):
-                        vp = ""
-                    kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid,k,"recordings")]
+                    md_item, detail = _history_recording_entry(rid, r)
                     if dock_entries or receipt_id:
-                        dock_entries.append({"text": r.get("note", ""), "video_file_path": vp or None, "keyframe_paths": kfs})
-                    detail_entries.append(
-                        {
-                            "type": "recording",
-                            "text": r.get("note", ""),
-                            "duration_ms": int(r.get("duration_ms") or 0),
-                            "video_path": vp,
-                            "keyframe_paths": kfs,
-                            "created": float(r.get("created") or 0),
-                        }
-                    )
+                        dock_entries.append(md_item)
+                    detail_entries.append(detail)
                 if dock_entries:
                     md = messages.desktop_markdown(
                         rid,
@@ -667,8 +676,7 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
                 if de["type"] == "recording" and de.get("keyframe_paths"):
                     thumb_path = de["keyframe_paths"][0]
                     break
-            row=con.execute("SELECT thread FROM bindings WHERE id=?",(rid,)).fetchone()
-            target=(row[0] if row else None) or ""
+            target = bindings_map.get(rid) or ""
             receiver=s.get("agent") or "手动复制"
             with suppress(ValueError,TypeError,KeyError):
                 if target:

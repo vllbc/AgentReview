@@ -787,22 +787,23 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
     self.hovered = NO;
     [self setNeedsDisplay:YES];
 }
+- (NSImage *)configuredSymbolImageForText:(BOOL)hasText {
+    if (!self.symbolName.length)
+        return nil;
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:hasText ? 11.5 : 10.5
+                                                        weight:NSFontWeightSemibold];
+    return [[NSImage imageWithSystemSymbolName:self.symbolName
+                      accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+}
 - (CGFloat)fittingWidth {
     NSString *text = self.pillTitle ?: @"";
     NSFont *font = self.isMonospace
                        ? [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold]
                        : [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     CGFloat textW = text.length ? ceil([text sizeWithAttributes:@{NSFontAttributeName : font}].width) : 0.0;
-    CGFloat iconW = 0.0;
-    if (self.symbolName.length) {
-        NSImageSymbolConfiguration *cfg =
-            [NSImageSymbolConfiguration configurationWithPointSize:text.length ? 11.5 : 10.5
-                                                            weight:NSFontWeightSemibold];
-        NSImage *raw = [[NSImage imageWithSystemSymbolName:self.symbolName
-                                  accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
-        if (raw)
-            iconW = ceil(raw.size.width);
-    }
+    NSImage *raw = [self configuredSymbolImageForText:text.length > 0];
+    CGFloat iconW = raw ? ceil(raw.size.width) : 0.0;
     CGFloat padX = text.length ? 9.0 : 5.0;
     CGFloat gap = (iconW > 0.0 && text.length) ? 4.5 : 0.0;
     return ceil(padX * 2.0 + iconW + gap + textW + 6.0);
@@ -840,20 +841,14 @@ static NSPoint dockPosition(NSRect visible, NSSize size, CGFloat x, CGFloat y) {
     NSSize sz = text.length ? [text sizeWithAttributes:attrs] : NSZeroSize;
 
     NSImage *iconImg = nil;
-    if (self.symbolName.length) {
-        NSImageSymbolConfiguration *cfg =
-            [NSImageSymbolConfiguration configurationWithPointSize:text.length ? 11.5 : 10.5
-                                                            weight:NSFontWeightSemibold];
-        NSImage *raw = [[NSImage imageWithSystemSymbolName:self.symbolName
-                                  accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
-        if (raw) {
-            iconImg = [raw copy];
-            [iconImg lockFocus];
-            [(self.symbolColor ?: fg) set];
-            NSRectFillUsingOperation(NSMakeRect(0, 0, iconImg.size.width, iconImg.size.height),
-                                     NSCompositingOperationSourceAtop);
-            [iconImg unlockFocus];
-        }
+    NSImage *raw = [self configuredSymbolImageForText:text.length > 0];
+    if (raw) {
+        iconImg = [raw copy];
+        [iconImg lockFocus];
+        [(self.symbolColor ?: fg) set];
+        NSRectFillUsingOperation(NSMakeRect(0, 0, iconImg.size.width, iconImg.size.height),
+                                 NSCompositingOperationSourceAtop);
+        [iconImg unlockFocus];
     }
     CGFloat padX = text.length ? 9.0 : 0.0;
     CGFloat gap = (iconImg && text.length) ? 4.5 : 0.0;
@@ -4288,7 +4283,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     rectReq.minimumSize = 0.04f;
     rectReq.minimumAspectRatio = 0.12f;
 
-    ARTextureGrid texture=includeRects ? arTextureGrid(roiCG) : (ARTextureGrid){0};
+    __block ARTextureGrid texture=(ARTextureGrid){0};
     __block NSArray *fills=nil,*bands=nil;
     dispatch_apply(includeRects ? 2 : 1, DISPATCH_APPLY_AUTO, ^(size_t i) {
         @autoreleasepool {
@@ -4297,6 +4292,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
                 fills=arVisualRegions(roiCG,roiQ,&textBounds);
                 bands=textBounds;
             } else {
+                if (includeRects) texture=arTextureGrid(roiCG);
                 CGImageRef input=arVisionInput(roiCG,&texture);
                 VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:input options:@{}];
                 [handler performRequests:includeRects ? @[textReq,rectReq] : @[textReq] error:nil];

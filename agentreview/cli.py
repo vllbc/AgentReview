@@ -11,9 +11,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-from fastapi import HTTPException
-
 from . import access, agents, artifacts, deliverable, t3, updater, work
 from . import install as installer
 
@@ -51,6 +48,8 @@ def _stop_outdated_server(port: int, *, expected=None) -> bool:
     """Authorize via the private socket and compare instances before draining."""
     if os.name!="posix":
         return False
+    import httpx
+
     try:
         path=access.socket_path(port)
     except FileNotFoundError:
@@ -77,6 +76,8 @@ def _stop_outdated_server(port: int, *, expected=None) -> bool:
 
 def ensure_server():
     """Start on first use, without inheriting the MCP stdio pipes."""
+    import httpx
+
     from .standalone import runtime_id
     runtime = runtime_id()
     started = False
@@ -267,32 +268,44 @@ def resume_review(rid, *, viewer="auto"):
     }
 
 
-def open_artifact(path, *, viewer="auto"):
-    """Register a local deliverable and open it natively on macOS (Web viewer fallback)."""
-    file = Path(path).resolve(strict=True)
-    prefer_native = viewer == "native" or (viewer == "auto" and sys.platform == "darwin")
-    result = upload(file, allow_native_fallback=prefer_native)
+def _open_file_viewer(
+    result: dict,
+    file: Path,
+    viewer: str,
+    *,
+    target: str = "",
+    agent_label: str = "仅复制",
+    linked: bool = False,
+) -> tuple[dict, bool]:
     opened = deliverable.open_deliverable(
         str(file),
         kind="file",
         viewer=viewer,
         web_fallback_url=result["url"] + "&pair=" + access.issue_pairing(result["id"]),
     )
-    dock_summoned = False
-    if opened["viewer_mode"] == "native":
+    dock_summoned = opened["viewer_mode"] == "native"
+    if dock_summoned:
         deliverable.set_active_review(
             result["id"],
             name=file.name,
             kind="file",
             version=result["version"],
             deliverable_path=str(file),
-            target="",
-            agent_label="仅复制",
-            linked=False,
+            target=target,
+            agent_label=agent_label,
+            linked=linked,
             web_url=result["url"],
             opened_with=opened["opened_with"],
         )
-        dock_summoned = True
+    return opened, dock_summoned
+
+
+def open_artifact(path, *, viewer="auto"):
+    """Register a local deliverable and open it natively on macOS (Web viewer fallback)."""
+    file = Path(path).resolve(strict=True)
+    prefer_native = viewer == "native" or (viewer == "auto" and sys.platform == "darwin")
+    result = upload(file, allow_native_fallback=prefer_native)
+    opened, dock_summoned = _open_file_viewer(result, file, viewer)
     return {
         **result,
         "viewer_mode": opened["viewer_mode"],
@@ -308,31 +321,11 @@ def present(path, open_browser=True, *, viewer="auto", use_default=False):
     tid = agents.resolve_caller(use_configured=use_default)
     if not tid:
         result = upload(file, allow_native_fallback=prefer_native)
-        opened = (
-            deliverable.open_deliverable(
-                str(file),
-                kind="file",
-                viewer=viewer,
-                web_fallback_url=result["url"] + "&pair=" + access.issue_pairing(result["id"]),
-            )
+        opened, dock_summoned = (
+            _open_file_viewer(result, file, viewer)
             if open_browser
-            else {"viewer_mode": "web", "opened_with": "web", "opened": False}
+            else ({"viewer_mode": "web", "opened_with": "web", "opened": False}, False)
         )
-        dock_summoned = False
-        if opened["viewer_mode"] == "native":
-            deliverable.set_active_review(
-                result["id"],
-                name=file.name,
-                kind="file",
-                version=result["version"],
-                deliverable_path=str(file),
-                target="",
-                agent_label="仅复制",
-                linked=False,
-                web_url=result["url"],
-                opened_with=opened["opened_with"],
-            )
-            dock_summoned = True
         return {
             **result,
             "linked": False,
@@ -358,26 +351,14 @@ def present(path, open_browser=True, *, viewer="auto", use_default=False):
     dock_summoned = False
     if open_browser:
         if prefer_native:
-            opened = deliverable.open_deliverable(
-                str(file),
-                kind="file",
-                viewer=viewer,
-                web_fallback_url=result["url"] + "&pair=" + access.issue_pairing(result["id"]),
+            opened, dock_summoned = _open_file_viewer(
+                result,
+                file,
+                viewer,
+                target=tid,
+                agent_label=receiver_label or result["agent"],
+                linked=True,
             )
-            if opened["viewer_mode"] == "native":
-                deliverable.set_active_review(
-                    result["id"],
-                    name=file.name,
-                    kind="file",
-                    version=result["version"],
-                    deliverable_path=str(file),
-                    target=tid,
-                    agent_label=receiver_label or result["agent"],
-                    linked=True,
-                    web_url=result["url"],
-                    opened_with=opened["opened_with"],
-                )
-                dock_summoned = True
         if not dock_summoned and not agents.is_cli(tid):
             try:
                 t3.command(
@@ -885,7 +866,14 @@ def main():
             if a.fix:
                 try:
                     ensure_server()
-                except (OSError, RuntimeError, ValueError, httpx.HTTPError, subprocess.SubprocessError) as exc:
+                except Exception as exc:
+                    httpx_mod = sys.modules.get("httpx")
+                    httpx_err = getattr(httpx_mod, "HTTPError", ()) if httpx_mod is not None else ()
+                    if not (
+                        isinstance(exc, (OSError, RuntimeError, ValueError, subprocess.SubprocessError))
+                        or (httpx_err and isinstance(exc, httpx_err))
+                    ):
+                        raise
                     if a.as_json:
                         print(json.dumps({"ok": False, "fix_error": str(exc)}, ensure_ascii=False))
                         raise SystemExit(1)
@@ -1036,10 +1024,16 @@ def main():
                 overwrite=a.overwrite,
             )
         )
-    except HTTPException as exc:
-        p.error(str(exc.detail))
-    except (httpx.HTTPError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
-        p.error(str(e))
+    except Exception as exc:
+        if type(exc).__name__ == "HTTPException" and hasattr(exc, "detail"):
+            p.error(str(exc.detail))
+        httpx_mod = sys.modules.get("httpx")
+        httpx_err = getattr(httpx_mod, "HTTPError", ()) if httpx_mod is not None else ()
+        if isinstance(exc, (ValueError, OSError, RuntimeError, subprocess.SubprocessError)) or (
+            httpx_err and isinstance(exc, httpx_err)
+        ):
+            p.error(str(exc))
+        raise
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

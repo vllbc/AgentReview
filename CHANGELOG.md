@@ -2,6 +2,13 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.8.1] - 2026-12-24
+
+- Accelerate local session discovery: read T3 Code's `statev2.sqlite` directly with `json_extract` instead of spawning per-project CLI subprocesses (71×–285× faster), and scan Claude Code `.jsonl` files with bounded head/tail windows (12×–700× faster).
+- Accelerate visual document matching using macOS Accelerate (`vDSP_conv` / `vDSP_vfltu8`) with content-addressed page thumbnail caching and pure-Python fallback.
+- Speed up batch submission and local RPC/DB operations via single-transaction `live.annotate_batch()`, thread-local SQLite connection reuse, bulk `history()` queries, O(1) PNG header checks in `optimize_image_for_ai`, C-accelerated Pillow BOX SSIM and RGB-LUT diff overlays, and lazy CLI imports.
+- Parallelize native macOS visual region scanning (`arTextBands` + `arFindFills`) and deduplicate shared backend/Obj-C helpers.
+
 ## [0.8.0] - 2026-12-24
 
 - Add a relocatable Universal2 standalone runtime and PDFKit fallback for PDF review.

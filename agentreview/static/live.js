@@ -230,14 +230,7 @@
     } catch {}
     return "";
   }
-  function drawEl(el) {
-    if (!el || el === host || el === document.documentElement) return null;
-    const r = el.getBoundingClientRect();
-    const l = Math.max(0, r.left),
-      t = Math.max(0, r.top);
-    const w = Math.min(innerWidth, r.right) - l;
-    const h = Math.min(innerHeight, r.bottom) - t;
-    if (w < 1 || h < 1) return null;
+  function showRect(l, t, w, h, label) {
     Object.assign(rect.style, {
       left: l + "px",
       top: t + "px",
@@ -246,8 +239,23 @@
     });
     rect.hidden = false;
     $("tag").style.top = t > 28 ? "-25px" : "2px";
-    $("tag").textContent =
-      el.localName + (el.id ? "#" + el.id : "") + " · Tab 扩父级";
+    $("tag").textContent = label;
+  }
+  function drawEl(el) {
+    if (!el || el === host || el === document.documentElement) return null;
+    const r = el.getBoundingClientRect();
+    const l = Math.max(0, r.left),
+      t = Math.max(0, r.top);
+    const w = Math.min(innerWidth, r.right) - l;
+    const h = Math.min(innerHeight, r.bottom) - t;
+    if (w < 1 || h < 1) return null;
+    showRect(
+      l,
+      t,
+      w,
+      h,
+      el.localName + (el.id ? "#" + el.id : "") + " · Tab 扩父级",
+    );
     hoverEl = el;
     return { el, drag: false, l, t, w, h };
   }
@@ -278,15 +286,7 @@
       w = Math.abs(x - start.x),
       h = Math.abs(y - start.y);
     if (w < 1 || h < 1) return;
-    Object.assign(rect.style, {
-      left: l + "px",
-      top: t + "px",
-      width: w + "px",
-      height: h + "px",
-    });
-    rect.hidden = false;
-    $("tag").style.top = t > 28 ? "-25px" : "2px";
-    $("tag").textContent = `自由选区 ${Math.round(w)}×${Math.round(h)}`;
+    showRect(l, t, w, h, `自由选区 ${Math.round(w)}×${Math.round(h)}`);
     return { el: target(x, y), drag: true, l, t, w, h };
   }
   shield.onpointerdown = (e) => {
