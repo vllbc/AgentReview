@@ -25,7 +25,6 @@ from agentreview import (
     deliverable,
     desktop,
     live,
-    privacy,
     server,
     structure,
     verify,
@@ -87,6 +86,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTREVIEW_HOME", str(home))
     monkeypatch.setenv("AGENTREVIEW_CONFIG_HOME", str(cfg))
     monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+    monkeypatch.setattr(deliverable, "summon_native_dock", lambda: True)
     return tmp_path
 
 
@@ -126,20 +126,16 @@ def test_native_open_dispatch_and_fallbacks(isolated, monkeypatch):
     docx.write_bytes(_make_minimal_docx(["Executive Summary"]))
     monkeypatch.setattr(deliverable, "detect_office_app", lambda _ext: None)
     monkeypatch.setattr(deliverable.shutil, "which", lambda name: "/usr/bin/qlmanage" if name == "qlmanage" else None)
-    r_ql = deliverable.open_deliverable(str(docx), web_fallback_url="http://127.0.0.1:7823/#abc")
+    r_ql = deliverable.open_deliverable(str(docx))
     assert r_ql["viewer_mode"] == "native" and r_ql["opened_with"] == "quicklook"
     assert calls[-1] == (["/usr/bin/qlmanage", "-p", str(docx.resolve())], True)
 
-    # 6. No Office and no QuickLook -> auto-fallback to Web preview
+    # 6. No Office and no QuickLook -> report failure without opening anything else
     monkeypatch.setattr(deliverable.shutil, "which", lambda _name: None)
     monkeypatch.setattr(Path, "is_file", lambda self: str(self) != "/usr/bin/qlmanage")
-    r_web_fb = deliverable.open_deliverable(str(docx), web_fallback_url="http://127.0.0.1:7823/#abc")
-    assert r_web_fb["viewer_mode"] == "web" and r_web_fb["opened_with"] == "web" and r_web_fb["opened"] is True
-
-    # 7. Explicit viewer="web" never opens native app
     before_len = len(calls)
-    r_explicit_web = deliverable.open_deliverable(str(pdf), viewer="web")
-    assert r_explicit_web == {"viewer_mode": "web", "opened_with": "web", "opened": False}
+    r_unavailable = deliverable.open_deliverable(str(docx))
+    assert r_unavailable == {"viewer_mode": "native", "opened_with": "none", "opened": False}
     assert len(calls) == before_len
 
 
@@ -335,16 +331,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         t3_log = (isolated / "home" / "t3_messages.log").read_text(encoding="utf-8").splitlines()
         assert len(t3_log) == 1
 
-        # 5. Browser view MUST strip local deliverable_path / snapshot_path / desktop_capture
-        with server.db() as con:
-            raw_state = server.get(con, rid)
-        bview = privacy.browser_view(raw_state)
-        assert "deliverable_path" not in str(bview)
-        assert "snapshot_path" not in str(bview)
-        assert "desktop_capture" not in str(bview)
-        assert "raw_before_path" not in str(bview)
-
-        # 6. Agent reads feedback(rid) -> gets crop, document_match (exact slide 2), editable_path
+        # 5. Agent reads feedback(rid) -> gets crop, document_match (exact slide 2), editable_path
         fb = cli.feedback(rid)
         assert fb["batch"] == sent["batch"]
         assert fb["deliverable_path"] == str(v1.resolve())
@@ -355,7 +342,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert c1["document_match"]["match_label"] == "精准匹配"
         assert Path(c1["crop_path"]).read_bytes().startswith(b"\x89PNG")
 
-        # 7. Privacy check: minimal/masked entry MUST NOT attach OCR or document_match
+        # 6. Privacy check: minimal/masked entry MUST NOT attach OCR or document_match
         prev_masked = client.request(
             {
                 "client": "preview_evidence",
@@ -382,7 +369,7 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert "document_match" not in ctx_masked
         assert ctx_masked["review_id"] == rid
 
-        # 8. Agent submits v2 revision -> updates active_review + triggers pending_verify
+        # 7. Agent submits v2 revision -> updates active_review + triggers pending_verify
         rev2 = cli.upload(str(v2), rid, version=1, batch=fb["batch"], allow_native_fallback=True)
         assert rev2["version"] == 2
 
@@ -394,12 +381,12 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         assert active_v2["pending_verify_info"]["id"] == rid
         assert active_v2["pending_verify_info"]["comment_id"] == c1["id"]
 
-        # 9. Reopen v2 via RPC opens new path v2 (including in-place revisions)
+        # 8. Reopen v2 via RPC opens new path v2 (including in-place revisions)
         reopen2 = client.request({"client": "reopen_review", "id": rid})
         assert reopen2["ok"] is True and reopen2["version"] == 2
         assert opened_targets[-1] == str(v2.resolve())
 
-        # 10. Native Before/After verify -> reject Round 2 -> stays on SAME rid with clean after.png!
+        # 9. Native Before/After verify -> reject Round 2 -> stays on SAME rid with clean after.png!
         after_v2_png = _make_png(accent=(120, 30, 180, 90))
         rep1 = verify.verify_desktop_capture(rid, after_v2_png, c1["id"])
         assert rep1["ok"] is True and rep1["verdict"] == "changed"
@@ -439,14 +426,12 @@ def test_unified_deliverable_e2e_present_annotate_revision_and_verify(isolated, 
         acc = verify.accept_verification(rid, c2["id"], expected=rep2["report_id"])
         assert acc["ok"] is True and acc["remaining"] == 0
 
-        # 11. No-permission Web preview switch + Exit review mode
-        web_sw = client.request({"client": "open_review_web", "id": rid})
-        assert web_sw["ok"] is True and f"/#{rid}" in web_sw["url"]
+        # 10. Exit review mode
         exited = client.request({"client": "exit_review", "id": rid})
         assert exited["cleared"] == rid
         assert client.request({"client": "active_review"})["active"] is None
 
-        # 12. Native web review (zero Playwright!) -> open system browser + dock bind + web_done
+        # 11. Native web review (zero Playwright!) -> open system browser + dock bind + web_done
         web_res = cli.launch_web(
             "http://127.0.0.1:3000/dashboard?token=supersecret", viewer="native"
         )
@@ -727,8 +712,8 @@ def test_native_browser_open_html_svg_and_resume_review(isolated, monkeypatch):
     monkeypatch.setattr(deliverable, "_default_browser_bundle_macos", lambda: "com.google.Chrome")
     monkeypatch.setattr(deliverable, "_run_open", lambda cmd, detach=False: cmds.append(list(cmd)) or True)
 
-    res_html = deliverable.open_deliverable(str(html_file), kind="file", viewer="auto")
-    res_svg = deliverable.open_deliverable(str(svg_file), kind="file", viewer="auto")
+    res_html = deliverable.open_deliverable(str(html_file), kind="file")
+    res_svg = deliverable.open_deliverable(str(svg_file), kind="file")
     assert res_html == {"viewer_mode": "native", "opened_with": "browser", "opened": True}
     assert res_svg == {"viewer_mode": "native", "opened_with": "browser", "opened": True}
     assert cmds[0] == ["/usr/bin/open", "-b", "com.google.Chrome", str(html_file.resolve())]
@@ -738,7 +723,7 @@ def test_native_browser_open_html_svg_and_resume_review(isolated, monkeypatch):
     cmds.clear()
     monkeypatch.setattr(deliverable, "_default_browser_bundle_macos", lambda: None)
     monkeypatch.setattr(deliverable, "_app_installed_macos", lambda app: app == "Safari")
-    res_fb = deliverable.open_deliverable(str(svg_file), kind="file", viewer="auto")
+    res_fb = deliverable.open_deliverable(str(svg_file), kind="file")
     assert res_fb["opened_with"] == "browser" and res_fb["opened"] is True
     assert cmds[0] == ["/usr/bin/open", "-a", "Safari", str(svg_file.resolve())]
 
@@ -778,7 +763,7 @@ def test_native_browser_open_html_svg_and_resume_review(isolated, monkeypatch):
     monkeypatch.setattr(cli.access, "client", lambda _port, **_kw: tc)
     # Previously saved manual mode must NOT hijack resume!
     agents.configure("manual")
-    out = cli.resume_review(rid, viewer="auto")
+    out = cli.resume_review(rid)
     assert out["id"] == rid
     assert out["viewer_mode"] == "native"
     active = deliverable.get_active_review()
@@ -1333,3 +1318,19 @@ def test_reordered_document_proof_and_manual_correction(isolated):
     assert corrected["page"]==2
     assert Path(corrected["before_path"]).read_bytes()==_make_png(accent=(1,2,60,40))
     assert verify.accept_verification(rid,cid,expected=corrected["report_id"])["ok"]
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_present_reports_file_and_dock_failures_separately(isolated, monkeypatch, opened):
+    source = isolated / "test.pdf"
+    source.touch()
+    monkeypatch.setattr(cli.agents, "resolve_caller", lambda **kw: None)
+    monkeypatch.setattr(cli, "upload", lambda *a, **kw: {"id": "a" * 32, "version": 1})
+    monkeypatch.setattr(deliverable, "open_deliverable", lambda *a, **kw: {
+        "viewer_mode": "native", "opened_with": "Preview" if opened else "none", "opened": opened,
+    })
+    monkeypatch.setattr(deliverable, "summon_native_dock", lambda: False)
+    result = cli.present(source)
+    assert not result["dock_summoned"]
+    assert ("未能唤起悬浮条" if opened else "无法用系统应用打开") in result["warning"]
+    assert bool(deliverable.get_active_review()) == opened

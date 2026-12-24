@@ -13,7 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -168,37 +167,13 @@ def _open_in_browser_macos(target: str) -> bool:
     return _run_open(["/usr/bin/open", target])
 
 
-def open_deliverable(
-    target: str,
-    *,
-    kind: str = "file",
-    viewer: str = "auto",
-    web_fallback_url: str | None = None,
-) -> dict:
-    """Open a deliverable natively on macOS, falling back cleanly when needed.
+def open_deliverable(target: str, *, kind: str = "file") -> dict:
+    """Open a deliverable natively with the macOS system handler.
 
-    viewer:
-      - "auto" (default): native app on macOS, web viewer on other platforms
-      - "native": prefer native app
-      - "web": explicit Web viewer fallback
+    Returns viewer_mode="native" and opened=False when no suitable app is available.
     """
-    mode = (viewer or "auto").strip().lower()
-    if mode not in ("auto", "native", "web"):
-        raise ValueError(f"不支持的打开方式：{viewer}（可选 auto / native / web）")
-
-    if mode == "web" or (mode == "auto" and sys.platform != "darwin"):
-        return {"viewer_mode": "web", "opened_with": "web", "opened": False}
-
     if sys.platform != "darwin":
-        opened = False
-        if not _native_launch_disabled():
-            with suppress(OSError, ValueError):
-                opened = bool(webbrowser.open(target))
-        return {
-            "viewer_mode": "native" if opened else "web",
-            "opened_with": "browser" if opened else "web",
-            "opened": opened,
-        }
+        return {"viewer_mode": "native", "opened_with": "none", "opened": False}
 
     is_url = kind == "web" or urlsplit(target).scheme in ("http", "https")
     if is_url:
@@ -231,11 +206,7 @@ def open_deliverable(
             ok = _run_open([ql, "-p", str(path)], detach=True)
             if ok:
                 return {"viewer_mode": "native", "opened_with": "quicklook", "opened": True}
-        # Final fallback: paired local web preview.
-        if web_fallback_url:
-            ok = _run_open(["/usr/bin/open", web_fallback_url])
-            return {"viewer_mode": "web", "opened_with": "web", "opened": ok}
-        return {"viewer_mode": "web", "opened_with": "web", "opened": False}
+        return {"viewer_mode": "native", "opened_with": "none", "opened": False}
 
     ok = _run_open(["/usr/bin/open", str(path)])
     return {"viewer_mode": "native", "opened_with": "default_app", "opened": ok}
@@ -294,7 +265,7 @@ def summon_native_dock() -> bool:
     bundle = default_app_bundle()
     if bundle.is_dir():
         return _run_open(["/usr/bin/open", "-g", str(bundle)])
-    return notified
+    return False
 
 
 @contextmanager
@@ -350,7 +321,6 @@ def set_active_review(
     target: str | None = None,
     agent_label: str | None = None,
     linked: bool = False,
-    web_url: str | None = None,
     opened_with: str | None = None,
     project: str | None = None,
     summon: bool = True,
@@ -368,7 +338,6 @@ def set_active_review(
         "target": target or "",
         "agent_label": agent_label or ("仅复制" if not linked else ""),
         "linked": bool(linked),
-        "web_url": web_url or "",
         "opened_with": opened_with or "",
         "project": str(project) if project else "",
         "revision_version": int(version or 1),
@@ -378,7 +347,8 @@ def set_active_review(
     }
     _write_state(state)
     if summon:
-        summon_native_dock()
+        # Launch status belongs to the caller, not the persisted review.
+        return {**state, "dock_summoned": summon_native_dock()}
     return state
 
 
@@ -417,7 +387,6 @@ def notify_revision(
         "target": (cur or {}).get("target", ""),
         "agent_label": (cur or {}).get("agent_label") or review_state.get("agent") or "",
         "linked": bool(review_state.get("linked")),
-        "web_url": (cur or {}).get("web_url") or "",
         "revision_version": version,
         "revision_at": now,
         "revision_kind": kind,
@@ -528,6 +497,14 @@ def resolve_review_file(s):
     return ""
 
 
+def require_open(target: str, *, kind: str) -> dict:
+    """Abort before changing the active review when macOS rejects the open request."""
+    opened = open_deliverable(target, kind=kind)
+    if not opened.get("opened"):
+        raise ValueError("无法用系统应用打开交付物，请检查文件关联或安装对应应用")
+    return opened
+
+
 def binding_target(review_id: str) -> str:
     """Return the receiver originally bound to a review, without consulting current settings."""
     from . import server
@@ -562,9 +539,7 @@ def resume_link(review_id: str) -> dict:
         raise ValueError("审阅链接不是受支持的 HTTP(S) 地址")
     if not target:
         raise ValueError("找不到这条审阅对应的交付物文件")
-    opened = open_deliverable(target, kind=kind, viewer="native")
-    if opened.get("viewer_mode") != "native" or not opened.get("opened"):
-        raise ValueError("无法用系统应用打开交付物")
+    opened = require_open(target, kind=kind)
     target_id = str(bound[0]) if bound and bound[0] else ""
     receiver_label = review.get("agent") or ""
     if target_id and not receiver_label:
@@ -583,7 +558,6 @@ def resume_link(review_id: str) -> dict:
         target=target_id,
         agent_label=receiver_label,
         linked=bool(target_id or review.get("linked")),
-        web_url=f"http://127.0.0.1:{os.getenv('AGENTREVIEW_PORT', '7823')}/#{review_id}",
         opened_with=opened.get("opened_with"),
     )
     return {"ok": True, "id": review_id, "version": state["version"], "bound_target": target_id, **opened}
@@ -595,10 +569,10 @@ def reopen_active_review(review_id: str | None = None) -> dict:
     if not state or (review_id and state.get("review_id") != review_id):
         raise ValueError("当前没有正在审阅的交付物")
     if state.get("kind") == "web":
-        url = state.get("deliverable_url") or state.get("web_url")
+        url = state.get("deliverable_url")
         if not url:
             raise ValueError("缺少可打开的网页地址")
-        res = open_deliverable(url, kind="web", viewer="native")
+        res = require_open(url, kind="web")
         return {"ok": True, "target": url, "version": state["version"], **res}
 
     return open_review_file(state["review_id"], state["version"])
@@ -616,5 +590,5 @@ def open_review_file(rid, version):
     snap = review.get("deliverable", {}).get("snapshot_path")
     if not chosen:
         raise ValueError("找不到最新版本的交付物文件")
-    res = open_deliverable(chosen, kind="file", viewer="native")
+    res = require_open(chosen, kind="file")
     return {"ok": True, "target": chosen, "snapshot_only": chosen == snap, "version": version, **res}

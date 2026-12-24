@@ -5,7 +5,6 @@
 
 @interface DemoClient : Desk
 @property NSUInteger selectionModes;
-@property(atomic,copy) NSArray *disconnected;
 @property(copy) NSString *receiverToast;
 @property BOOL testingStandalone;
 @property(copy) NSString *reopenedID;
@@ -87,16 +86,6 @@
     NSLog(@"Pending, failed and successful quick selection OK");
 }
 - (NSDictionary *)bridge:(NSDictionary *)info {
-    if ([info[@"client"] isEqual:@"browser_sessions"]) {
-        NSNumber *expires=@(NSDate.date.timeIntervalSince1970+3600);
-        return @{@"sessions":@[
-            @{@"id":@"abcd1123456789ab",@"browser":@"Chrome",@"scope":@"*",@"expires":expires},
-            @{@"id":@"98ef001234567890",@"browser":@"Safari",@"scope":@"b9a61d2144275669",@"expires":expires}]};
-    }
-    if ([info[@"client"] isEqual:@"revoke_browser"]) {
-        self.disconnected=info[@"ids"];
-        return @{@"revoked":@(self.disconnected.count)};
-    }
     if ([info[@"client"] isEqual:@"bind_recent"]) {
         if ([info[@"target"] isEqual:@"gone"]) return @{@"error":@"closed"};
         if ([info[@"target"] isEqual:@"destination"])
@@ -300,35 +289,6 @@ static void testDeliveryRecovery(DemoClient *desk) {
     [desk drawHistory];
 }
 
-static NSPopUpButton *browserChoices(NSView *root) {
-    if ([root.identifier isEqual:@"pairedBrowsers"]) return (NSPopUpButton *)root;
-    for (NSView *child in root.subviews) {
-        NSPopUpButton *picker=browserChoices(child);
-        if (picker) return picker;
-    }
-    return nil;
-}
-static void testBrowserPicker(DemoClient *desk) {
-    for (NSNumber *code in @[@(NSAlertFirstButtonReturn),@(NSAlertSecondButtonReturn),@(NSAlertThirdButtonReturn)]) {
-        desk.disconnected=nil;
-        NSTimer *prompt=[NSTimer timerWithTimeInterval:0.1 repeats:NO block:^(NSTimer *timer) {
-            NSPopUpButton *browser=browserChoices(NSApp.modalWindow.contentView);
-            if (browser.numberOfItems!=2 || ![browser.selectedItem.title containsString:@"Chrome"]) exit(95);
-            [browser selectItemAtIndex:1];
-            if (![browser.selectedItem.title containsString:@"b9a61d21"]) exit(96);
-            if (code.integerValue==NSAlertSecondButtonReturn) snapshot(NSApp.modalWindow.contentView,@"connections");
-            [NSApp stopModalWithCode:code.integerValue];
-        }];
-        [NSRunLoop.mainRunLoop addTimer:prompt forMode:NSModalPanelRunLoopMode];
-        [desk showPairedBrowsers:[desk bridge:@{@"client":@"browser_sessions"}][@"sessions"]];
-        NSDate *limit=[NSDate dateWithTimeIntervalSinceNow:.45];
-        while (code.integerValue!=NSAlertFirstButtonReturn && !desk.disconnected && limit.timeIntervalSinceNow>0)
-            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
-        if (code.integerValue==NSAlertFirstButtonReturn && desk.disconnected) exit(97);
-        if (code.integerValue==NSAlertSecondButtonReturn && ![desk.disconnected isEqual:@[@"98ef001234567890"]]) exit(98);
-        if (code.integerValue==NSAlertThirdButtonReturn && ![desk.disconnected isEqual:@[@"abcd1123456789ab",@"98ef001234567890"]]) exit(99);
-    }
-}
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -409,7 +369,6 @@ int main(void) {
                       }
                   }
                   snapshot(desk.client.contentView, @"storage");
-                  testBrowserPicker(desk);
               }
               [desk showHistory:nil];
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),

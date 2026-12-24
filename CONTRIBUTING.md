@@ -23,10 +23,6 @@ Optional local tools for full test coverage:
 uv run --frozen ruff check agentreview tests
 uv run --frozen python -m pytest -q
 
-# End-to-end browser & T3 bridge tests (runs in CI)
-uv run --frozen python tests/browser.py
-uv run --frozen python tests/t3_browser.py
-
 # macOS native client & floating dock smoke test (interactive macOS session)
 uv run --frozen python tests/desktop_native.py
 

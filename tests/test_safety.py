@@ -118,23 +118,20 @@ def test_delivery_replay_is_idempotent(monkeypatch):
     assert calls == [first["batch"]]
 
 
-def test_pairing_is_one_use_and_does_not_authorize_native():
-    with TestClient(server.app, headers={"X-Review": "1"}) as browser:
-        assert browser.get("/api/reviews").status_code == 403
-        assert browser.post("/api/client/rpc", json={}).status_code == 403
-        code = access.issue_pairing()
-        paired=browser.post("/api/pair", json={"code": code})
-        assert paired.status_code==204
-        prefix="/api/view/"+paired.headers["x-agentreview-channel"]
-        assert browser.post("/api/pair", json={"code": code}).status_code == 403
-        assert browser.get(prefix+"/reviews").status_code == 200
-        assert browser.post(prefix+"/client/rpc", json={}).status_code == 403
-        assert (
-            browser.post(
-                "/api/client/rpc", headers=access.headers(), json={"client": "history"}
-            ).status_code
-            == 200
-        )
+def test_api_requires_native_key():
+    with TestClient(server.app, headers={"X-Review": "1"}) as local:
+        assert local.get("/api/reviews").status_code == 403
+        assert local.post("/api/client/rpc", json={}).status_code == 403
+        assert local.post("/api/pair", json={}).status_code == 403
+        assert local.get("/api/session").status_code == 403
+        signed = access.headers()
+        for path in ("/", "/index.html", "/app.js", "/style.css", "/api/view/" + "a"*32 + "/reviews"):
+            assert local.get(path, headers=signed).status_code == 404
+        assert local.post("/api/pair", headers=signed, json={}).status_code == 404
+        assert local.get("/api/session", headers=signed).status_code == 404
+        assert local.post(
+            "/api/client/rpc", headers=signed, json={"client": "history"}
+        ).status_code == 200
 
 
 def test_project_prune_is_scoped(tmp_path):
@@ -156,28 +153,6 @@ def test_trim_does_not_fall_back_to_original(tmp_path, monkeypatch):
         desktop.send({"video_path": str(clip), "trim_start": 0.5, "mute": True}, None)
     assert clip.read_bytes() == b"original"
     assert not list((tmp_path / "artifacts").rglob("*.mov"))
-
-
-def test_expired_pairing(monkeypatch):
-    code = access.issue_pairing()
-    now = access.time.time()
-    monkeypatch.setattr(access.time, "time", lambda: now + 121)
-    assert not access.consume(code)
-
-
-def test_browser_pairing_for_one_review():
-    first = desktop.send(shot(), None)["id"]
-    other = desktop.send(shot(), None)["id"]
-    with TestClient(server.app, headers={"X-Review": "1"}) as browser:
-        code = access.issue_pairing(first)
-        paired=browser.post("/api/pair", json={"code": code})
-        assert paired.status_code==204
-        prefix="/api/view/"+paired.headers["x-agentreview-channel"]
-        assert browser.get(prefix+f"/reviews/{first}").status_code == 200
-        assert browser.get(prefix+f"/reviews/{other}/feedback").status_code == 403
-        assert browser.get(prefix+"/agent").status_code == 403
-        assert browser.post(prefix+"/reviews").status_code == 403
-        assert [r["id"] for r in browser.get(prefix+"/reviews?all=1").json()] == [first]
 
 
 def test_partial_batch_failure_and_storage_boundaries(tmp_path):
@@ -209,41 +184,6 @@ def test_never_clear_a_delivery_in_progress(tmp_path,monkeypatch):
     result=desktop.send(shot(), "demo")
     assert result["delivery"] == "sent"
     assert server.feedback(result["id"])["comments"]
-
-
-def test_logout_forgets_browser_and_review_media(tmp_path):
-    rid=desktop.send(shot(),None)["id"]
-    with TestClient(server.app, headers={"X-Review":"1"}) as browser:
-        paired=browser.post("/api/pair",json={"code":access.issue_pairing(rid)})
-        assert paired.status_code==204
-        prefix="/api/view/"+paired.headers["x-agentreview-channel"]
-        assert browser.get(prefix+"/session").json()["review_id"]==rid
-        page = prefix+"/reviews/"+rid+"/pages/1/1"
-        assert browser.get(page).headers["cache-control"] == "no-store"
-        assert browser.post(prefix+"/logout").status_code == 204
-        assert browser.get(page).status_code == 403
-
-
-def test_pairing_has_only_one_winner():
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        for i in range(30):
-            scope=uuid.uuid4().hex if i%2 else None
-            code=access.issue_pairing(scope)
-            results=list(pool.map(access.consume,[code]*20))
-            assert results.count(scope or "*")==1 and results.count(False)==19
-
-
-def test_pairing_single_use_across_processes(tmp_path):
-    import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
-    scope=uuid.uuid4().hex
-    with ProcessPoolExecutor(max_workers=4,mp_context=multiprocessing.get_context("spawn")) as pool:
-        for _ in range(4):
-            code=access.issue_pairing(scope)
-            results=list(pool.map(access.consume,[code]*32))
-            assert results.count(scope)==1 and results.count(False)==31
-    assert not list((tmp_path/"pair").iterdir())
 
 
 def test_confirmed_submission_belongs_to_one_destination_and_one_batch():
@@ -282,29 +222,6 @@ def test_marked_redaction_uses_clean_masked_baseline(tmp_path):
     Image.new("RGB",(80,50),"white").save(wrong,"PNG")
     with pytest.raises(ValueError,match="尺寸"):
         desktop.send(shot(safe_baseline_png=base64.b64encode(wrong.getvalue()).decode()),None)
-
-
-def test_browser_uses_scoped_media_links_without_local_paths(tmp_path):
-    data={"items":[shot(document=str(tmp_path/"demo.py"),window_id=200)],"request_id":str(uuid.uuid4())}
-    rid=desktop.send(data,None)["id"]
-    verify.verify_desktop_capture(rid,base64.b64decode(shot()["png"]))
-    url="/api/reviews/"+rid
-    with TestClient(server.app,headers={"X-Review":"1"}) as browser:
-        paired=browser.post("/api/pair",json={"code":access.issue_pairing(rid)})
-        assert paired.status_code==204
-        prefix="/api/view/"+paired.headers["x-agentreview-channel"]
-        url=prefix+url[4:]
-        for path in (url,url+"/feedback",url+"/elements/1/1"):
-            response=browser.get(path)
-            assert response.status_code==200
-            for token in (str(tmp_path),"document","raw_before_path","window_id","submission_digest","report_id"):
-                assert token not in response.text
-        comment=browser.get(url+"/feedback").json()["comments"][0]
-        assert browser.get(comment["crop"]).content.startswith(b"\x89PNG")
-        changed=browser.post(url+"/comments/"+comment["id"],json={"version":1,"status":"accepted"})
-        assert changed.status_code==200 and str(tmp_path) not in changed.text
-        private=browser.get("/api/reviews/"+rid+"/feedback?include_accepted=true",headers=access.headers())
-        assert str(tmp_path) in private.text
 
 
 def test_queue_reference_survives_retry_with_corruption_detection(tmp_path):

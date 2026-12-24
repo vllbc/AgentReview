@@ -46,7 +46,10 @@ jobs:
           assert any(n.endswith("share/agentreview/skills/agentreview/SKILL.md") for n in names)
           for source in ("Desktop.m", "Launcher.c", "PDFProbe.m", "Practice.h", "standalone.py", "bundle_build.py"):
               assert "agentreview/" + source in names, source
-          assert "agentreview/static/index.html" in names
+          assert "agentreview/static/live.js" in names
+          removed = {"agentreview/browser_sessions.py", "agentreview/static/index.html",
+                     "agentreview/static/app.js", "agentreview/static/style.css"}
+          assert not names & removed, names & removed
           print("Wheel verified:", wheels[0])
           PY
       - uses: actions/upload-artifact@v4
@@ -175,7 +178,7 @@ jobs:
             DMG_NOTE="This release builds the macOS app locally with Xcode Command Line Tools. No notarized DMG is included."
           fi
           cat > release-notes.md <<EOF
-          ## Quick Install (macOS & Linux)
+          ## Quick Install (macOS)
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/${TAG}/install.sh | sh -s -- --ref ${TAG}

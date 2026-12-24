@@ -2,6 +2,12 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.9.0] - 2026-12-24
+
+- Use the native macOS floating dock for all document reviews. The local web reader, browser pairing, and Linux installation support have been removed. Existing Linux installations can still be uninstalled.
+- Replace local reader links with `agentreview resume ID` or the returned `resume_url`. Remove `--viewer` from `present`, `open`, and `resume`. Live website review still supports `agentreview web --viewer web` for the experimental Playwright overlay.
+- Restart outdated local services on upgrade. Keep the current review when opening a new website fails, preserve revision indicators after a failed reopen, and report floating dock launch failures separately.
+
 ## [0.8.1] - 2026-12-24
 
 - Accelerate local session discovery: read T3 Code's `statev2.sqlite` directly with `json_extract` instead of spawning per-project CLI subprocesses (71×–285× faster), and scan Claude Code `.jsonl` files with bounded head/tail windows (12×–700× faster).

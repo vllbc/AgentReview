@@ -47,7 +47,7 @@ def available():
 
 def listen(name, seconds=90, receiver=None):
     if os.name != "posix":
-        raise ValueError("实时接收需要 macOS 或 Linux")
+        raise ValueError("实时接收需要 macOS")
     key = uuid.UUID(receiver).hex if receiver else uuid.uuid4().hex
     seconds = max(1, min(300, int(seconds)))
     data = {

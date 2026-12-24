@@ -107,10 +107,7 @@ AGENTREVIEW_HOME=$(mktemp -d) .venv/bin/python -m pytest -q
 # AR_TEST_SHOTS=/tmp/ar_light .venv/bin/python tests/desktop_native.py
 # AR_TEST_DARK=1 AR_TEST_SHOTS=/tmp/ar_dark .venv/bin/python tests/desktop_native.py
 
-# 5. Browser / T3 end-to-end tests (requires [web] / dev deps)
-.venv/bin/python tests/browser.py && .venv/bin/python tests/t3_browser.py
-
-# 6. Rebuild macOS app & Universal2 DMG + strict verification
+# 5. Rebuild macOS app & Universal2 DMG + strict verification
 .venv/bin/python -c "from agentreview import desktop; desktop.build(force=True); desktop.build_dmg(universal=True)"
 codesign --verify --deep --strict /Applications/AgentReview.app
 hdiutil verify dist/AgentReview-macOS.dmg

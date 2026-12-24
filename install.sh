@@ -1,5 +1,5 @@
 #!/bin/sh
-# AgentReview one-line installer for macOS & Linux
+# AgentReview one-line installer for macOS
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --target claude
@@ -91,10 +91,10 @@ case "$EXTRAS" in
 esac
 
 OS="$(uname -s)"
-case "$OS" in
-  Darwin|Linux) ;;
+case "$OS:$UNINSTALL" in
+  Darwin:*|Linux:1) ;;
   *)
-    echo "Unsupported OS: $OS (this installer supports macOS and Linux)" >&2
+    echo "Unsupported OS: $OS (AgentReview requires macOS)" >&2
     exit 1 ;;
 esac
 

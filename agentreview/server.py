@@ -2,7 +2,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
@@ -18,9 +17,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
-from fastapi.routing import APIRoute
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response
 from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -29,7 +26,6 @@ from . import (
     access,
     agents,
     artifacts,
-    browser_sessions,
     deliverable,
     messages,
     privacy,
@@ -40,43 +36,16 @@ from . import (
 )
 from .render import compare, coords, png, render_document
 
-
-class _ReviewRoute(APIRoute):
-    """Use the same reduced JSON view for paired reads and write responses."""
-    def get_route_handler(self):
-        handle=super().get_route_handler()
-        async def handler(request):
-            response=await handle(request)
-            if (getattr(request.state,"paired_review",False)
-                    and response.media_type=="application/json"):
-                data=privacy.browser_view(json.loads(response.body),prefix=request.state.browser_prefix)
-                headers={k:v for k,v in response.headers.items()
-                      if k.lower() not in ("content-length","content-type")}
-                return JSONResponse(data,status_code=response.status_code,headers=headers,
-                                    background=response.background)
-            return response
-        return handler
-
-
 # Freeze the loaded code version. A running process can outlive a package update.
 _SERVER_VERSION = updater.current_version()
 _SERVICE_INSTANCE = secrets.token_hex(16)
 _SERVICE_RUNTIME = standalone.runtime_id()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-app.router.route_class=_ReviewRoute
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )
 R = "/api/reviews"
 S = R + "/{rid}"
-FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">'
-    '<rect width="20" height="20" rx="5" fill="#18181b"/>'
-    '<rect x="4" y="3.5" width="12" height="13" rx="2" stroke="#fff" stroke-width="1.6"/>'
-    '<path d="M6.8 7.5h6.4M6.8 10.5h4" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>'
-    '<circle cx="13" cy="13" r="1.8" fill="#10b981"/>'
-    "</svg>"
-)
 
 
 @app.get("/api/health")
@@ -99,48 +68,6 @@ async def stop_local_service(request:Request,data:dict):
     return Response(status_code=204)
 
 
-@app.get("/favicon.ico")
-def favicon():
-    return Response(
-        FAVICON_SVG,
-        media_type="image/svg+xml",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
-
-
-_BROWSER_ROUTE=re.compile(r"/api/view/([a-f0-9]{32})(/.*)")
-
-
-@app.post("/api/pair")
-async def pair(request: Request, data: dict):
-    scope = access.consume(str(data.get("code", "")))
-    if not scope:
-        raise HTTPException(403, "请重新运行 agentreview browser")
-    channel,secret=browser_sessions.create(scope,request.headers.get("user-agent",""))
-    response = Response(status_code=204,headers={"X-AgentReview-Channel":channel})
-    response.set_cookie(
-        "ar_session",secret,httponly=True,samesite="strict",path="/api/view/"+channel,
-        max_age=browser_sessions.LIFETIME
-    )
-    return response
-
-
-@app.post("/api/logout")
-async def logout(request: Request):
-    channel=getattr(request.state,"browser_channel",None)
-    if not channel:
-        raise HTTPException(403,"请选择浏览器连接")
-    browser_sessions.revoke(channel)
-    response = Response(status_code=204)
-    response.delete_cookie("ar_session", path="/api/view/"+channel)
-    return response
-
-
-@app.get("/api/session")
-async def session_scope(request: Request):
-    return {"review_id": getattr(request.state, "review_id", None)}
-
-
 @app.middleware("http")
 async def local(request, call_next):
     path=request.url.path
@@ -151,36 +78,12 @@ async def local(request, call_next):
             request.headers.get("sec-fetch-site") in ("cross-site","same-site") or
             (request.method not in ("GET","HEAD") and request.headers.get("x-review")!="1")):
             return Response(status_code=403)
-    if path.startswith("/api/") and path not in ("/api/health","/api/pair"):
+    if path.startswith("/api/") and path != "/api/health":
         key=request.headers.get("x-agentreview-key","")
         transport=getattr(app.state,"private_transport",None)
         private=not transport or request.scope.get("server")== (transport,None)
         native=bool(key) and private and not origin and secrets.compare_digest(key.encode(),access.token().encode())
-        match=_BROWSER_ROUTE.fullmatch(path)
-        if match:
-            channel,suffix=match.groups()
-            scope=browser_sessions.scope(channel,request.cookies.get("ar_session"))
-            if not scope:
-                return Response(status_code=403)
-            # Authorize the canonical path before dispatching it to a route.
-            path="/api"+suffix
-            review_route=path==R or path.startswith(R+"/")
-            if path not in ("/api/session","/api/logout"):
-                if not review_route and not (scope=="*" and path in (
-                        "/api/agent","/api/agent/pick-folder","/api/web/open")):
-                    return Response(status_code=403)
-                if scope!="*":
-                    prefix=f"{R}/{scope}"
-                    if not ((path==R and request.method=="GET") or path==prefix or path.startswith(prefix+"/")):
-                        return Response(status_code=403)
-            request.state.paired_review=review_route
-            request.state.browser_channel=channel
-            request.state.browser_prefix="/api/view/"+channel
-            if scope!="*":
-                request.state.review_id=scope
-            request.scope["path"]=path
-            request.scope["raw_path"]=path.encode("utf-8")
-        elif not native:
+        if not native:
             return Response(status_code=403)
     response = await call_next(request)
     if path.startswith("/api/") or "Cache-Control" not in response.headers:
@@ -748,8 +651,8 @@ def create(
         file,
         managed=managed and not target,
         target=target,
-        source_path=None if getattr(request.state,"browser_channel",None) else source_path,
-        local=not getattr(request.state,"browser_channel",None),
+        source_path=source_path,
+        local=True,
         allow_native_fallback=allow_native_fallback,
     )
 
@@ -766,8 +669,6 @@ def revision(
     source_path: str | None = Form(None),
     allow_native_fallback: bool = Form(False),
 ):
-    if overwrite and getattr(request.state,"browser_channel",None):
-        raise HTTPException(403, "只能在本机覆盖原稿")
     return add(
         file,
         rid,
@@ -775,8 +676,8 @@ def revision(
         batch,
         overwrite=overwrite,
         ticket=ticket,
-        source_path=None if getattr(request.state,"browser_channel",None) else source_path,
-        local=not getattr(request.state,"browser_channel",None),
+        source_path=source_path,
+        local=True,
         allow_native_fallback=allow_native_fallback,
     )
 
@@ -1316,8 +1217,6 @@ def client_rpc(
     except Exception as exc:  # noqa: BLE001 - return clean error JSON to native client
         return {"error": str(exc)[:300]}
 
-
-app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True))
 
 
 DEFAULT_RETENTION_DAYS = 30

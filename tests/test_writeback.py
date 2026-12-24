@@ -171,7 +171,7 @@ def test_history_open_uses_exact_file_without_switching_session(project, monkeyp
     revised = send(project.parent / "tmp.py", b"x=1", original)
     opened = []
     monkeypatch.setattr(
-        deliverable, "open_deliverable", lambda path, **kw: opened.append(path) or {}
+        deliverable, "open_deliverable", lambda path, **kw: opened.append(path) or {"opened": True}
     )
     req = {"client": "reopen_review", "id": revised["id"], "version": 2}
     assert not client.request(req)["snapshot_only"]

@@ -58,6 +58,9 @@ printf '#!/bin/sh\\necho docs\\n' > .venv/bin/python
 chmod +x .venv/bin/agentreview .venv/bin/python
 """)
     stub.chmod(0o755)
+    uname = tools / "uname"
+    uname.write_text("#!/bin/sh\necho Darwin\n")
+    uname.chmod(0o755)
 
     def run(*args, ok=True):
         r = subprocess.run(["sh", str(SCRIPT), "--cli-only", *args], cwd=home, env=env,
@@ -124,3 +127,13 @@ def test_reinstall_failure_restores_checkout_and_environment(sandbox):
     run("--ref", "v1.0.1", ok=False)
     assert path.read_bytes() == before
     assert git("-C", str(dest), "rev-parse", "HEAD") == git("rev-parse", "v1.0.0")
+
+
+def test_legacy_linux_checkout_can_still_be_uninstalled(sandbox):
+    run, home, dest, _git = sandbox
+    run()
+    (home / "bin/uname").write_text("#!/bin/sh\necho Linux\n")
+    assert "requires macOS" in run(ok=False).stderr
+    run("--uninstall")
+    assert not dest.exists()
+    assert not (home / "bin/agentreview").is_symlink()

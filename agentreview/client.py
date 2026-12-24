@@ -732,11 +732,6 @@ def history(limit: int = 30, *, review_id=None, receipt_id=None):
 
 def request(data):
     op = data["client"]
-    if op in ("browser_sessions","revoke_browser"):
-        from . import browser_sessions
-        if op=="browser_sessions":
-            return browser_sessions.listing()
-        return browser_sessions.revoke(data.get("id"),all_tabs=data.get("all") is True, ids=data.get("ids"))
     if op=="bind_recent":
         cfg=agents.restore_receiver(data.get("target"),data.get("folder"))
         target=agents.resolve(cfg=cfg)
@@ -853,17 +848,6 @@ def request(data):
         if data.get("version"):
             return deliverable.open_review_file(data["id"],data["version"])
         return deliverable.reopen_active_review(data.get("id") or None)
-    if op == "open_review_web":
-        from . import access, deliverable
-
-        state = deliverable.get_active_review()
-        rid = str(data.get("id") or (state or {}).get("review_id") or "").strip()
-        if not rid:
-            raise ValueError("当前没有正在审阅的交付物")
-        port = int(os.getenv("AGENTREVIEW_PORT", "7823"))
-        pair_url = f"http://127.0.0.1:{port}/#{rid}&pair={access.issue_pairing(rid)}"
-        res = deliverable.open_deliverable(pair_url, kind="web", viewer="native")
-        return {"ok": True, "id": rid, "url": f"http://127.0.0.1:{port}/#{rid}", **res}
     if op == "resume_link":
         from . import deliverable
 

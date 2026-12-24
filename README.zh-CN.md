@@ -26,7 +26,7 @@
 | 让助手打开交付物 | 在原对话里说「用 AgentReview 打开这个文件供我审阅」。 |
 | 继续之前的审阅 | 点对话里的「继续审阅」，或运行 `agentreview resume ID`。 |
 
-macOS 上两种入口共用一条悬浮条。文件在系统应用中打开，网页使用默认浏览器。Linux 可用 CLI、MCP 和本地网页阅读器。无需安装 T3 Code。
+两种入口共用一条悬浮条。文件在系统应用中打开，网页使用默认浏览器。无需安装 T3 Code。
 
 <a id="install"></a>
 
@@ -56,10 +56,10 @@ curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh |
 
 脚本配置 `~/.local/bin/agentreview` 和共享 Skill，在 macOS 上安装并启动菜单栏应用，最后运行 `agentreview doctor`。本机构建需要 Xcode 命令行工具，可用 `xcode-select --install` 安装。若终端找不到命令，先确认 `~/.local/bin` 已加入 `PATH`。
 
-默认跟随 `main`。要固定到 [v0.8.1](https://github.com/vllbc/AgentReview/releases/tag/v0.8.1)，用下面的命令替代上面的安装命令。
+默认跟随 `main`。要固定到 [v0.9.0](https://github.com/vllbc/AgentReview/releases/tag/v0.9.0)，用下面的命令替代上面的安装命令。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.8.1/install.sh | sh -s -- --ref v0.8.1
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.9.0/install.sh | sh -s -- --ref v0.9.0
 ```
 
 安装参数可组合使用，例如把第一条命令末尾的 `| sh` 换成 `| sh -s -- --target claude --extras docs`。只装命令行和集成用 `--cli-only`。已有安装可运行 `agentreview install --dry-run` 预览配置变更。
@@ -114,8 +114,8 @@ agentreview present examples/demo-v1.pptx
 在幻灯片里选中间的柱子，写「把这根柱子改成橙色」，按 `⌘↩`。发送前看一眼悬浮条上的文件名和接收人。助手交回修订后，从「文件 → 打开最新交付物」核对。也可用[示例论文](examples/sample-paper.pdf)试多页批注。
 
 - `present` 优先绑定能确认的调用会话。要明确使用已保存的默认接收人，加 `--use-default`。没有可靠绑定时，按提示等待或手动复制意见。
-- `agentreview open FILE` 只打开审阅，不绑定接收人。Office 文件优先用本机应用，缺少合适应用时可尝试快速查看或网页预览。
-- 继续已有审阅时，让助手分享返回的 `resume_url`。支持 `agentreview://` 的客户端可在本机恢复原记录和绑定。旧的本地 HTTP 链接可能先打开浏览器并请求确认。链接不可点时，用 `agentreview resume ID`，其中 `ID` 是原审阅编号。
+- `agentreview open FILE` 只打开审阅，不绑定接收人。Office 文件优先用本机应用，缺少合适应用时可回退到快速查看。
+- 继续已有审阅时，让助手分享返回的 `resume_url`。支持 `agentreview://` 的客户端可在本机恢复原记录和绑定。链接不可点时，用 `agentreview resume ID`，其中 `ID` 是原审阅编号。
 
 ## 核对修订和覆盖原稿
 
@@ -169,7 +169,7 @@ agentreview present examples/demo-v1.pptx
 | HTML 快照、动态网页的 DOM 和 React 线索 | `agentreview install-extras web`，另需 Chrome 或 Playwright Chromium |
 | MP4 编码、录屏编辑和关键帧 | 安装 FFmpeg，macOS 用 `brew install ffmpeg` |
 
-在 macOS 上，第一条命令用系统浏览器和悬浮条，第二条显式使用实验性网页审阅。审阅本地文件时可用 `agentreview open FILE --viewer web` 进入网页阅读器。仅在实验性网页审阅中需要附带脱敏的控制台错误和失败请求路径时才加 `--diagnostics`。
+第一条命令用默认浏览器和悬浮条，第二条显式使用实验性 Playwright 网页审阅。仅在实验性网页审阅中需要附带脱敏的控制台错误和失败请求路径时才加 `--diagnostics`。
 
 ```sh
 agentreview web --detach http://localhost:3000
@@ -179,7 +179,7 @@ agentreview web --viewer web --detach http://localhost:3000
 ## 隐私与清理
 
 - 发前预览截图、文字和定位线索。可精简上下文或只复制标注图。自动识别可能漏掉敏感信息，视频遮挡固定在指定位置，不会跟踪移动内容。助手可能把收到的数据交给其模型服务商。敏感场景请关闭可能联网的浏览器语音识别。
-- 仅打开可信文件，保持 `127.0.0.1:7823` 私有。`agentreview browser ID` 配对单条审阅，省略 ID 会授权整个本地审阅库。一次性配对码两分钟有效，请勿分享。连接最长八小时，服务重启即失效。用 `agentreview browser --list` 查看连接，`agentreview browser --revoke CHANNEL` 断开指定连接，或用 `agentreview browser --revoke-all` 全部断开。
+- 仅打开可信文件，保持 `127.0.0.1:7823` 私有。本地服务只接受由本机安装签名的请求。
 - 历史默认保存在 `~/.agentreview`，保留期默认 30 天，自动清理跳过活跃任务和待验收项。用 `agentreview prune --dry-run` 预览。未发送队列和可选草稿另存于 `~/Library/Application Support/AgentReview`。删除本地历史无法撤回已发内容或剪贴板副本。
 
 ## 更新和卸载
@@ -202,8 +202,6 @@ unset T3CODE_THREAD_ID
 uv sync --frozen --extra docs --extra web
 .venv/bin/python -m pytest -q
 .venv/bin/python tests/desktop_native.py  # macOS
-.venv/bin/python tests/browser.py
-.venv/bin/python tests/t3_browser.py
 uv build
 ```
 

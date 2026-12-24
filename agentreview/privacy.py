@@ -139,27 +139,3 @@ def diagnostic(value):
     text=re.sub(r"https?://[^\s<>\x27\x22]+",lambda m:safe_url(m[0]) or "[URL]",text,flags=re.IGNORECASE)
     text=re.sub(r"(?<!\w)(/[^\s?#]*)[?#]\S+",r"\1",text)
     return redact_secrets(text)[:220]
-
-
-# Paths belong to the local CLI and native inspector. The paired web app uses
-# scoped media URLs, including for new uploads and mutations returning a review.
-_LOCAL_ONLY = frozenset({
-    "project","source_project","abs_path","source_candidates","snippet",
-    "path","editable_path","file_path","keyframe_paths","crop_path","raw_before_path",
-    "previous_report","previous_comparison","before_path","after_path","diff_path","annotation_path","auto_report",
-    "verification","window_id","window_rect","screen_rect","relative_box","document",
-    "request_id","submission_digest","preparing_until","rejecting_until","receipt","ticket",
-    "baseline_safe","masks","owned_recording","video_path","prepared_digest",
-    "file_policy","local_source","snapshot_digest","source_path","snapshot_path","deliverable_path","request_receipts","desktop_capture",
-})
-
-
-def browser_view(value,*,prefix="",field=""):
-    if isinstance(value,list):
-        return [browser_view(v,prefix=prefix,field=field) for v in value]
-    if isinstance(value,dict):
-        return {key:browser_view(child,prefix=prefix,field=key) for key,child in value.items() if key not in _LOCAL_ONLY}
-    if (prefix and field in ("crop","current_crop","original_page","url","keyframes") and
-        isinstance(value,str) and value.startswith("/api/reviews/")):
-        return prefix+value[4:]
-    return value

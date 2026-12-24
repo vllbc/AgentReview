@@ -83,7 +83,6 @@ def test_flow(client):
     assert len(all_fb["comments"]) == 1
     assert all_fb["comments"][0]["status"] == "accepted"
     assert all_fb["comments"][0]["replies"] == ["again"]
-    assert c.get("/favicon.ico").status_code == 200
     page_res = c.get(url + "/pages/1/1")
     assert page_res.status_code == 200
     assert page_res.headers.get("cache-control") == "no-store"

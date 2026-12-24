@@ -1,6 +1,6 @@
 [project]
 name = "agentreview-local"
-version = "0.8.1"
+version = "0.9.0"
 license = "MIT"
 readme = "README.md"
 description = "Native macOS visual annotations, markup/redaction, screen recording, and multi-agent routing (T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor) for apps, live web, and documents."
@@ -12,7 +12,6 @@ classifiers = [
   "Environment :: MacOS X",
   "Intended Audience :: Developers",
   "Operating System :: MacOS :: MacOS X",
-  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",

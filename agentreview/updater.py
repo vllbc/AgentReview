@@ -43,7 +43,7 @@ def current_version() -> str:
                 return m.group(1)
     with suppress(importlib.metadata.PackageNotFoundError):
         return importlib.metadata.version("agentreview-local")
-    return "0.8.1"
+    return "0.9.0"
 
 
 def parse_version(raw: str) -> tuple[int, int, int, int, int]:

@@ -357,7 +357,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     brandBadge.cornerRadius = 7.5;
     NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 114, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.1"];
+    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.9.0"];
     NSTextField *verLbl = caption(side, verTag, NSMakeRect(sw - 64, 46, 48, 16), 10.5, NO);
     verLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
     verLbl.textColor = NSColor.tertiaryLabelColor;
@@ -2124,62 +2124,6 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
           targetBtn.title = prevTitle ?: L(@"复制 MD", @"Copy MD");
     });
 }
-- (void)showPairedBrowsers:(NSArray<NSDictionary *> *)sessions {
-    if (!sessions.count) {
-        alert(L(@"暂无浏览器连接", @"No browser connections"),
-              L(@"用 agentreview browser 打开审阅后，可在这里断开访问。",
-                @"Open a review with agentreview browser to manage its access here."));
-        return;
-    }
-    NSAlert *sheet = [NSAlert new];
-    sheet.messageText = [NSString stringWithFormat:L(@"已配对的浏览器（%lu）", @"Browser connections (%lu)"),
-                         (unsigned long)sessions.count];
-    sheet.informativeText = L(@"选择要断开的连接。断开后需要重新配对，已下载的副本会保留。",
-        @"Disconnect a window to require a new pairing. Downloaded copies remain on that device.");
-    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,386,28) pullsDown:NO];
-    picker.identifier=@"pairedBrowsers";
-    [picker setAccessibilityLabel:L(@"浏览器、访问范围和到期时间", @"Browser, access and expiry")];
-    NSDateFormatter *fmt=[NSDateFormatter new];
-    fmt.dateStyle=NSDateFormatterShortStyle;
-    fmt.timeStyle=NSDateFormatterShortStyle;
-    for (NSDictionary *item in sessions) {
-        NSString *scope = item[@"scope"], *key = item[@"id"];
-        NSString *name = [scope isEqual:@"*"] ? L(@"全部审阅", @"All reviews") :
-            [NSString stringWithFormat:L(@"审阅 %@", @"Review %@"), [scope substringToIndex:MIN(scope.length,8)]];
-        NSDate *expiry=[NSDate dateWithTimeIntervalSince1970:[item[@"expires"] doubleValue]];
-        NSString *title=[NSString stringWithFormat:L(@"%@ · %@ · %@ 到期 · %@", @"%@ · %@ · until %@ · %@"),
-            item[@"browser"], name, [fmt stringFromDate:expiry], [key substringToIndex:MIN(key.length,6)]];
-        NSMenuItem *choice=[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
-        choice.representedObject=key;
-        [picker.menu addItem:choice];
-    }
-    [picker selectItemAtIndex:0];
-    sheet.accessoryView=picker;
-    [sheet addButtonWithTitle:L(@"取消", @"Cancel")];
-    [sheet addButtonWithTitle:L(@"断开所选", @"Disconnect")];
-    if (sessions.count>1) [sheet addButtonWithTitle:L(@"断开列表全部", @"Disconnect listed")];
-    NSModalResponse answer=[sheet runModal];
-    if (answer!=NSAlertSecondButtonReturn && answer!=NSAlertThirdButtonReturn) return;
-    NSArray *ids=answer==NSAlertThirdButtonReturn ? [sessions valueForKey:@"id"] : @[picker.selectedItem.representedObject];
-    [self performClientAction:@{@"client":@"revoke_browser",@"ids":ids} done:^(NSDictionary *reply){
-        if (reply[@"error"]) {
-            alert(L(@"无法断开连接", @"Could not disconnect"),reply[@"error"]);
-            return;
-        }
-        NSInteger count=[reply[@"revoked"] integerValue];
-        [self showFloatingHudToast:count ? [NSString stringWithFormat:L(@"已断开 %ld 个连接", @"Disconnected %ld connection(s)"),(long)count]
-             : L(@"连接已经失效", @"Connection already expired")];
-    }];
-}
-- (void)manageBrowsers:(NSButton *)sender {
-    sender.enabled=NO;
-    [self performClientAction:@{@"client":@"browser_sessions"} done:^(NSDictionary *result){
-        sender.enabled=YES;
-        if (!self.client.isVisible || !self.showingSettings) return;
-        if (result[@"error"]) alert(L(@"无法读取浏览器连接", @"Could not list connections"),result[@"error"]);
-        else [self showPairedBrowsers:result[@"sessions"]];
-    }];
-}
 - (void)general:(id)sender {
     if (self.binding)
         return;
@@ -2480,7 +2424,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             11, YES)
         .textColor = NSColor.tertiaryLabelColor;
     y += 22;
-    ARCardView *stoCard = cardBox(body, NSMakeRect(pad, y, bw, 171));
+    ARCardView *stoCard = cardBox(body, NSMakeRect(pad, y, bw, 124));
     NSString *usedStr = self.storageStats[@"formatted_size"] ?: @"--";
     NSInteger recCnt = [self.storageStats[@"review_count"] integerValue];
     NSInteger retDays =
@@ -2532,12 +2476,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     [stoCard addSubview:retSeg];
     caption(stoCard,L(@"从最近处理时间起算。待处理、待验收的任务会保留。", @"From the last activity. Pending work and verification are kept."),
             NSMakeRect(ip,92,bw-ip*2,20),11.5,NO);
-    hairline(stoCard, ip, 122, bw - ip * 2);
-    caption(stoCard, L(@"浏览器访问 · 配对后 8 小时有效", @"Browser access · 8 hours per pairing"),
-            NSMakeRect(ip, 137, bw - ip * 2 - 164, 19), 13, NO).textColor = NSColor.labelColor;
-    actionBtn(stoCard, L(@"管理连接…", @"Manage access…"), NSMakeRect(bw - ip - 152, 132, 152, 27),
-              self, @selector(manageBrowsers:), ARBtnSecondary, @"network");
-    y += 171 + 18;
+    y += 124 + 18;
 
     // Card 5.5: 1-Click MCP Integrations (covers Cursor, Windsurf, OpenCode + CLI agents)
     caption(body, L(@"MCP 一键接入（支持 Cursor / Windsurf / OpenCode 等）",
@@ -2632,7 +2571,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.8.1";
+            ?: @"0.9.0";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";

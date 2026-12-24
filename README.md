@@ -26,7 +26,7 @@
 | Review an agent’s deliverable | Ask in the original conversation, “Open this file for review with AgentReview.” |
 | Return to a review | Click **Continue review** in the conversation or run `agentreview resume ID`. |
 
-Both workflows share the macOS floating bar. Files open in system apps and URLs in your default browser. Linux users can use the CLI, MCP and local web viewer. T3 Code is optional.
+Both workflows share the macOS floating bar. Files open in system apps and URLs in your default browser. T3 Code is optional.
 
 <a id="install"></a>
 
@@ -56,10 +56,10 @@ curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh |
 
 The installer sets up `~/.local/bin/agentreview` and the shared Skill, installs and starts the menu bar app on macOS, then runs `agentreview doctor`. Local macOS builds need Xcode Command Line Tools (`xcode-select --install`). If your shell cannot find the command, check that `~/.local/bin` is on `PATH`.
 
-The default tracks `main`. To pin [v0.8.1](https://github.com/vllbc/AgentReview/releases/tag/v0.8.1), use this command instead.
+The default tracks `main`. To pin [v0.9.0](https://github.com/vllbc/AgentReview/releases/tag/v0.9.0), use this command instead.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.8.1/install.sh | sh -s -- --ref v0.8.1
+curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.9.0/install.sh | sh -s -- --ref v0.9.0
 ```
 
 Combine installer flags by replacing the first command’s `| sh` with `| sh -s -- --target claude --extras docs`, for example. Use `--cli-only` to skip the desktop app. On an existing install, preview integration changes with `agentreview install --dry-run`.
@@ -114,8 +114,8 @@ agentreview present examples/demo-v1.pptx
 Select the middle bar and type “Make this bar orange.” Check the filename and recipient on the floating bar, then press `⌘Return`. When the agent returns a revision, choose **File → Open latest delivery**. Try the [sample paper](examples/sample-paper.pdf) for a multi-page review.
 
 - `present` prefers a verified calling conversation. Add `--use-default` to select the saved receiver explicitly. If no reliable link exists, follow the wait prompt or copy the feedback manually.
-- `agentreview open FILE` starts an unbound review. Office documents open in an available local app, with Quick Look or a web preview as possible fallbacks.
-- To return later, ask the agent to share the returned `resume_url`. Clients that support `agentreview://` can restore the original local review and binding. Older local HTTP links may open a browser first and ask for confirmation. If the link isn’t clickable, run `agentreview resume ID` with the original review ID.
+- `agentreview open FILE` starts an unbound review. Office documents open in an available local app, with Quick Look as a fallback when no Office app is installed.
+- To return later, ask the agent to share the returned `resume_url`. Clients that support `agentreview://` restore the original local review and binding. If the link isn’t clickable, run `agentreview resume ID` with the original review ID.
 
 ## Verify changes and choose where to save them
 
@@ -169,7 +169,7 @@ The core has six direct dependencies. Viewing a local file in its system app req
 | HTML snapshots, live DOM and React hints | `agentreview install-extras web` plus Chrome or Playwright Chromium |
 | MP4 encoding, recording edits and keyframes | Install FFmpeg, using `brew install ffmpeg` on macOS |
 
-On macOS the first command uses your browser and the floating bar. The second explicitly selects the experimental web viewer. For a local file, use `agentreview open FILE --viewer web` to select the web viewer. In experimental web mode, add `--diagnostics` only when you want to include redacted console errors and failed request paths.
+The first command uses your default browser and the floating bar. The second explicitly selects the experimental Playwright overlay viewer. In experimental web mode, add `--diagnostics` only when you want to include redacted console errors and failed request paths.
 
 ```sh
 agentreview web --detach http://localhost:3000
@@ -179,7 +179,7 @@ agentreview web --viewer web --detach http://localhost:3000
 ## Privacy and cleanup
 
 - Preview images, text and location hints before sending. Reduce context or copy just the marked image. Detection can miss secrets. Video masks stay at fixed positions as content moves. Your agent may forward data to its model provider. Disable browser speech recognition for sensitive work as it may use an online service.
-- Open only trusted files and keep `127.0.0.1:7823` private. Pair a single review with `agentreview browser ID`. Omitting the ID grants access to the local library. Keep single-use pairing codes private. They expire in two minutes. Sessions last up to eight hours or until server restart. Inspect with `agentreview browser --list`, disconnect one with `agentreview browser --revoke CHANNEL` or disconnect all with `agentreview browser --revoke-all`.
+- Open only trusted files and keep `127.0.0.1:7823` private. The local service accepts only requests signed by this installation.
 - History defaults to `~/.agentreview` with 30-day retention. Automatic cleanup skips active tasks and pending verification. Preview with `agentreview prune --dry-run`. The unsent queue and optional drafts live separately in `~/Library/Application Support/AgentReview`. Local deletion cannot recall messages or clipboard copies.
 
 ## Update and uninstall
@@ -202,8 +202,6 @@ unset T3CODE_THREAD_ID
 uv sync --frozen --extra docs --extra web
 .venv/bin/python -m pytest -q
 .venv/bin/python tests/desktop_native.py  # macOS
-.venv/bin/python tests/browser.py
-.venv/bin/python tests/t3_browser.py
 uv build
 ```
 

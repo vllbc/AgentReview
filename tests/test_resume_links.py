@@ -93,3 +93,28 @@ def test_stale_exit_or_edit_cannot_replace_a_new_selection(tmp_path, monkeypatch
     assert not deliverable._write_state(None, expected=before)
     assert not deliverable._write_state(before, expected=before)
     assert deliverable._read_state() == after
+
+
+def test_failed_open_preserves_active_review(tmp_path, monkeypatch):
+    from agentreview import cli, deliverable, live, server
+
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "ensure_server", lambda: None)
+    monkeypatch.setattr(cli.agents, "resolve_caller", lambda **kw: None)
+    monkeypatch.setattr(deliverable, "open_deliverable", lambda *a, **kw: {"opened": False})
+    monkeypatch.setattr(live, "create_native_web", lambda *a, **kw: pytest.fail("orphan review"))
+    rid = "e" * 32
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(b"pdf fixture")
+    with server.db(True) as con:
+        server.save(con, _review(rid, source))
+    deliverable.set_active_review(rid, name=source.name, summon=False)
+    before = deliverable.get_active_review()
+    with pytest.raises(ValueError, match="无法用系统应用打开"):
+        cli.launch_web("https://example.org")
+    assert deliverable.get_active_review() == before
+    with pytest.raises(ValueError, match="无法用系统应用打开"):
+        deliverable.reopen_active_review(rid)
+    deliverable.set_active_review(rid, name="Web", kind="web", deliverable_url="https://example.org", summon=False)
+    with pytest.raises(ValueError, match="无法用系统应用打开"):
+        deliverable.reopen_active_review(rid)

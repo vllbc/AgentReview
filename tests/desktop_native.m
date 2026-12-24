@@ -139,7 +139,7 @@ static void testReviewDock(Desk *desk, NSData *pngBytes) {
         desk.grip, desk.dockPickBtn, desk.dockRecBtn, desk.dockQueueBtn,
         desk.dockSendBtn, desk.dockVerifyBtn, desk.dockCloseBtn,
         desk.dockReviewTitle, desk.dockReviewAgentBtn, desk.dockRevisionBtn,
-        desk.dockExitReviewBtn, desk.dockPermLabel, desk.dockPermGrantBtn, desk.dockPermWebBtn
+        desk.dockExitReviewBtn, desk.dockPermLabel, desk.dockPermGrantBtn
     ];
     // 1. Enter Review Context Mode (v1 + queued item + session isolation)
     NSString *rid = @"abcdef0123456789abcdef0123456789";
@@ -176,11 +176,11 @@ static void testReviewDock(Desk *desk, NSData *pngBytes) {
     assertDockNoOverlap(desk, allDockViews, 96);
     saveDockShot(desk, @"dock_review_v1.png");
 
-    // 2. Gentle Screen Recording permission strip + Web Preview switch
+    // 2. Gentle Screen Recording permission strip
     desk.testScreenPermOverride = -1;
     [desk layoutFloatingDock];
     if (fabs(desk.dockPanel.frame.size.height - 96.0) > 0.5) exit(98);
-    if (desk.dockPermLabel.hidden || desk.dockPermGrantBtn.hidden || desk.dockPermWebBtn.hidden) exit(99);
+    if (desk.dockPermLabel.hidden || desk.dockPermGrantBtn.hidden) exit(99);
     assertDockNoOverlap(desk, allDockViews, 100);
     saveDockShot(desk, @"dock_review_noperm.png");
     desk.testScreenPermOverride = 1;

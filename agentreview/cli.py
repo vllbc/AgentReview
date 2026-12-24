@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import access, agents, artifacts, deliverable, t3, updater, work
+from . import access, agents, artifacts, deliverable, updater, work
 from . import install as installer
 
 PORT = int(os.getenv("AGENTREVIEW_PORT", "7823"))
@@ -181,9 +181,7 @@ def upload(
     s = res.json()
     return {
         "id": s["id"],
-        "url": BASE + "/#" + s["id"],
         "resume_url": "agentreview://resume/" + s["id"],
-        "browser_command": "agentreview browser "+s["id"],
         "version": s["version"],
         "pages": s["versions"][-1]["pages"],
         "changes": s["versions"][-1]["changes"],
@@ -191,7 +189,7 @@ def upload(
     }
 
 
-def resume_review(rid, *, viewer="auto"):
+def resume_review(rid):
     """Reopen an existing review natively and summon the floating dock (preserving history)."""
     rid = valid(rid)
     ensure_server()
@@ -219,127 +217,81 @@ def resume_review(rid, *, viewer="auto"):
                 ep = fb.get("editable_path") or ""
                 if ep and Path(ep).is_file():
                     target_ref = ep
-    url = BASE + "/#" + rid
     if not target_ref:
-        # No local file/URL available -> fall back cleanly to paired Web viewer.
-        pair_url = url + "&pair=" + access.issue_pairing(rid)
-        deliverable.open_deliverable(pair_url, kind="web", viewer="native")
-        return {
-            "id": rid,
-            "url": url,
-            "resume_url": "agentreview://resume/" + rid,
-            "version": s.get("version", 1),
-            "viewer_mode": "web",
-            "opened_with": "web",
-            "dock_summoned": False,
-        }
-    opened = deliverable.open_deliverable(
-        target_ref,
+        raise ValueError("找不到这条审阅对应的交付物文件或网页地址")
+    opened = deliverable.require_open(target_ref, kind=kind)
+    receiver_label = agents.target_display_label(tid) if tid else (s.get("agent") or "仅复制")
+    state = deliverable.set_active_review(
+        rid,
+        name=s.get("name") or Path(target_ref).name,
         kind=kind,
-        viewer=viewer,
-        web_fallback_url=url + "&pair=" + access.issue_pairing(rid),
+        version=int(s.get("version") or 1),
+        deliverable_path=target_ref if kind == "file" else None,
+        snapshot_path=deliv.get("snapshot_path") or None,
+        deliverable_url=target_ref if kind == "web" else None,
+        target=tid or "",
+        agent_label=receiver_label,
+        linked=bool(s.get("linked") or tid),
+        opened_with=opened["opened_with"],
     )
-    dock_summoned = False
-    if opened["viewer_mode"] == "native":
-        receiver_label = agents.target_display_label(tid) if tid else (s.get("agent") or "仅复制")
-        deliverable.set_active_review(
-            rid,
-            name=s.get("name") or Path(target_ref).name,
-            kind=kind,
-            version=int(s.get("version") or 1),
-            deliverable_path=target_ref if kind == "file" else None,
-            snapshot_path=deliv.get("snapshot_path") or None,
-            deliverable_url=target_ref if kind == "web" else None,
-            target=tid or "",
-            agent_label=receiver_label,
-            linked=bool(s.get("linked") or tid),
-            web_url=url,
-            opened_with=opened["opened_with"],
-        )
-        dock_summoned = True
     return {
         "id": rid,
-        "url": url,
         "resume_url": "agentreview://resume/" + rid,
         "version": int(s.get("version") or 1),
         "viewer_mode": opened["viewer_mode"],
         "opened_with": opened["opened_with"],
-        "dock_summoned": dock_summoned,
+        **_dock_status(state),
     }
 
 
-def _open_file_viewer(
-    result: dict,
-    file: Path,
-    viewer: str,
-    *,
-    target: str = "",
-    agent_label: str = "仅复制",
-    linked: bool = False,
-) -> tuple[dict, bool]:
-    opened = deliverable.open_deliverable(
-        str(file),
+def _dock_status(state):
+    if state["dock_summoned"]:
+        return {"dock_summoned": True}
+    return {"dock_summoned": False, "warning": "已打开交付物，但未能唤起悬浮条。请启动 AgentReview 后继续审阅。"}
+
+
+def _open_file_viewer(result: dict, file: Path, *, target="", agent_label="仅复制"):
+    opened = deliverable.open_deliverable(str(file), kind="file")
+    result.update(viewer_mode=opened["viewer_mode"], opened_with=opened["opened_with"])
+    if not opened["opened"]:
+        result.update(dock_summoned=False, warning="无法用系统应用打开交付物，请检查文件关联或安装对应应用。")
+        return result
+    state = deliverable.set_active_review(
+        result["id"],
+        name=file.name,
         kind="file",
-        viewer=viewer,
-        web_fallback_url=result["url"] + "&pair=" + access.issue_pairing(result["id"]),
+        version=result["version"],
+        deliverable_path=str(file),
+        target=target,
+        agent_label=agent_label,
+        linked=bool(target),
+        opened_with=opened["opened_with"],
     )
-    dock_summoned = opened["viewer_mode"] == "native"
-    if dock_summoned:
-        deliverable.set_active_review(
-            result["id"],
-            name=file.name,
-            kind="file",
-            version=result["version"],
-            deliverable_path=str(file),
-            target=target,
-            agent_label=agent_label,
-            linked=linked,
-            web_url=result["url"],
-            opened_with=opened["opened_with"],
-        )
-    return opened, dock_summoned
+    result.update(_dock_status(state))
+    return result
 
 
-def open_artifact(path, *, viewer="auto"):
-    """Register a local deliverable and open it natively on macOS (Web viewer fallback)."""
+def open_artifact(path):
+    """Register a local deliverable and open it natively with the system app."""
     file = Path(path).resolve(strict=True)
-    prefer_native = viewer == "native" or (viewer == "auto" and sys.platform == "darwin")
-    result = upload(file, allow_native_fallback=prefer_native)
-    opened, dock_summoned = _open_file_viewer(result, file, viewer)
-    return {
-        **result,
-        "viewer_mode": opened["viewer_mode"],
-        "opened_with": opened["opened_with"],
-        "dock_summoned": dock_summoned,
-    }
+    return _open_file_viewer(upload(file, allow_native_fallback=True), file)
 
 
-def present(path, open_browser=True, *, viewer="auto", use_default=False):
+def present(path, *, use_default=False):
     """Bind deliverable to the calling conversation (or saved default if unidentifiable)."""
     file = Path(path).resolve(strict=True)
-    prefer_native = viewer == "native" or (viewer == "auto" and sys.platform == "darwin")
     tid = agents.resolve_caller(use_configured=use_default)
     if not tid:
-        result = upload(file, allow_native_fallback=prefer_native)
-        opened, dock_summoned = (
-            _open_file_viewer(result, file, viewer)
-            if open_browser
-            else ({"viewer_mode": "web", "opened_with": "web", "opened": False}, False)
+        result = open_artifact(file)
+        result["linked"] = False
+        result["next"] = (
+            "Deliverable opened natively with the AgentReview floating dock. Wait with review_get_feedback(id, wait_seconds=45)."
+            if result["dock_summoned"]
+            else "Report the warning and resume this review by id before waiting for feedback."
         )
-        return {
-            **result,
-            "linked": False,
-            "viewer_mode": opened["viewer_mode"],
-            "opened_with": opened["opened_with"],
-            "dock_summoned": dock_summoned,
-            "next": (
-                "Deliverable opened natively with the AgentReview floating dock. Wait with review_get_feedback(id, wait_seconds=45) or open browser_command for Web fallback."
-                if dock_summoned
-                else "Open this review locally with browser_command, then use review_get_feedback with wait_seconds=45. Resume by id after timeout."
-            ),
-        }
+        return result
     agents.check(tid)
-    result = upload(file, managed=False, allow_native_fallback=prefer_native)
+    result = upload(file, managed=False, allow_native_fallback=True)
     agents.bind(result["id"], file, tid)
     result["agent"] = agents.label(tid)
     receiver_label = agents.target_display_label(tid)
@@ -347,29 +299,7 @@ def present(path, open_browser=True, *, viewer="auto", use_default=False):
     if not agents.is_cli(tid):
         result["thread_id"] = tid
     result["linked"] = True
-    opened = {"viewer_mode": "web", "opened_with": "web", "opened": False}
-    dock_summoned = False
-    if open_browser:
-        if prefer_native:
-            opened, dock_summoned = _open_file_viewer(
-                result,
-                file,
-                viewer,
-                target=tid,
-                agent_label=receiver_label or result["agent"],
-                linked=True,
-            )
-        if not dock_summoned and not agents.is_cli(tid):
-            try:
-                t3.command(
-                    "browser", "open", result["url"] + "&pair=" + access.issue_pairing(result["id"])
-                )
-            except (OSError, subprocess.SubprocessError):
-                result["warning"] = "请在本机运行 " + result["browser_command"]
-    result["viewer_mode"] = opened["viewer_mode"]
-    result["opened_with"] = opened["opened_with"]
-    result["dock_summoned"] = dock_summoned
-    return result
+    return _open_file_viewer(result, file, target=tid, agent_label=receiver_label or result["agent"])
 
 
 def feedback(rid, wait=0, include_accepted=False, *, batch=None):
@@ -424,24 +354,22 @@ def feedback(rid, wait=0, include_accepted=False, *, batch=None):
 def launch_web(
     url, local=False, *, project=None, diagnostics=False, viewer="auto", use_default=False
 ):
-    """Open a live web review: default browser + floating dock on macOS, or Playwright Web viewer."""
+    """Open a live web review: system browser + floating dock, or experimental Playwright Web viewer."""
     import tempfile
 
     from . import live
 
     base_origin = live.origin(url)
     ensure_server()
-    prefer_native = viewer == "native" or (viewer == "auto" and sys.platform == "darwin")
-    if prefer_native and not diagnostics:
+    if viewer in ("auto", "native") and not diagnostics:
         tid = agents.resolve_caller(local=local, use_configured=use_default)
         if tid:
             agents.check(tid)
+        opened = deliverable.require_open(url, kind="web")
         rid = live.create_native_web(url, tid, project=project)
-        opened = deliverable.open_deliverable(url, kind="web", viewer="native")
         name = base_origin.split("://", 1)[-1]
-        review_url = BASE + "/#" + rid
         receiver_label = agents.target_display_label(tid) if tid else "仅复制"
-        deliverable.set_active_review(
+        state = deliverable.set_active_review(
             rid,
             name=name,
             kind="web",
@@ -450,7 +378,6 @@ def launch_web(
             target=tid or "",
             agent_label=receiver_label,
             linked=bool(tid),
-            web_url=review_url,
             opened_with=opened["opened_with"],
             project=str(project) if project else None,
         )
@@ -458,14 +385,12 @@ def launch_web(
             "id": rid,
             "url": url,
             "resume_url": "agentreview://resume/" + rid,
-            "review_url": review_url,
-            "browser_command": "agentreview browser " + rid,
             "linked": bool(tid),
             "agent": agents.label(tid),
             "receiver_label": receiver_label,
             "viewer_mode": "native",
             "opened_with": opened["opened_with"],
-            "dock_summoned": True,
+            **_dock_status(state),
         }
     with tempfile.TemporaryFile() as out:
         worker = subprocess.Popen(
@@ -516,14 +441,14 @@ def mcp_server():
         return listen(name, wait_seconds, receiver)
 
     @m.tool()
-    def review_present(path: str, viewer: str = "auto") -> dict[str, Any]:
-        """Open local slides, documents, HTML or images. Defaults to native app + floating dock on macOS (pass viewer='web' for Web fallback). If linked=false, wait with review_get_feedback(id, wait_seconds=45)."""
-        return present(path, viewer=viewer)
+    def review_present(path: str) -> dict[str, Any]:
+        """Open local slides, documents, HTML or images in their native app and summon the floating dock. If linked=false, wait with review_get_feedback(id, wait_seconds=45)."""
+        return present(path)
 
     @m.tool()
-    def review_open(path: str, viewer: str = "auto") -> dict[str, Any]:
-        """Open a trusted local artifact with an absolute path (native app + floating dock on macOS by default; viewer='web' for Web fallback)."""
-        return open_artifact(path, viewer=viewer)
+    def review_open(path: str) -> dict[str, Any]:
+        """Open a trusted local artifact with an absolute path in its native app and summon the floating dock."""
+        return open_artifact(path)
 
     @m.tool()
     def review_get_feedback(
@@ -548,11 +473,11 @@ def mcp_server():
         id: str, version: int, path: str, batch: str | None = None, ticket: str | None = None, overwrite: bool = False
     ) -> dict[str, Any]:
         """Only set overwrite with explicit user approval. Submit a new file for human review. Pass the batch from review_get_feedback when present and current base version."""
-        return upload(path, id, version, batch, ticket=ticket, overwrite=overwrite, allow_native_fallback=(sys.platform == "darwin"))
+        return upload(path, id, version, batch, ticket=ticket, overwrite=overwrite, allow_native_fallback=True)
 
     @m.tool()
     def review_web_open(url: str, project: str | None = None, viewer: str = "auto") -> dict[str, Any]:
-        """Open an authorized HTTP(S) URL for review (system browser + floating dock on macOS by default; pass viewer='web' for Playwright DOM overlay)."""
+        """Open an authorized HTTP(S) URL for review (system browser + floating dock by default; pass viewer='web' for Playwright DOM overlay)."""
         return launch_web(url, project=project, viewer=viewer)
 
     @m.tool()
@@ -647,12 +572,6 @@ def main():
     for arg in ("id", "batch", "comment_id", "state"):
         progress.add_argument(arg)
     progress.add_argument("--message", default="")
-    browser = cmd.add_parser("browser", help="Open a paired local review window")
-    view=browser.add_mutually_exclusive_group()
-    view.add_argument("id", nargs="?",help="Limit access to this one review")
-    view.add_argument("--list",dest="list_tabs",action="store_true",help="Show active browser windows")
-    view.add_argument("--revoke",metavar="CHANNEL",help="Disconnect a window by the ID shown by --list")
-    view.add_argument("--revoke-all",action="store_true",help="Disconnect all open browser windows")
     listener = cmd.add_parser(
         "listen", help="Receive the next annotation in this conversation"
     )
@@ -746,14 +665,11 @@ def main():
     uninst.add_argument("--dry-run", action="store_true")
     pres = cmd.add_parser("present")
     pres.add_argument("path")
-    pres.add_argument("--viewer", choices=["auto", "native", "web"], default="auto")
     pres.add_argument("--use-default", action="store_true", help="Use saved agent.json receiver instead of the calling thread")
     opn = cmd.add_parser("open")
     opn.add_argument("path")
-    opn.add_argument("--viewer", choices=["auto", "native", "web"], default="auto")
     rsm = cmd.add_parser("resume", help="Reopen an existing review natively with the floating dock")
     rsm.add_argument("id")
-    rsm.add_argument("--viewer", choices=["auto", "native", "web"], default="auto")
     f = cmd.add_parser("feedback")
     f.add_argument("id")
     f.add_argument("--batch", help="Confirm receipt only if this submitted batch is still current")
@@ -796,35 +712,6 @@ def main():
                     )
                 )
             )
-            return
-        if a.cmd == "browser":
-            import webbrowser
-
-            ensure_server()
-            if a.list_tabs or a.revoke is not None or a.revoke_all:
-                operation="browser_sessions" if a.list_tabs else "revoke_browser"
-                payload={"client":operation,"id":valid(a.revoke) if a.revoke is not None else None,"all":a.revoke_all}
-                with access.client(PORT) as native:
-                    result=native.post("/api/client/rpc",json=payload).raise_for_status().json()
-                if result.get("error"):
-                    raise ValueError(result["error"])
-                print(json.dumps(result,ensure_ascii=False,indent=2))
-                return
-            if a.id:
-                with access.client(PORT) as native:
-                    response=native.get(API+"/"+valid(a.id))
-                    if response.status_code==404:
-                        raise ValueError("未找到审阅，请确认 ID 或查看历史")
-                    response.raise_for_status()
-            url = (
-                BASE
-                + "/#"
-                + (valid(a.id) + "&" if a.id else "")
-                + "pair="
-                + access.issue_pairing(a.id)
-            )
-            if not webbrowser.open(url):
-                print(url)
             return
         if a.cmd == "listen":
             from .inbox import listen
@@ -963,9 +850,7 @@ def main():
             from .live import complete, run
 
             if a.cmd == "web":
-                use_native_web = (
-                    a.viewer == "native" or (a.viewer == "auto" and sys.platform == "darwin")
-                ) and not a.diagnostics
+                use_native_web = a.viewer in ("auto", "native") and not a.diagnostics
                 if use_native_web:
                     print(
                         json.dumps(
@@ -991,28 +876,18 @@ def main():
                 return run(a.url, a.local,project=a.project,diagnostics=a.diagnostics)
             print(json.dumps(complete(valid(a.id), a.batch,ticket=a.ticket)))
             return
-        if a.cmd in ("open", "present"):
-            suf = Path(a.path).suffix.lower()
-            need_web_reader = a.viewer == "web" or sys.platform != "darwin"
-            if need_web_reader:
-                from . import native_pdf
-                if (suf in (".pdf", ".pptx", ".docx", ".doc") and not installer.extras_status()["docs"]
-                        and not native_pdf.helper()):
-                    _maybe_prompt_install_extra("docs")
-                elif suf in (".html", ".htm") and not installer.extras_status()["web"]:
-                    _maybe_prompt_install_extra("web")
         result = (
             installer.status(PORT)
             if a.cmd == "status"
             else installer.install(target=a.target, dry_run=a.dry_run)
             if a.cmd == "install"
-            else present(a.path, viewer=a.viewer, use_default=a.use_default)
+            else present(a.path, use_default=a.use_default)
             if a.cmd == "present"
             else feedback(a.id, a.wait, include_accepted=a.include_accepted, batch=a.batch)
             if a.cmd == "feedback"
-            else open_artifact(a.path, viewer=a.viewer)
+            else open_artifact(a.path)
             if a.cmd == "open"
-            else resume_review(a.id, viewer=a.viewer)
+            else resume_review(a.id)
             if a.cmd == "resume"
             else upload(
                 a.path,
@@ -1020,7 +895,7 @@ def main():
                 a.version,
                 a.batch,
                 ticket=a.ticket,
-                allow_native_fallback=(sys.platform == "darwin"),
+                allow_native_fallback=True,
                 overwrite=a.overwrite,
             )
         )

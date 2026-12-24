@@ -163,9 +163,6 @@ def test_rejected_note_never_contains_storage_paths(capture,tmp_path):
     feedback=server.feedback(result["id"])
     assert str(tmp_path) not in feedback["comments"][0]["text"]
     assert feedback["previous_comparison"]["diff_path"]==original["diff_path"]
-    from agentreview import privacy
-    assert str(tmp_path) not in str(privacy.browser_view(feedback))
-    assert str(tmp_path) not in str(privacy.browser_view(server.review(result["id"])))
     server.delete_review(capture)
     assert "previous_comparison" not in server.feedback(result["id"])
 

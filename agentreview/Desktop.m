@@ -1272,7 +1272,6 @@ static NSImage *statusIcon(void) {
 @property(strong) DockPillButton *dockExitReviewBtn;
 @property(strong) NSTextField *dockPermLabel;
 @property(strong) DockPillButton *dockPermGrantBtn;
-@property(strong) DockPillButton *dockPermWebBtn;
 @property(strong) NSDictionary *activeReview;
 @property NSUInteger reviewGeneration;
 @property(copy) NSString *lastSeenReviewId;
@@ -2251,14 +2250,6 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
     self.dockPermGrantBtn.symbolName = @"lock.open.fill";
     self.dockPermGrantBtn.hidden = YES;
 
-    self.dockPermWebBtn = makeDockButton(
-        L(@"改用免权限网页预览", @"Web Preview"), self, @selector(switchReviewToWebPreview:),
-        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.28],
-        [NSColor colorWithRed:0.231 green:0.510 blue:0.965 alpha:0.44],
-        [NSColor colorWithRed:0.859 green:0.918 blue:0.996 alpha:1.0]);
-    self.dockPermWebBtn.symbolName = @"globe";
-    self.dockPermWebBtn.hidden = YES;
-
     [pill addSubview:self.dockPickBtn];
     [pill addSubview:self.dockRecBtn];
     [pill addSubview:self.dockQueueBtn];
@@ -2271,7 +2262,6 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
     [pill addSubview:self.dockExitReviewBtn];
     [pill addSubview:self.dockPermLabel];
     [pill addSubview:self.dockPermGrantBtn];
-    [pill addSubview:self.dockPermWebBtn];
     [self layoutFloatingDock];
 }
 
@@ -2494,23 +2484,6 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
 
 - (void)openScreenSettingsFromDock:(id)sender {
     [self openScreenSettings:sender];
-}
-
-- (void)switchReviewToWebPreview:(id)sender {
-    NSString *rid = [self currentReviewId];
-    if (!rid.length)
-        return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSDictionary *reply = [self bridge:@{@"client" : @"open_review_web", @"id" : rid}];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (!reply || reply[@"error"]) {
-            alert(L(@"无法打开网页预览", @"Could not open Web preview"),
-                  reply[@"error"] ?: L(@"请确认本地服务正在运行。", @"Check that the local service is running."));
-            return;
-        }
-        [self flashDockToast:L(@"✓ 已打开网页预览", @"✓ Opened Web preview")];
-      });
-    });
 }
 
 - (void)layoutFloatingDock {
@@ -2744,13 +2717,10 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
             NSString *permText = L(@"未开启录屏权限", @"Screen access off");
             self.dockPermLabel.stringValue = permText;
             NSString *grantText = L(@"开启权限", @"Grant");
-            NSString *webText = L(@"改用免权限网页预览", @"Web Preview");
             self.dockPermGrantBtn.pillTitle = grantText;
-            self.dockPermWebBtn.pillTitle = webText;
             CGFloat lblW = ceil([permText sizeWithAttributes:@{NSFontAttributeName : smallFont}].width) + 10.0;
             CGFloat grantW = [self.dockPermGrantBtn fittingWidth];
-            CGFloat webW = [self.dockPermWebBtn fittingWidth];
-            permNeedW = 12.0 + lblW + 10.0 + grantW + 6.0 + webW + 10.0;
+            permNeedW = 12.0 + lblW + 10.0 + grantW + 10.0;
         }
     }
 
@@ -2818,15 +2788,8 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
 
     if (showPermRow) {
         CGFloat py = actionH;
-        CGFloat webW = [self.dockPermWebBtn fittingWidth];
         CGFloat grantW = [self.dockPermGrantBtn fittingWidth];
         CGFloat px = finalW - 10.0;
-        px -= webW;
-        self.dockPermWebBtn.hidden = NO;
-        self.dockPermWebBtn.frame = NSMakeRect(px, py + 3, webW, 22);
-        [self.dockPermWebBtn setNeedsDisplay:YES];
-        px -= 6.0;
-
         px -= grantW;
         self.dockPermGrantBtn.hidden = NO;
         self.dockPermGrantBtn.frame = NSMakeRect(px, py + 3, grantW, 22);
@@ -2838,7 +2801,6 @@ static NSArray<NSString *> *arRestartArguments(NSString *bundle, NSDictionary *e
     } else {
         self.dockPermLabel.hidden = YES;
         self.dockPermGrantBtn.hidden = YES;
-        self.dockPermWebBtn.hidden = YES;
     }
 
     NSRect frame = self.dockPanel.frame;
@@ -6236,8 +6198,6 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         NSDictionary *reply = arLocalRPC(reqData, timeoutSec, &sent);
         if (reply)
             return reply;
-        if ([op isEqual:@"browser_sessions"] || [op isEqual:@"revoke_browser"])
-            return @{@"error":L(@"未能连接到本机服务，请重启应用后再试。",@"Service unavailable. Restart the app and try again.")};
         // Only a recorded request ID can safely recover a lost send response.
         if (sent && !info[@"request_id"])
             return @{@"error":@"连接中断，操作可能已完成。请刷新历史记录后确认。"};
