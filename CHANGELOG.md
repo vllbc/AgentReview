@@ -2,7 +2,7 @@
 
 All notable changes to AgentReview are documented in this file.
 
-## [0.8.0] — Unreleased
+## [0.8.0] - 2026-12-24
 
 - Add a relocatable Universal2 standalone runtime and PDFKit fallback for PDF review.
 - Keep optional extensions outside the signed app, retain installed extras, restart only the matching local service, and roll back on timeout.

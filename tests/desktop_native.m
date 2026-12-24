@@ -516,16 +516,31 @@ static void testLiveCaptureAndQuickPopover(Desk *desk, NSImage *img) {
 static Desk *gTestDesk = nil;
 
 static void respond(NSInteger response) {
+    // A send while Vision is still scanning is intentionally rejected. Wait for
+    // the real result even on a cold CI machine. Cancellation must work at once.
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 12;
     NSTimer *timer = [NSTimer
         timerWithTimeInterval:0.2
-                      repeats:NO
+                      repeats:YES
                         block:^(NSTimer *t) {
+                          Desk *d = gTestDesk;
+                          if (response == NSAlertFirstButtonReturn) {
+                              if (d.scanningSecrets || d.binding) {
+                                  if (NSProcessInfo.processInfo.systemUptime < deadline) return;
+                                  NSLog(@"Compose still waiting for scan (%d) or binding (%d)", d.scanningSecrets, d.binding);
+                                  exit(171);
+                              }
+                              if (!d.secretBanner.hidden || d.pendingSecretRects.count) {
+                                  NSLog(@"Unexpected warning on synthetic image: %@", d.secretLabel.stringValue);
+                                  exit(172);
+                              }
+                          }
+                          [t invalidate];
                           NSTextField *field = (NSTextField *)NSApp.modalWindow.initialFirstResponder;
                           if (![field isKindOfClass:NSTextField.class])
                               exit(11);
                           [NSApp.modalWindow makeFirstResponder:nil];
                           field.stringValue = @"shorten the title";
-                          Desk *d = gTestDesk;
                           if (d.activeCanvas) {
                               if ([d.activeCanvas mouseDownCanMoveWindow])
                                   exit(16);

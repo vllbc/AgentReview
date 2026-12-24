@@ -94,8 +94,7 @@ fi
                     time.sleep(0.05)
             else:
                 raise RuntimeError("No test server")
-            # macOS hosted runners can spend extra time tearing down AppKit and
-            # the local service after the native assertions have passed.
+            # Include the native harness's bounded wait for the on-device scan.
             subprocess.run([native], env=env, check=True, timeout=45)
             messages = (folder / "messages").read_text().splitlines()
             assert len(messages) == 2
