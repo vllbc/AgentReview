@@ -6,14 +6,13 @@ import io
 import shutil
 import subprocess
 import tempfile
-import threading
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 from . import structure
 
-PDF_LOCK = threading.Lock()
+PDF_LOCK = structure.PDF_LOCK
 SIDE = 1800
 MAX_LONG_HEIGHT = 16000
 MAX_PIXELS = 60_000_000
@@ -180,7 +179,7 @@ def render_document(
     docx_blocks: list[dict] | None = None
 
     if ext == ".pptx":
-        pptx_structs = structure.extract_pptx(data)
+        pptx_structs = structure.extract_pptx(data) or structure.extract_pptx_stdlib(data)
         data = _office_to_pdf(data, ext)
         ext = ".pdf"
     elif ext in (".docx", ".doc"):
@@ -194,10 +193,16 @@ def render_document(
     if ext == ".pdf":
         try:
             import pypdfium2 as pdfium
-        except ImportError as exc:
-            raise ValueError(
-                "渲染 PDF / Office 文档需要安装可选扩展，请运行 agentreview install-extras docs"
-            ) from exc
+        except ImportError:
+            from . import native_pdf
+
+            images, pages = native_pdf.read(data, raster=True)
+            for num, lines in pages.items():
+                if pptx_structs and pptx_structs.get(num):
+                    pages[num] = pptx_structs[num]
+                elif docx_blocks:
+                    structure.map_word_sources(lines, docx_blocks)
+            return images, pages
         images: list[Image.Image] = []
         structs: dict[int, list[dict]] = {}
         with PDF_LOCK:

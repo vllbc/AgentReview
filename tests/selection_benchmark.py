@@ -212,6 +212,32 @@ def stress_pages(folder, manifest, scale):
             page.record(f"noise {i},{j}", None, [98 + 110 * i, 80 + 70 * j])
     page.save(folder, "texture", manifest)
 
+    # A grainy scan with a sidebar, overlaid caption and controls. A shortcut
+    # that discards an entire textured image would lose these real targets.
+    page = Page(scale, (1160, 760), "#eef2f7")
+    rng = random.Random(319)
+    noise = Image.frombytes(
+        "L", (640 * scale, 760 * scale), rng.randbytes(640 * 760 * scale * scale)
+    )
+    page.image.paste(noise.convert("RGB"), (0, 0))
+    for row in range(5):
+        y = 30 + row * 144
+        page.rect([674, y, 450, 123], fill="#ffffff", outline="#c6d2e0", radius=14)
+        page.text(695, y + 16, f"Quarterly report {row + 1}", size=20, label=f"title {row}")
+        page.text(695, y + 55, "校对图表与标题", size=16, cjk=True, label=f"note {row}")
+        control = [945, y + 60, 148, 42]
+        page.rect(control, fill="#134eab", radius=10)
+        page.text(979, y + 73, "Approve", size=16, color="white", label=f"button text {row}")
+        page.record(f"button {row}", control, parent=True)
+        page.record(f"card {row}", [674, y, 450, 123], [740, y + 65], parent=True)
+        for x in range(60, 575, 85):
+            page.record(f"grain {x}.{row}", None, [x, y + 22])
+    caption = [96, 645, 442, 66]
+    page.rect(caption, fill="#132c4a", radius=10)
+    page.text(122, 667, "Archived original, zoom 150%", size=20, color="white", label="overlay caption")
+    page.record("caption background", caption, [145, 656], parent=True)
+    page.save(folder, "mixed", manifest)
+
 
 def fixtures(folder, documents=False):
     manifest = {}
@@ -413,6 +439,28 @@ def summarize(manifest, measurements):
     return results
 
 
+def totals(results):
+    return {
+        metric: [sum(row[metric][i] for row in results.values()) for i in (0, 1)]
+        for metric in ("primary", "containers", "false_positives")
+    }
+
+
+def check_quality(results):
+    # Allow OS and font variation while catching a broken class of scenes.
+    for name, row in [*results.items(), ("overall", totals(results))]:
+        for metric in ("primary", "containers", "false_positives"):
+            hits, count = row[metric]
+            if count < 5 and name != "overall":
+                continue
+            if metric == "false_positives":
+                failed = hits > (0.01 * count if name == "overall" else max(1, 0.05 * count))
+            else:
+                failed = hits < (0.98 if name == "overall" else 0.90) * count
+            if failed or (name == "overall" and count == 0):
+                raise SystemExit(f"Detection regression: {name} {metric} {hits}/{count}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -421,6 +469,7 @@ def main():
         help="Include PDFs, LibreOffice exports and offline Chrome pages",
     )
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--check", action="store_true", help="Fail if recall or false selections regress")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source", type=Path, default=ROOT)
     parser.add_argument("--artifacts", type=Path)
@@ -444,12 +493,17 @@ def main():
                         "runs": args.runs,
                         "macOS": platform.mac_ver()[0],
                         "cpu": platform.machine(),
+                        "totals": totals(results),
                         "results": results,
                     },
                     indent=2,
                 )
                 + "\n"
             )
+
+        print("Totals", totals(results))
+        if args.check:
+            check_quality(results)
 
 
 if __name__ == "__main__":

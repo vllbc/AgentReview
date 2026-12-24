@@ -7,8 +7,16 @@
 @property NSUInteger selectionModes;
 @property(atomic,copy) NSArray *disconnected;
 @property(copy) NSString *receiverToast;
+@property BOOL testingStandalone;
+@property(copy) NSString *reopenedID;
+@property(strong) NSNumber *reopenedVersion;
 @end
 @implementation DemoClient
+- (void)openReviewFile:(NSString *)rid version:(NSNumber *)version {
+    self.reopenedID=rid;
+    self.reopenedVersion=version;
+}
+- (BOOL)isStandalone { return self.testingStandalone; }
 - (BOOL)ensureScreenPermission {
     return YES;
 }
@@ -226,6 +234,72 @@ static void snapshot(NSView *v, NSString *name) {
         writeToFile:[NSString stringWithFormat:@"%s/%@.png", getenv("AR_TEST_SHOTS"), name]
          atomically:YES];
 }
+static NSView *identified(NSView *root, NSString *identifier) {
+    if ([root.identifier isEqual:identifier]) return root;
+    for (NSView *child in root.subviews) {
+        NSView *found=identified(child,identifier);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void testPermissionReturn(DemoClient *desk) {
+    desk.testScreenPermOverride=-1;
+    desk.testingStandalone=YES;
+    [desk general:nil];
+    if (identified(desk.detail,@"setupSigning") || !identified(desk.detail,@"standaloneSigning")) exit(107);
+    if (![desk preparePermission]) exit(108);
+    [desk setValue:@"ScreenCapture" forKey:@"pendingPermission"];
+    [desk applicationDidBecomeActive:[NSNotification notificationWithName:NSApplicationDidBecomeActiveNotification object:NSApp]];
+    if (!identified(desk.detail,@"permissionRecovery") || !identified(desk.detail,@"permissionRestart") ||
+        !identified(desk.detail,@"permissionClipboard")) exit(109);
+    snapshot(desk.client.contentView,@"permission_recovery");
+    desk.testScreenPermOverride=1;
+    [(NSButton *)identified(desk.detail,@"permissionRecheck") performClick:nil];
+    if (!desk.lastScreenGrant || identified(desk.detail,@"permissionRecovery") ||
+        [desk valueForKey:@"pendingPermission"]) exit(110);
+    desk.testScreenPermOverride=0;
+    desk.testingStandalone=NO;
+    [desk general:nil];
+    if (!identified(desk.detail,@"setupSigning")) exit(111);
+    NSLog(@"Permission retry, grant and bundled signing state OK");
+}
+
+static void testDeliveryRecovery(DemoClient *desk) {
+    NSArray *original=desk.historyItems;
+    NSMutableDictionary *row=[original.firstObject mutableCopy];
+    [row removeObjectsForKeys:@[@"lease",@"tracked",@"activity"]];
+    row[@"revision"]=@"original";
+    row[@"receiver_label"]=@"Codex · 543210";
+    row[@"entries"]=@[@{@"type":@"comment",@"text":@"把按钮改成浅蓝色并缩小间距"}];
+    desk.selectedHistoryIndex=0;
+    for (NSString *status in @[@"uncertain",@"blocked",@"received"]) {
+        row[@"delivery"]=status;
+        row[@"delivery_error"]=[status isEqual:@"received"] ? @"" : @"原接收会话已断开，请检查连接";
+        desk.historyItems=@[[row copy]];
+        [desk drawHistory];
+        NSButton *retry=(id)identified(desk.detail, @"retryOriginal");
+        if ([status isEqual:@"received"]) {
+            if (retry || !identified(desk.detail, @"receiptConfirmed")) exit(114);
+        } else if (!retry.enabled || retry.tag!=0) exit(113);
+        snapshot(desk.client.contentView,[@"delivery_" stringByAppendingString:status]);
+    }
+    row[@"kind"]=@"document";
+    row[@"version"]=@4;
+    row[@"delivery"]=@"blocked";
+    row[@"attachment_missing"]=@YES;
+    desk.historyItems=@[[row copy]];
+    [desk drawHistory];
+    NSButton *openFile=(id)identified(desk.detail,@"openMissingSource");
+    if (identified(desk.detail,@"retryOriginal") || !openFile) exit(184);
+    [openFile performClick:nil];
+    if (![desk.reopenedID isEqual:row[@"id"]] || ![desk.reopenedVersion isEqual:@4]) exit(185);
+    snapshot(desk.client.contentView,@"delivery_missing");
+    desk.historyItems=original;
+    desk.selectedHistoryIndex=-1;
+    [desk drawHistory];
+}
+
 static NSPopUpButton *browserChoices(NSView *root) {
     if ([root.identifier isEqual:@"pairedBrowsers"]) return (NSPopUpButton *)root;
     for (NSView *child in root.subviews) {
@@ -259,7 +333,8 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{ARLanguageKey:getenv("AR_TEST_EN") ? @"en" : @"zh"}
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{ARLanguageKey:getenv("AR_TEST_EN") ? @"en" : @"zh",
+            ARHotkeyAnnotateKey:@{@"keyCode":@(kVK_ANSI_B),@"mods":@(controlKey|shiftKey)}}
                                                       forName:NSArgumentDomain];
         if (getenv("AR_TEST_DARK"))
             NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -284,7 +359,15 @@ int main(void) {
             for (NSView *view in desk.detail.subviews)
                 if ([view.identifier isEqual:@"gettingStarted"]) foundWelcome=YES;
             if (!foundWelcome) exit(82);
+            NSTextField *steps=(NSTextField *)identified(desk.detail,@"firstRunSteps");
+            if (![steps.stringValue containsString:@"⌃⇧B"] || ![steps.stringValue containsString:@"⌘↩"] ||
+                ![steps.stringValue containsString:L(@"发送",@"send")]) exit(181);
             snapshot(desk.client.contentView,@"welcome");
+            setenv("AR_MANUAL_ONLY","1",1);
+            [desk layoutDetailForSessions];
+            steps=(NSTextField *)identified(desk.detail,@"firstRunSteps");
+            if (![steps.stringValue containsString:L(@"复制",@"copy")] || !desk.connect.hidden) exit(182);
+            unsetenv("AR_MANUAL_ONLY");
             desk.firstRunHint=NO;
             [desk layoutDetailForSessions];
             ARRow *r = desk.conversations.documentView.subviews[2];
@@ -304,6 +387,7 @@ int main(void) {
               if (![desk.target isEqual:@"test"])
                   exit(45);
               [desk general:nil];
+              testPermissionReturn(desk);
               snapshot(desk.client.contentView, @"general");
               if (getenv("AR_TEST_SHOTS")) {
                   for (NSView *sub in desk.detail.subviews) {
@@ -333,6 +417,7 @@ int main(void) {
                                if (desk.historyItems.count != 2)
                                    exit(53);
                                snapshot(desk.client.contentView, @"history");
+                               testDeliveryRecovery(desk);
                                if (getenv("AR_TEST_SHOTS")) {
                                    desk.selectedHistoryIndex = 0;
                                    [desk drawHistory];
@@ -466,12 +551,14 @@ int main(void) {
                                    if (![desk.verifyCompareView accessibilityPerformIncrement] || desk.verifyCompareView.splitPos<=0.5) exit(74);
                                    if (![desk.verifyCompareView accessibilityPerformDecrement]) exit(75);
                                    NSArray *batchRows=@[
-                                       @{@"comment_id":@"a",@"note":@"放大实验对比图，保留图例和单位。",@"page":@3},
-                                       @{@"comment_id":@"b",@"note":@"这一段先保留，等第二轮实验完成再复核。",@"page":@6},
+                                       @{@"comment_id":@"a",@"note":@"放大实验对比图，保留图例和单位。",@"page":@3,@"auto_report":@{@"page":@3,@"after_page":@4}},
+                                       @{@"comment_id":@"b",@"note":@"这一段先保留，等第二轮实验完成再复核。",@"page":@6,@"needs_review":@YES,@"auto_report":@{@"page":@6,@"after_page":@7}},
                                        @{@"comment_id":@"c",@"note":@"补充附录里的参数来源。",@"page":@8}];
                                    NSTimer *batchTimer=[NSTimer timerWithTimeInterval:.15 repeats:NO block:^(NSTimer *timer) {
                                        if (desk.batchChecks.count!=3 || !desk.batchApprove.enabled) exit(101);
-                                       [desk.batchAll performClick:nil];
+                                       if (desk.batchChecks[1].state!=NSControlStateValueOff || desk.batchAll.state!=NSControlStateValueMixed) exit(105);
+                                       desk.batchAll.state=NSControlStateValueOff;
+                                       [desk toggleBatchCheck:desk.batchAll];
                                        if (desk.batchApprove.enabled) exit(102);
                                        [desk.batchAll performClick:nil];
                                        [desk.batchChecks[1] performClick:nil];

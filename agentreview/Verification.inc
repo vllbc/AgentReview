@@ -16,7 +16,7 @@
     if (!rows.count || self.batchChecks) return;
     NSAlert *dialog=[NSAlert new];
     dialog.messageText=[NSString stringWithFormat:L(@"验收 %lu 条批注",@"Review %lu comments"),(unsigned long)rows.count];
-    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"默认全选。取消勾选可留待处理，点「查看」可单独核对。",@"All selected. Uncheck to defer or inspect a single item.")];
+    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"需要手动核对的条目默认不勾选。点「查看」逐条检查，再通过所选项。",@"Items that need a manual check start unchecked. Inspect them before approving.")];
     [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
     self.batchApprove=[dialog addButtonWithTitle:L(@"通过所选",@"Approve selected")];
     CGFloat width=490, height=MIN(330,rows.count*56);
@@ -39,14 +39,28 @@
         NSDictionary *row=rows[i];
         CGFloat y=(rows.count-1-i)*56;
         NSString *note=row[@"note"] ?: @"";
-        NSString *page=[row[@"page"] integerValue]>0 ? [NSString stringWithFormat:L(@"第 %@ 页 · ",@"Page %@ · "),row[@"page"]] : @"";
-        NSString *title=[NSString stringWithFormat:@"%ld. %@%@",(long)i+1,page,[note stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+        NSDictionary *proof=row[@"auto_report"];
+        BOOL check=[row[@"needs_review"] boolValue];
+        NSString *label=@"";
+        if ([row[@"recording"] boolValue]) label=L(@"录屏 · 请回放核对",@"Recording · Play to review");
+        else if ([proof[@"after_page"] integerValue]>0) {
+            NSString *mode=check ? L(@"候选页，请核对",@"Check suggested pages") :
+                ([proof[@"page_match"] isEqual:@"manual"] ? L(@"已选页码",@"Selected pages") : L(@"按内容匹配",@"Matched by content"));
+            label=[NSString stringWithFormat:L(@"第 %@ 页 → 第 %@ 页 · %@",@"Page %@ → %@ · %@"),
+                proof[@"page"],proof[@"after_page"],mode];
+        } else if (check) label=L(@"需手动核对",@"Check manually");
+        else if ([row[@"page"] integerValue]>0) label=[NSString stringWithFormat:L(@"第 %@ 页",@"Page %@"),row[@"page"]];
+        else label=L(@"屏幕选区",@"Screen selection");
+        NSString *title=[NSString stringWithFormat:@"%ld. %@",(long)i+1,[note stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
         NSButton *box=[NSButton checkboxWithTitle:title target:self action:@selector(toggleBatchCheck:)];
-        box.frame=NSMakeRect(0,y+5,381,46);
-        box.cell.wraps=YES;
+        box.frame=NSMakeRect(0,y+26,381,24);
         box.cell.lineBreakMode=NSLineBreakByTruncatingTail;
         box.toolTip=note;
-        box.state=[self.batchUnchecked containsObject:row[@"comment_id"]] ? NSControlStateValueOff : NSControlStateValueOn;
+        box.accessibilityLabel=[NSString stringWithFormat:@"%@ · %@",title,label];
+        BOOL off=self.batchUnchecked ? [self.batchUnchecked containsObject:row[@"comment_id"]] : check;
+        box.state=off ? NSControlStateValueOff : NSControlStateValueOn;
+        NSTextField *hint=caption(doc,label,NSMakeRect(21,y+6,358,18),11.5,NO);
+        hint.textColor=check ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
         [doc addSubview:box];
         [boxes addObject:box];
         NSButton *view=[NSButton buttonWithTitle:L(@"查看",@"Inspect") target:self action:@selector(inspectBatchRow:)];
@@ -136,21 +150,33 @@
     }
     if ([item[@"deliverable_kind"] isEqual:@"file"] || [item[@"manual_only"] boolValue]) {
         NSAlert *a=[NSAlert new];
-        a.messageText=L(@"请直接核对交付物",@"Review the delivery directly");
-        a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",item[@"note"] ?: @"",L(@"无法可靠匹配页面。可打开文件核对，确认后无需重新框选。",@"Page matching is uncertain. Open the file to check it, then approve without recapturing.")];
+        BOOL video=[item[@"recording"] boolValue], file=[item[@"deliverable_kind"] isEqual:@"file"];
+        BOOL canPlay=video && [item[@"video_path"] length];
+        a.messageText=video ? L(@"核对录屏中的操作",@"Check the recorded interaction") :
+            (file ? L(@"请直接核对交付物",@"Review the delivery directly") : L(@"请核对原批注",@"Check the original note"));
+        NSString *tip=video ? L(@"回放原录屏，在修订后重复操作，再确认结果。",@"Play the original recording and repeat the steps after the fix.") :
+            (file ? L(@"无法可靠匹配页面。打开最新文件核对后，可直接通过。",@"Page matching is uncertain. Open the latest file to check it before approving.") :
+             L(@"没有可用的屏幕选区，请在历史中核对原批注。",@"No capture region is available. Check the original note in History."));
+        a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",item[@"note"] ?: @"",tip];
         [a addButtonWithTitle:L(@"稍后",@"Later")];
-        [a addButtonWithTitle:L(@"打开文件",@"Open file")];
+        [a addButtonWithTitle:canPlay ? L(@"播放录屏",@"Play recording") : (file ? L(@"打开文件",@"Open file") : L(@"查看记录",@"History"))];
         [a addButtonWithTitle:L(@"已核对，通过",@"Approve")];
         NSModalResponse result=[a runModal];
         if (result==NSAlertSecondButtonReturn) {
-            if ([item[@"deliverable_kind"] isEqual:@"file"]) [self openReviewFile:item[@"id"] version:item[@"version"]];
-            else [self showHistory:nil];
+            if (canPlay) {
+                if (![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:item[@"video_path"]]]) [self showHistory:item[@"id"]];
+            } else if (file) [self openReviewFile:item[@"id"] version:item[@"version"]];
+            else [self showHistory:item[@"id"]];
         } else if (result==NSAlertThirdButtonReturn) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-                NSDictionary *reply=[self bridge:@{@"client":@"accept_verify",@"id":item[@"id"],@"comment_id":item[@"comment_id"],@"version":item[@"version"]}];
+                NSDictionary *reply=[self bridge:@{@"client":@"accept_verify",@"id":item[@"id"],@"comment_id":item[@"comment_id"],@"version":item[@"version"],@"revision":item[@"revision"] ?: @""}];
                 dispatch_async(dispatch_get_main_queue(),^{
                     if ([reply[@"ok"] boolValue]) {
-                        if (self.pendingVerifyInfo==item) self.pendingVerifyInfo=nil;
+                        if ([self.pendingVerifyInfo[@"id"] isEqual:item[@"id"]]) {
+                            self.pendingVerifyInfo=[reply[@"pending"] isKindOfClass:NSDictionary.class] ? reply[@"pending"] : nil;
+                            self.verifyUnavailable=NO;
+                        }
+                        if (self.showingHistory) [self showHistory:item[@"id"]];
                         [self flashDockToast:L(@"已验收",@"Approved")];
                     } else alert(L(@"验收未保存",@"Decision not saved"),reply[@"error"] ?: @"");
                     [self refreshActiveReview:nil];
@@ -575,13 +601,13 @@
     if (pages) sumText=[NSString stringWithFormat:L(@"第 %@ 页整页对照 · 排版变化时请核对页码", @"Page %@ · Check page numbering after reflow"),rep[@"page"]];
     if (pages && rep[@"after_page"]) {
         NSString *mode=[rep[@"page_match"] isEqual:@"manual"] ? L(@"手动选择",@"Selected") :
-            [rep[@"page_match"] isEqual:@"content"] ? L(@"内容推测",@"Suggested") : L(@"请核对页码",@"Check page");
+            [rep[@"page_match"] isEqual:@"content"] ? L(@"按内容匹配",@"Matched by content") : L(@"候选页，请核对",@"Check suggested pages");
         sumText=[NSString stringWithFormat:L(@"原第 %@ 页 → 新第 %@ 页 · %@",@"Page %@ → %@ · %@"),rep[@"page"],rep[@"after_page"],mode];
     }
     NSTextField *sLbl = [NSTextField labelWithString:sumText];
     sLbl.toolTip = sLbl.stringValue;
     sLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    sLbl.textColor = vTint;
+    sLbl.textColor = [rep[@"requires_page_check"] boolValue] ? NSColor.systemOrangeColor : vTint;
     sLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:sLbl];
 
@@ -664,8 +690,11 @@
             NSInteger total=[rep[i ? @"page_count" : @"before_count"] integerValue];
             if (total>1) {
                 NSPopUpButton *pick=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(x+width/2-90,stageH-27,180,26) pullsDown:NO];
-                for (NSInteger n=1;n<=total;n++)
-                    [pick addItemWithTitle:[NSString stringWithFormat:L(@"%@ · 第 %ld 页",@"%@ · Page %ld"),title.stringValue,(long)n]];
+                for (NSInteger n=1;n<=total;n++) {
+                    BOOL candidate=i && [rep[@"requires_page_check"] boolValue] && [rep[@"candidate_pages"] containsObject:@(n)];
+                    NSString *pageTitle=[NSString stringWithFormat:L(@"%@ · 第 %ld 页",@"%@ · Page %ld"),title.stringValue,(long)n];
+                    [pick addItemWithTitle:candidate ? [pageTitle stringByAppendingString:L(@"（候选）",@" (suggested)")] : pageTitle];
+                }
                 [pick selectItemAtIndex:[rep[i ? @"after_page" : @"page"] integerValue]-1];
                 pick.tag=i;
                 pick.target=self; pick.action=@selector(selectProofPage:);

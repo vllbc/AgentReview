@@ -11,7 +11,17 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
 
-from . import agents, artifacts, desktop, evidence, messages, privacy, server, work
+from . import (
+    agents,
+    artifacts,
+    desktop,
+    evidence,
+    messages,
+    privacy,
+    server,
+    structure,
+    work,
+)
 
 
 def _compute_ssim_fast(img_a: Image.Image, img_b: Image.Image, valid: Image.Image | None = None) -> float:
@@ -222,6 +232,8 @@ def _before_crop_for_review(con, rid: str, c: dict) -> tuple[str, bytes, dict]:
             return p, Path(p).read_bytes(), el
         if p and key=="raw_before_path":
             raise ValueError("验收底图已丢失，无法使用带标记的图片自动比较")
+    if "desktop_capture" in c:
+        raise ValueError("原批注截图已移除，请打开最新文件人工核对")
     raw = server.image(con, rid, c.get("version", 1), c.get("page", 1))
     out_dir = artifacts.folder(rid,"crops")
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -251,6 +263,7 @@ def _validate_snapshot(s, item, expected=None):
         raise ValueError("已转交的历史记录为只读，请查看新批次")
     if (
         not s.get("desktop")
+        and item not in s.get("recordings", [])
         and not isinstance(item.get("desktop_capture"), dict)
         and not (item.get("verification") or {}).get("auto_document_diff")
     ):
@@ -374,31 +387,70 @@ def _crop_page_box(raw_page: bytes, box: list[float]) -> bytes:
         return buf.getvalue()
 
 
-def _page_candidates(con, rid, version):
-    import re
-    import unicodedata
-    result = {}
-    for page, raw in con.execute("SELECT p,data FROM structures WHERE id=? AND v=?", (rid,version)):
-        parts = server.json.loads(raw)
-        text = "".join(str(e.get("text") or "") for e in parts if isinstance(e,dict))
-        text = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).casefold())[:16000]
-        result[page] = {hash(text[i:i+8]) for i in range(len(text)-7)}
+def _fragments(text):
+    """Only use four-character fragments where adjacent CJK glyphs justify it."""
+    value = structure._compact_chars(text)[:16000]
+    result = {hash(value[i:i+8]) for i in range(len(value)-7)}
+    for run in structure._CJK_RUN_RE.finditer(value):
+        result.update(hash(value[i:i+4]) for i in range(run.start(), run.end()-3))
     return result
 
 
-def _match_page(before, after, page, count):
-    # Only distinct anchors vote. A running header repeated on every page is not evidence.
-    source = before.get(page,set()).copy()
+def _label_key(text):
+    value = structure._compact_chars(text)
+    return ("label", value) if structure._distinct_phrase(value) and len(value) < 10 else None
+
+
+def _page_candidates(con, rid, version):
+    result = {}
+    for page, raw in con.execute("SELECT p,data FROM structures WHERE id=? AND v=?", (rid, version)):
+        pieces = server.json.loads(raw)
+        fragments = set()
+        for el in structure._text_elements(pieces):
+            fragments.update(_fragments(el["text"]))
+            if key := _label_key(el["text"]):
+                fragments.add(key)
+            if len(fragments) >= 16000:
+                break
+        result[page] = fragments
+    return result
+
+
+def _match_page(before, after, page, count, match, capture):
+    """Follow a specific paragraph after reflow, without letting a persistent footer vote."""
+    source = before.get(page, set()).copy()
     for p, tokens in before.items():
         if p != page:
             source.difference_update(tokens)
-    ranked = sorted(((len(source & tokens), p) for p,tokens in after.items() if 1<=p<=count),reverse=True)
+    # Only snippets that actually occurred on the original page may vote.
+    quotes = [el["text"] for el in match.get("matched_elements", ()) if isinstance(el, dict) and el.get("text")]
+    confident = match.get("match_kind") != "inferred" and not match.get("conflict")
+    focused = _fragments(capture.get("ocr_text") or "") & source
+    if len(focused) < 3:
+        for quote in quotes:
+            key = _label_key(quote)
+            if key and key in source:
+                choices = sorted(p for p, tokens in after.items() if key in tokens and 1 <= p <= count)
+                if len(choices) == 1 and confident:
+                    return choices[0], "content", choices
+                choices = sorted(choices, key=lambda p: abs(p-page))[:3] or [min(page, count)]
+                return choices[0], "candidate", choices
+            focused = _fragments(quote or "") & source
+            if len(focused) >= 3:
+                break
+    if len(focused) >= 3:
+        source = focused
+    ranked = sorted(((len(source & tokens), p) for p, tokens in after.items() if 1 <= p <= count),
+                    key=lambda pair: (-pair[0], abs(pair[1]-page), pair[1]))
+    choices = [p for score, p in ranked if score > 0][:3]
     if ranked:
-        score, chosen = ranked[0]
-        runner = ranked[1][0] if len(ranked)>1 else 0
-        if score >= 4 and score >= max(runner*2, len(source)*0.20):
-            return chosen, "content"
-    return min(page,count), "candidate"
+        score, best = ranked[0]
+        runner = ranked[1][0] if len(ranked) > 1 else 0
+        enough = score >= max(3, 2 * runner, len(source) * (0.40 if len(focused) >= 3 else 0.25))
+        if enough and confident and (len(focused) >= 3 or not quotes):
+            return best, "content", choices
+    target = choices[0] if choices else min(page, count)
+    return target, "candidate", choices or [target]
 
 
 def select_document_page(rid, cid, expected, page, before=None):
@@ -430,7 +482,6 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
     generated = False
     page_reports = {}
     indices = {}
-    matches = {}
     for c in s.get("comments") or []:
         if (only and c["id"] != only) or c.get("status") != "review" or c.get("follow_up"):
             continue
@@ -440,9 +491,7 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
             if capture.get("minimal") or capture.get("masks"):
                 continue
             match = capture.get("document_match") or {}
-            if not c.get("doc_box") and not (
-                match.get("match_kind") == "exact" and match.get("page") == c.get("page")
-            ):
+            if not c.get("doc_box") and match.get("page") != c.get("page"):
                 continue
         box = [0, 0, 1, 1] if whole_page else c.get("doc_box")
         if not (isinstance(box, list) and len(box) == 4):
@@ -460,17 +509,15 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
         orig_v = int(c.get("version") or 1)
         if p < 1 or not 1 <= orig_v < cur_v or orig_v > len(s["versions"]) or (not whole_page and p > cur_pages):
             continue
-        target, mode = p, "same"
+        target, mode, candidates = p, "same", []
         if whole_page:
             if chosen:
-                target, mode = chosen, "manual"
+                target, mode, candidates = chosen, "manual", [chosen]
             else:
-                if (orig_v,p) not in matches:
-                    for v in (orig_v,cur_v):
-                        if v not in indices:
-                            indices[v] = _page_candidates(con,rid,v)
-                    matches[orig_v,p] = _match_page(indices[orig_v],indices[cur_v],p,cur_pages)
-                target, mode = matches[orig_v,p]
+                for v in (orig_v, cur_v):
+                    if v not in indices:
+                        indices[v] = _page_candidates(con, rid, v)
+                target, mode, candidates = _match_page(indices[orig_v], indices[cur_v], p, cur_pages, match, capture)
         key = (orig_v, cur_v, p, target)
         cached = page_reports.get(key) if whole_page else None
         with suppress(OSError, ValueError):
@@ -503,9 +550,6 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
                     diff_png, metrics = compare_crops(
                         _normalize_after_png(before_bytes, 960), _normalize_after_png(after_bytes, 960)
                     )
-                    metrics.update(comparison_scope="page", after_page=target, page_count=cur_pages, page_match=mode,
-                                   before_count=s["versions"][orig_v-1]["pages"],
-                                   summary=f"原第 {p} 页 → 新第 {target} 页 · 请核对内容")
                 else:
                     before_bytes = _crop_page_box(rows[orig_v], box)
                     after_bytes = _normalize_after_png(_crop_page_box(rows[cur_v], box))
@@ -514,6 +558,13 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
                     artifacts.write(dest, data)
                 if whole_page:
                     page_reports[key] = (paths, dict(metrics))
+            if whole_page:
+                # The same pixels may support a confident note and a separate uncertain one.
+                label = {"manual": "手动选择", "content": "按内容匹配", "candidate": "候选页，请核对"}[mode]
+                metrics.update(comparison_scope="page", after_page=target, page_count=cur_pages, page_match=mode,
+                               requires_page_check=mode == "candidate", candidate_pages=candidates,
+                               before_count=s["versions"][orig_v-1]["pages"],
+                               summary=f"原第 {p} 页 → 新第 {target} 页 · {label}")
             if whole_page and artifacts.trusted_file(rid, capture.get("crop_path"), "crops"):
                 metrics["annotation_path"] = capture["crop_path"]
             el = _comment_element(con, rid, c)
@@ -539,7 +590,8 @@ def auto_verify_document_revision(con, s: dict, *, only=None, chosen=None, befor
             generated = True
     if generated:
         s["pending_verify"] = True
-        s["completed_at"] = time.time()
+        if not only or not s.get("completed_at"):
+            s["completed_at"] = time.time()
     return generated
 
 
@@ -547,12 +599,22 @@ def batch_items(s):
     if (not s.get("pending_verify") or s.get("status") == "transferred"
             or s.get("file_policy", {}).get("restored")):
         return []
-    return [c for c in s["comments"] if c["status"]=="review" and not c.get("follow_up")
-            and (s.get("desktop") or isinstance(c.get("desktop_capture"),dict)
-                 or (c.get("verification") or {}).get("auto_document_diff"))]
+    comments = [c for c in s["comments"] if c["status"] == "review" and not c.get("follow_up")
+                and (s.get("desktop") or isinstance(c.get("desktop_capture"), dict)
+                     or (c.get("verification") or {}).get("auto_document_diff"))]
+    return comments + [r for r in s.get("recordings", []) if r["status"] == "review" and not r.get("follow_up")]
 
 
 def _anchor(con, s, c):
+    if c in s.get("recordings", []):
+        path = c.get("path", "")
+        return {
+            "id": s["id"], "comment_id": c["id"], "note": c.get("note") or "", "name": s["name"],
+            "recording": True, "video_path": path if artifacts.trusted_file(s["id"], path, "recordings") else "",
+            "needs_review": True, "manual_only": True, "page": 0,
+            "version": s["version"], "completed_at": s.get("completed_at", 0),
+            "deliverable_kind": (s.get("deliverable") or {}).get("kind", ""),
+        }
     el = _comment_element(con, s["id"], c)
     rect = el.get("screen_rect")
     ver = c.get("verification") if isinstance(c.get("verification"), dict) else None
@@ -576,11 +638,17 @@ def _anchor(con, s, c):
             **anchor_info(el,c),
             "completed_at": s.get("completed_at", 0),
         }
-        out["page"] = (c.get("page") or 0) if s.get("deliverable") else 0
+        source = (el.get("document_match") or {}).get("page") or (c.get("page") if c.get("doc_box") else 0)
+        out["page"] = (ver["page"] if has_auto else source) if s.get("deliverable") else 0
         out["version"] = s.get("version", 1)
-        out["manual_only"] = not (isinstance(rect, list) and len(rect)==4)
+        out["manual_only"] = (not (isinstance(rect, list) and len(rect)==4)
+                              or artifacts.attachment_missing(s["id"], c))
         if isinstance(s.get("deliverable"), dict):
             out["deliverable_kind"] = s["deliverable"].get("kind", "file")
+        out["needs_review"] = (
+            ver.get("page_match") == "candidate" if has_auto
+            else out["manual_only"] or out.get("deliverable_kind") == "file"
+        )
         if has_auto and ver:
             out["auto_report"] = {
                 "ok": True,
@@ -600,9 +668,12 @@ def verification_list(rid):
         items = [_anchor(con, s, c) for c in batch_items(s)]
         if not items:
             raise ValueError("没有待验收的批注，请刷新")
+        revision = server.row_revision(server.json.dumps(s))
+        for row in items:
+            row["revision"] = revision
         return {"ok": True, "id": rid, "name": s["name"], "items": items,
                 "version":s["version"], "completed_at":s.get("completed_at",0),
-                "revision": server.row_revision(server.json.dumps(s))}
+                "revision": revision}
 
 
 def accept_batch(rid, revision, ids):
@@ -645,12 +716,11 @@ def pending_verification(*, review_id: str | None = None) -> dict | None:
             if not (s.get("desktop") or s.get("deliverable") or s.get("native_review")):
                 continue
             items = batch_items(s)
-            for c in items or _waiting(s):
-                if c.get("status") not in ("review", "draft") or "box" not in c:
-                    continue
+            for c in items:
                 out = _anchor(con,s,c)
                 if out:
                     out["count"] = len(items)
+                    out["revision"] = server.row_revision(server.json.dumps(s))
                     return out
     return None
 
@@ -670,10 +740,12 @@ def _save_accepted(con,s):
     server.save(con, s)
 
 
-def accept_verification(rid: str, cid=None, *,expected=None, version=None) -> dict:
+def accept_verification(rid: str, cid=None, *, expected=None, version=None, revision=None) -> dict:
     with server.db(True) as con:
         s = server.get(con, rid)
         item = _select(s, cid, recordings=True)
+        if revision and revision != server.row_revision(server.json.dumps(s)):
+            raise ValueError("待验收内容已变化，请重新核对")
         if version is not None and (s["version"]!=version or item.get("status")!="review"):
             raise ValueError("修订已经变化，请重新打开验收")
         _validate_snapshot(s,item,expected)
@@ -683,7 +755,8 @@ def accept_verification(rid: str, cid=None, *,expected=None, version=None) -> di
         from . import deliverable
 
         deliverable.post_native_notification()
-    return {"ok": True, "id": rid, "status": s["status"], "remaining": len(_waiting(s))}
+    return {"ok": True, "id": rid, "status": s["status"], "remaining": len(_waiting(s)),
+            "pending": pending_verification(review_id=rid)}
 
 
 def reject_verification(rid: str, reason: str, target: str | None, cid=None,*,expected=None) -> dict:

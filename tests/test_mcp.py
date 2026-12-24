@@ -85,6 +85,10 @@ def test_mcp(tmp_path, monkeypatch):
             assert Path(feedback["editable_path"]).read_bytes() == path.read_bytes()
             assert feedback["batch"]
             job={"id":rid,"batch":feedback["batch"]}
+            stale_read = await session.call_tool("review_get_feedback", {"id":rid, "batch":"0" * 32})
+            assert stale_read.isError
+            exact = (await call("get_feedback", **job)).structuredContent
+            assert exact["batch"] == job["batch"] and exact["comments"][0]["id"] == note["id"]
             ticket=(await call("claim",worker="MCP test",**job)).structuredContent["ticket"]
             assert (await call("renew",ticket=ticket,**job)).structuredContent["worker"]=="MCP test"
             await call("handback",ticket=ticket,reason="handover",**job)

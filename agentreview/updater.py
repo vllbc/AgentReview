@@ -43,7 +43,7 @@ def current_version() -> str:
                 return m.group(1)
     with suppress(importlib.metadata.PackageNotFoundError):
         return importlib.metadata.version("agentreview-local")
-    return "0.7.8"
+    return "0.8.0"
 
 
 def parse_version(raw: str) -> tuple[int, int, int, int, int]:
@@ -73,6 +73,10 @@ def _repo_slug() -> str:
 
 def detect_install() -> dict:
     """Detect how AgentReview was installed to choose a safe update strategy."""
+    from .standalone import app_path
+
+    if app_path():
+        return {"install_kind": "standalone", "repo_dir": "", "dirty": False, "can_auto_update": False}
     pkg_root = Path(__file__).resolve().parent.parent
     exe = Path(sys.prefix)
 

@@ -36,6 +36,18 @@ def trusted_file(rid, value, *children):
         return False
 
 
+def attachment_missing(rid, item):
+    """Only on-disk evidence can go missing independently of the SQLite row."""
+    capture = item.get("desktop_capture")
+    if isinstance(capture, dict):
+        return not trusted_file(rid, capture.get("crop_path"), "crops")
+    if "duration_ms" in item:
+        return not trusted_file(rid, item.get("path"), "recordings") or any(
+            not trusted_file(rid, frame, "recordings") for frame in item.get("keyframe_paths", ())
+        )
+    return False
+
+
 def write(path: Path, data: bytes):
     """Don't expose partially written files, including after a disk-full failure."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -32,6 +32,18 @@ Both workflows share the macOS floating bar. Files open in system apps and URLs 
 
 ## Install
 
+**Standalone app for macOS 13 and later.** Look for a standalone DMG explicitly marked as Apple-notarized on [Releases](https://github.com/vllbc/AgentReview/releases). Drag AgentReview into Applications and open it. The offline core includes Python and uses macOS PDFKit for PDFs. Full Word and PowerPoint rendering still needs LibreOffice. Installing optional extensions requires uv and keeps previously installed extensions in your user profile.
+
+Start with the practice button in the menu bar app. For the CLI, use the helper inside the app. If no notarized standalone release is available, use the source installation below.
+
+```sh
+AR=/Applications/AgentReview.app/Contents/Helpers/agentreview
+"$AR" --version
+"$AR" doctor --fix
+```
+
+**Install from source**
+
 Give your coding agent this prompt to follow [INSTALL.md](INSTALL.md), or run the terminal command below.
 
 ```text
@@ -81,7 +93,7 @@ uv sync --frozen --no-dev
 
 ### Comment on an open window
 
-1. Open AgentReview from the menu bar and select a project and conversation. Choose copy-only mode for a trial run.
+1. Open AgentReview from the menu bar and select a project and conversation. Choose **Start practice** to select an area, write a note and preview it on a sample without granting permissions or sending anything.
 2. Press `⌥⇧A` in the target window. Click the blue highlight or drag a custom rectangle. Use `Tab` for the parent and `⇧Tab` to step back. Scroll to another page, press `F` to freeze moving content or `Esc` to exit.
 3. Type your request in the bubble. Press `Return` to queue and continue, `⌘E` to draw or redact, or `⌘Return` to send. Check the recipient, queued items for that conversation and attached context before sending.
 4. To show a sequence, press `⌥⇧R` to record a region. Trim, mute or mask fixed areas and watch the exported clip before sending.
@@ -107,7 +119,7 @@ Select the middle bar and type “Make this bar orange.” Check the filename an
 
 ## Verify changes and choose where to save them
 
-**Check the result.** For multiple comments, open the pending review from the floating bar or choose **Review all** in History. All items start selected. Uncheck any to defer, inspect individual items, then choose **Approve selected**.
+**Check the result.** For multiple comments, open the pending review from the floating bar or choose **Review all** in History. Recordings and items with uncertain or missing matches start unchecked. Inspect the page pair or open the updated file, then use **Approve selected** for the items you have verified.
 
 - Compare full document pages side by side and navigate each side independently. When page matching is uncertain, open the latest file and confirm manually without reselecting a region. Choose **Later** and return via **File → Resume review**.
 - For desktop feedback, recapture the same area and inspect pixel changes with the slider or heatmap. You decide whether the fix works. Explain what remains when requesting changes. The next round uses a clean screenshot to keep heatmap colors out of the comparison.
@@ -126,7 +138,9 @@ If an older review has no registered original, select a file that matches the sa
 
 Choose a default receiver in the menu bar or with `agentreview init`. Existing reviews keep their original binding. GUI and CLI entries in the same project can appear together when their identities match. Names alone are insufficient. Hover to check the available delivery route.
 
-- `queued` means the receiver accepted the request for processing. For `uncertain`, check the original conversation before retrying to avoid duplicate messages.
+- A sent or queued request has reached the transport. A receipt (`received`) means the agent read the specified batch, claimed it or reported progress. Review the actual changes before approving.
+- For a failed delivery, retry the original conversation or choose a new receiver in History. For `uncertain`, check the original conversation for the batch first to avoid duplicate messages.
+- Agents can acknowledge a specific batch with `agentreview feedback ID --batch BATCH` or `review_get_feedback(id, batch=BATCH)`. Stale batches are rejected. Reads without a batch stay read-only.
 - If a bound terminal tab closes, select a receiver again. Use `agentreview listen --name MyProject --wait 120` for temporary reception or copy the request to any agent.
 
 ### Agent integration

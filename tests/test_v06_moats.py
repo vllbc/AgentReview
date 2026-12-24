@@ -82,7 +82,7 @@ def test_locate_source_multi_signal_and_speed(tmp_path):
 
 def test_locate_source_pure_python_fallback(monkeypatch, tmp_path):
     """Works reliably even when ripgrep (rg) is not installed."""
-    monkeypatch.setattr(locate.shutil, "which", lambda _: None)
+    monkeypatch.setattr(locate, "find_tool", lambda _: None)
     ui = tmp_path / "app" / "HeaderBar.vue"
     ui.parent.mkdir(parents=True)
     ui.write_text(

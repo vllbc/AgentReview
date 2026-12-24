@@ -33,13 +33,19 @@ jobs:
       - name: Verify wheel contents
         run: |
           python3 - <<'PY'
-          import glob, zipfile
+          import glob, tarfile, zipfile
+          (archive,) = glob.glob("dist/*.tar.gz")
+          with tarfile.open(archive) as source:
+              files = {p.partition("/")[2] for p in source.getnames()}
+          for required in ("uv.lock", "agentreview/Launcher.c", "tests/standalone_smoke.py", "examples/sample-paper.pdf"):
+              assert required in files, required
           wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
           assert any(n.endswith("share/agentreview/skills/agentreview/SKILL.md") for n in names)
-          assert "agentreview/Desktop.m" in names
+          for source in ("Desktop.m", "Launcher.c", "PDFProbe.m", "Practice.h", "standalone.py", "bundle_build.py"):
+              assert "agentreview/" + source in names, source
           assert "agentreview/static/index.html" in names
           print("Wheel verified:", wheels[0])
           PY
@@ -62,6 +68,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"
       - run: uv sync --frozen --python 3.13
       - name: Prepare an ephemeral signing keychain
         if: env.SIGN_RELEASE == 'true'
@@ -101,6 +109,7 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" dist/AgentReview-macOS.dmg
           trap 'hdiutil detach "$MNT" -quiet || true' EXIT
           codesign --verify --strict --deep "$MNT/AgentReview.app"
+          .venv/bin/python tests/standalone_smoke.py "$MNT/AgentReview.app"
           if [[ "$SIGN_RELEASE" == true ]]; then
             xcrun stapler validate dist/AgentReview-macOS.dmg
             spctl --assess --type execute "$MNT/AgentReview.app"
@@ -161,7 +170,7 @@ jobs:
           ASSETS=(artifacts/python-dist/*)
           if [[ "$NOTARIZED" == true ]]; then
             ASSETS+=(artifacts/macos-dmg/*)
-            DMG_NOTE="The notarized Universal2 DMG requires the local AgentReview backend."
+            DMG_NOTE="Drag AgentReview into Applications on macOS 13+. The notarized Universal2 DMG includes the offline core backend, with no Python or compiler setup."
           else
             DMG_NOTE="This release builds the macOS app locally with Xcode Command Line Tools. No notarized DMG is included."
           fi

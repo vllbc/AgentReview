@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from .tool_paths import find_tool
 
 _IGNORE_DIRS = {
     ".git",
@@ -320,7 +321,7 @@ def _rg_search_multi(
     root: Path, needles: list[str], max_hits_per_needle: int = 24
 ) -> dict[str, list[tuple[str, int]]]:
     """Single ripgrep directory walk matching all literal needles at once (4x-6x faster)."""
-    rg = shutil.which("rg")
+    rg = find_tool("rg")
     out: dict[str, list[tuple[str, int]]] = {n: [] for n in needles}
     if not rg or not needles:
         return out
@@ -428,7 +429,7 @@ def locate_source(
         return []
 
     candidates: dict[str, dict] = {}
-    has_rg = shutil.which("rg") is not None
+    has_rg = find_tool("rg") is not None
 
     # Direct local document inside project
     if isinstance(document, str) and document.strip():

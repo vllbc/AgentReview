@@ -1,6 +1,6 @@
 [project]
 name = "agentreview-local"
-version = "0.7.8"
+version = "0.8.0"
 license = "MIT"
 readme = "README.md"
 description = "Native macOS visual annotations, markup/redaction, screen recording, and multi-agent routing (T3 Code, Codex, Claude Code, Antigravity, Pi, Gemini, Cursor) for apps, live web, and documents."
@@ -51,7 +51,7 @@ agentreview = "agentreview.cli:main"
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 [tool.setuptools.package-data]
-agentreview = ["static/*", "brands/*.png", "Desktop.m", "Client.inc", "Client.h", "Regions.h", "Recording.inc", "Verification.inc", "Queue.inc", "Evidence.inc", "LiveCapture.inc", "LiveSelection.inc", "VisualRegions.h", "pi-bridge.ts"]
+agentreview = ["static/*", "brands/*.png", "Desktop.m", "Launcher.c", "PDFProbe.m", "Client.inc", "Client.h", "Practice.h", "Regions.h", "Recording.inc", "Verification.inc", "Queue.inc", "Evidence.inc", "LiveCapture.inc", "LiveSelection.inc", "VisualRegions.h", "pi-bridge.ts"]
 [dependency-groups]
 dev = [
   "pytest",
@@ -68,3 +68,7 @@ packages = ["agentreview"]
 testpaths = ["tests"]
 [tool.ruff]
 target-version = "py311"
+
+[tool.uv]
+# Last series with macOS Intel wheels. Core DMGs are built without a Rust toolchain.
+constraint-dependencies = ["cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'"]

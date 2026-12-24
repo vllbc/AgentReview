@@ -33,18 +33,21 @@ from . import (
 )
 from .cli import ensure_server
 from .server import (
+    NativeBatch,
     Submission,
-    add_recording,
+    commit_submission,
     db,
+    deliver_submitted,
     get,
     maybe_auto_prune,
-    recompute_status,
     save,
+    store_recording,
     submit_review,
 )
+from .tool_paths import find_tool
 
 
-def _attach_recording(rid: str, entry: dict, *, review_version: int = 1, keep_pages: bool = False):
+def _attach_recording(rid: str, entry: dict, *, review_version: int = 1, staged_page: int | None = None):
     src = Path(entry["video_path"])
     if not src.is_file():
         raise ValueError("录制文件不存在")
@@ -63,7 +66,7 @@ def _attach_recording(rid: str, entry: dict, *, review_version: int = 1, keep_pa
         video_path=mp4_out if converted else src
         mime="video/mp4" if converted else "video/quicktime"
         dur=media.duration(video_path,entry.get("duration_ms"))
-        ffmpeg=shutil.which("ffmpeg")
+        ffmpeg=find_tool("ffmpeg")
         if ffmpeg:
             if dur <= 1.2:
                 stamps = [0.0]
@@ -106,24 +109,22 @@ def _attach_recording(rid: str, entry: dict, *, review_version: int = 1, keep_pa
         video_bytes = video_path.read_bytes()
         if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
             raise ValueError("录制文件过大或为空")
-        # Ensure the review has at least 1 page thumbnail so it renders cleanly in Web UI
-        page_num = 1
-        with db(True) as con:
-            s = get(con, rid)
-            if not keep_pages and s["versions"][-1]["pages"] == 0 and keyframes_bytes:
-                s["versions"][-1]["pages"] = 1
-                con.execute(
-                    "INSERT INTO images VALUES(?,?,?,?)",
-                    (rid, review_version, 1, keyframes_bytes[0]),
-                )
-                save(con, s)
-            page_num = max(1, s["versions"][-1]["pages"])
+        # Bound reviews publish media together with the matching comments.
+        page_num = staged_page
+        if page_num is None:
+            with db(True) as con:
+                s = get(con, rid, review_version)
+                if s["versions"][-1]["pages"] == 0 and keyframes_bytes:
+                    s["versions"][-1]["pages"] = 1
+                    con.execute("INSERT INTO images VALUES(?,?,?,?)", (rid, review_version, 1, keyframes_bytes[0]))
+                    save(con, s)
+                page_num = max(1, s["versions"][-1]["pages"])
         kf_uploads = [
             UploadFile(filename=f"kf-{i}.png", file=io.BytesIO(kb))
             for i, kb in enumerate(keyframes_bytes)
         ]
         note,user_note=evidence.recording_note(entry)
-        saved = add_recording(
+        rec = store_recording(
             rid,
             file=UploadFile(
                 filename="recording.mp4" if mime == "video/mp4" else "recording.mov",
@@ -137,14 +138,14 @@ def _attach_recording(rid: str, entry: dict, *, review_version: int = 1, keep_pa
             transcript="",
             keyframes=kf_uploads,
         )
-        recs=saved.get("recordings") or []
-        if not recs:
-            raise ValueError("录屏未能保存，请重试")
-        with db(True) as con:
-            state=get(con,rid)
-            state["recordings"][-1]["user_note"]=user_note[:4000]
-            save(con,state)
-        return recs[-1]
+        rec["user_note"] = user_note[:4000]
+        if staged_page is None:
+            with db(True) as con:
+                state = get(con, rid, review_version)
+                state.setdefault("recordings", []).append(rec)
+                state["status"] = "draft"
+                save(con, state)
+        return rec
 
 
 def _submission_digest(data, tid):
@@ -182,6 +183,8 @@ def _receipt(con, request_id, fingerprint, tid):
             return {"id":row[0],"delivery":"incomplete"}
         current=state.get("batch") or state.get("completed")
         delivery=state.get("delivery","uncertain" if tid else "local")
+        if tid and state.get("completed") == batch:
+            delivery = "received"
         if state.get("status") in ("transferred","returned") or (current and current!=batch):
             delivery="reassigned"
         return {"id":row[0],"batch":batch,"delivery":delivery,"completed":bool(state.get("completed")),
@@ -199,9 +202,19 @@ def _receipt(con, request_id, fingerprint, tid):
         raise ValueError("这次重试的收件人或内容已变化。请核对历史记录，保留新批注并单独发送。")
     batch = rec.get("batch")
     if not batch:
+        if state.get("batch") or state.get("completed"):
+            return {"id": row2[0], "delivery": "changed", "bound_review": True}
         return {"id": row2[0], "delivery": "incomplete", "bound_review": True}
     delivery = rec.get("delivery", "uncertain" if tid else "local")
-    if state.get("status") == "transferred":
+    if state.get("batch") == batch:
+        delivery = state.get("delivery", delivery)
+    elif tid and state.get("completed") == batch:
+        delivery = "received"
+    elif delivery == "sending":
+        delivery = "uncertain"
+    if state.get("status") in ("transferred", "returned") or (
+        batch not in (state.get("batch"), state.get("completed")) and delivery != "received"
+    ):
         delivery = "reassigned"
     return {
         "id": row2[0],
@@ -210,6 +223,8 @@ def _receipt(con, request_id, fingerprint, tid):
         "completed": bool(state.get("completed") == batch),
         "matched": rec.get("submission_digest") == fingerprint,
         "bound_review": True,
+        "deliverable_kind": "web" if state.get("web") else "file",
+        "version": rec.get("version") or state["version"],
     }
 
 
@@ -245,14 +260,16 @@ def send(data, tid):
         fcntl.flock(lock, fcntl.LOCK_EX)
         with db() as con:
             found=_receipt(con,request_id,fingerprint,tid)
+        if found and found["delivery"] in ("reassigned", "changed"):
+            raise ValueError("批注已更新，请查看最新历史记录")
         if found and found.get("batch"):
-            if found["delivery"]=="reassigned":
-                raise ValueError("批注已更新，请查看最新历史记录")
-            reply={**found,"recovered":True,"message":messages.desktop_message(found["id"],found["batch"])}
+            msg = messages.desktop_message(found["id"], found["batch"],
+                                           deliverable_kind=found.get("deliverable_kind"), version=found.get("version"))
+            reply = {**found, "recovered": True, "message": msg}
             if not tid and data.get("copy_markdown"):
                 from .client import history
-                saved=history(review_id=found["id"])["items"]
-                if not saved:
+                saved=history(review_id=found["id"], receipt_id=request_id)["items"]
+                if not saved or saved[0].get("batch") != found["batch"]:
                     raise ValueError("批注已更新，请从历史中重新复制")
                 reply["markdown"]=saved[0]["markdown"]
             return reply
@@ -268,18 +285,24 @@ def send(data, tid):
 
 def _bound_deliverable_review(entries, tid):
     ctxs = [evidence.sanitize_review_context(e.get("review_context")) for e in entries]
-    if not ctxs or any(c is None for c in ctxs):
+    if not any(ctxs):
         return None
-    rids = {c["review_id"] for c in ctxs}
-    if len(rids) != 1:
+    rids = {c["review_id"] for c in ctxs if c}
+    if len(rids) != 1 or not all(ctxs):
+        if tid:
+            raise ValueError("一次只能发送同一份审阅的批注，请分别发送或选择仅复制")
         return None
     parent_rid = next(iter(rids))
     with db() as con:
         row = con.execute("SELECT data FROM reviews WHERE id=?", (parent_rid,)).fetchone()
-        if not row:
+        s = json.loads(row[0]) if row else {}
+        if not s or s.get("desktop") or s.get("status") in ("transferred", "returned"):
+            if tid:
+                raise ValueError("原审阅已删除或转交，请从历史中打开最新审阅，或选择仅复制")
             return None
-        s = json.loads(row[0])
-        if s.get("desktop") or s.get("status") == "transferred":
+        # A plain browser import has neither a binding nor a revision batch.
+        # Make a local copy without converting the original into an agent review.
+        if not tid and (s.get("linked") or not s.get("managed")):
             return None
         if s.get("file_policy", {}).get("restored"):
             raise ValueError("已撤销覆盖，请重新应用修订或重新打开原稿审阅")
@@ -289,8 +312,11 @@ def _bound_deliverable_review(entries, tid):
             "SELECT thread FROM bindings WHERE id=?", (parent_rid,)
         ).fetchone()
         bound_tid = binding[0] if binding else None
-        # Never attach into a review linked to a different receiver.
-        if bound_tid and tid and bound_tid != tid:
+        # An empty destination is an explicit local copy, even on a linked
+        # dock. It cannot inherit the document's notification target.
+        if tid and (bound_tid != tid or not s.get("linked")):
+            raise ValueError("接收者与原审阅不一致，请从历史中重新打开原审阅，或选择仅复制")
+        if bound_tid and not tid:
             return None
         return parent_rid, s, bound_tid
 
@@ -304,6 +330,8 @@ def _send(data, tid, request_id=None, fingerprint=None):
     # Never silently send a mixed batch to the last selected conversation.
     if any("target" in e and (e["target"] or None) != tid for e in entries):
         tid = None
+    if tid and any("review_context" in e and not evidence.sanitize_review_context(e["review_context"]) for e in entries):
+        raise ValueError("审阅信息不完整，请从历史中重新打开原审阅，或选择仅复制")
     entries = [evidence.prepare(entry,tid) for entry in entries]
     bound = _bound_deliverable_review(entries, tid)
     if bound:
@@ -337,6 +365,55 @@ def _send(data, tid, request_id=None, fingerprint=None):
         raise
 
 
+def _locate_document_crop(rid, version, item, probe):
+    """A second, independent signal can confirm a page or reveal an ambiguous match."""
+    from . import structure
+
+    text = item.get("document_match") or {}
+    native = item.get("native_page_hint")
+    hint = text.get("page") if text.get("match_kind") == "exact" else native
+    confident_hint = hint and not text.get("conflict")
+    hit = None
+    with db() as con:
+        if confident_hint:
+            row = con.execute("SELECT data FROM images WHERE id=? AND v=? AND p=?", (rid, version, hint)).fetchone()
+            if row:
+                hit = structure.match_crop_visually(probe, {hint: row[0]}, page_hint=hint,
+                                                    relative_box=item.get("relative_box"))
+        if not hit or hit["match_kind"] != "exact":
+            rows = con.execute("SELECT p, data FROM images WHERE id=? AND v=? ORDER BY p", (rid, version))
+            hit = structure.match_crop_visually(probe, rows, relative_box=item.get("relative_box"))
+        if not hit:
+            return text or None
+        page = hit["page"]
+        if text.get("match_kind") == "exact" and page != text.get("page"):
+            if hit["match_kind"] != "exact":
+                return text
+            return {
+                **text, "match_kind": "inferred", "match_label": "推测定位", "conflict": True,
+                "candidate_pages": [text["page"], page],
+                "matched_elements": [{**el, "match_kind": "inferred"} for el in text["matched_elements"]],
+                "reason": f"文字指向第 {text['page']} 页，图像指向第 {page} 页，请核对",
+            }
+        if hit["match_kind"] != "exact" and text:
+            return text
+        box = hit.get("doc_box")
+        elements = []
+        if box:
+            row = con.execute("SELECT data FROM structures WHERE id=? AND v=? AND p=?", (rid, version, page)).fetchone()
+            if row:
+                elements = structure.match_elements(json.loads(row[0]), box, limit=4)
+        if text.get("page") == page and text.get("match_kind") == "exact":
+            return {**text, "doc_box": box, "visual_score": hit["score"],
+                    "matched_elements": text.get("matched_elements") or elements}
+        # Never keep text, element IDs or boxes from a different page.
+        return {
+            "review_id": rid, "version": version, **hit, "visual_score": hit["score"],
+            "matched_elements": elements,
+            "reason": f"{hit['match_label']}第 {page} 页" if box else "图像可能出现在多个位置，请核对候选页",
+        }
+
+
 def _prepare_bound_batch(
     rid,
     parent_state,
@@ -351,8 +428,7 @@ def _prepare_bound_batch(
     """Attach dock screenshots/recordings directly onto a bound deliverable review."""
     crop_dir = artifacts.folder(rid, "crops")
     rich_entries: list[dict] = []
-    added_cids: list[str] = []
-    added_rids: list[str] = []
+    staged = NativeBatch(bound_tid, parent_state.get("batch"), request_id, fingerprint, [], [])
     created_files: list[Path] = []
     total_vision_saved = 0
     current_version = int(parent_state.get("version") or 1)
@@ -369,10 +445,11 @@ def _prepare_bound_batch(
                     rid,
                     entry,
                     review_version=current_version,
-                    keep_pages=bool(parent_state.get("versions", [{}])[-1].get("pages", 0) > 0),
+                    staged_page=max(1, parent_state["versions"][-1].get("pages", 0)),
                 )
                 if rec:
-                    added_rids.append(rec["id"])
+                    staged.recordings.append(rec)
+                    created_files.extend(Path(p) for p in [rec["path"], *rec["keyframe_paths"]])
                     meta["text"] = rec.get("note") or meta["text"]
                     meta["video_file_path"] = rec.get("path")
                     meta["keyframe_paths"] = rec.get("keyframe_paths") or []
@@ -444,157 +521,42 @@ def _prepare_bound_batch(
                 and not entry.get("minimal")
                 and not entry.get("masks")
             ):
-                from . import structure
-
-                hint_page = (
-                    int(doc_match["page"])
-                    if doc_match and doc_match.get("page")
-                    else item.get("native_page_hint")
-                )
-                probe_bytes = (
-                    Path(raw_before_file).read_bytes()
-                    if raw_before_file and Path(raw_before_file).is_file()
-                    else png_bytes
-                )
-                vis_hit = None
-                # Fast path: probe only hint_page first so 50-page PDFs never load all blobs.
-                if hint_page:
-                    with db() as con:
-                        row_hint = con.execute(
-                            "SELECT data FROM images WHERE id=? AND v=? AND p=?",
-                            (rid, current_version, int(hint_page)),
-                        ).fetchone()
-                    if row_hint and row_hint[0]:
-                        vis_hit = structure.match_crop_visually(
-                            probe_bytes,
-                            {int(hint_page): bytes(row_hint[0])},
-                            page_hint=int(hint_page),
-                            relative_box=item.get("relative_box"),
-                        )
-                if not vis_hit or vis_hit.get("score", 0) < 0.80:
-                    page_images: dict[int, bytes] = {}
-                    with db() as con:
-                        for pnum, img_blob in con.execute(
-                            "SELECT p, data FROM images WHERE id=? AND v=? ORDER BY p LIMIT 20",
-                            (rid, current_version),
-                        ).fetchall():
-                            if img_blob and int(pnum) != hint_page:
-                                page_images[int(pnum)] = bytes(img_blob)
-                    if page_images:
-                        fallback_hit = structure.match_crop_visually(
-                            probe_bytes,
-                            page_images,
-                            relative_box=item.get("relative_box"),
-                        )
-                        if fallback_hit and (
-                            not vis_hit or fallback_hit["score"] > vis_hit["score"]
-                        ):
-                            vis_hit = fallback_hit
-                if (vis_hit and vis_hit["score"] >= 0.80 and
-                        not (doc_match and doc_match.get("match_kind") == "exact"
-                             and doc_match.get("page") != vis_hit["page"])):
-                        doc_box = vis_hit["doc_box"]
-                        vpage = int(vis_hit["page"])
-                        with db() as con:
-                            row_st = con.execute(
-                                "SELECT data FROM structures WHERE id=? AND v=? AND p=?",
-                                (rid, current_version, vpage),
-                            ).fetchone()
-                        page_elems = json.loads(row_st[0]) if row_st else []
-                        box_elems = structure.match_elements(page_elems, doc_box, limit=4)
-                        if not isinstance(doc_match, dict):
-                            doc_match = {
-                                "review_id": rid,
-                                "version": current_version,
-                                "page": vpage,
-                                "match_kind": vis_hit["match_kind"],
-                                "match_label": vis_hit["match_label"],
-                                "matched_elements": box_elems,
-                                "candidate_pages": [vpage],
-                                "reason": f"{vis_hit['match_label']}第 {vpage} 页 (score={vis_hit['score']})",
-                            }
-                        else:
-                            if doc_match.get("match_kind") != "exact":
-                                doc_match["page"] = vpage
-                                doc_match["match_kind"] = vis_hit["match_kind"]
-                                doc_match["match_label"] = vis_hit["match_label"]
-                            if box_elems and not doc_match.get("matched_elements"):
-                                doc_match["matched_elements"] = box_elems
-                        doc_match["doc_box"] = doc_box
-                        doc_match["visual_score"] = vis_hit["score"]
-                        item["document_match"] = doc_match
-                        meta["document_match"] = doc_match
+                probe = raw_before_file.read_bytes() if raw_before_file else png_bytes
+                doc_match = _locate_document_crop(rid, current_version, item, probe)
+                if doc_match:
+                    doc_box = doc_match.get("doc_box")
+                    item["document_match"] = doc_match
+                    meta["document_match"] = doc_match
 
             matched_page = int(doc_match["page"]) if doc_match and doc_match.get("page") else 1
-            with db(True) as con:
-                s = get(con, rid, current_version)
-                if s.get("file_policy", {}).get("restored"):
-                    raise ValueError("已撤销覆盖，请重新应用修订或重新打开原稿审阅")
-                pages_n = int(s["versions"][-1].get("pages") or 0)
-                page_num = matched_page if (pages_n == 0 or 1 <= matched_page <= pages_n) else 1
-                comment_rec = {
-                    "id": cid,
-                    "version": current_version,
-                    "page": page_num,
-                    "box": [0, 0, 1, 1],
-                    "text": text,
-                    "status": "open",
-                    "replies": [],
-                    "created": time.time(),
-                    "desktop_capture": item,
-                }
-                if doc_box:
-                    comment_rec["doc_box"] = doc_box
-                s["comments"].append(comment_rec)
-                s["status"] = "draft"
-                save(con, s)
-            added_cids.append(cid)
+            pages_n = int(parent_state["versions"][-1].get("pages") or 0)
+            page_num = matched_page if (pages_n == 0 or 1 <= matched_page <= pages_n) else 1
+            comment_rec = {
+                "id": cid, "version": current_version, "page": page_num, "box": [0, 0, 1, 1],
+                "text": text, "status": "open", "replies": [], "created": time.time(),
+                "desktop_capture": item,
+            }
+            if doc_box:
+                comment_rec["doc_box"] = doc_box
+            staged.comments.append(comment_rec)
             meta["crop_path"] = str(crop_file)
             rich_entries.append(meta)
 
-        if request_id:
-            with db(True) as con:
-                s = get(con, rid)
-                s.setdefault("request_receipts", {})[request_id] = {
-                    "submission_digest": fingerprint,
-                    "batch": None,
-                    "comment_ids": added_cids,
-                    "recording_ids": added_rids,
-                }
-                save(con, s)
+        target, state = commit_submission(
+            rid, Submission(version=current_version, notify=bool(bound_tid)),
+            rejecting_cid=data.get("_rejecting_cid"), native=staged,
+        )
     except Exception:
-        # Roll back only newly staged open items; never delete the deliverable review itself.
-        with suppress(Exception), db(True) as con:
-            s = get(con, rid)
-            if added_cids:
-                s["comments"] = [c for c in s["comments"] if c["id"] not in set(added_cids)]
-            if added_rids:
-                s["recordings"] = [r for r in s.get("recordings", []) if r["id"] not in set(added_rids)]
-            if request_id and isinstance(s.get("request_receipts"), dict):
-                s["request_receipts"].pop(request_id, None)
-            recompute_status(s)
-            save(con, s)
+        # Until the transaction commits, no native item is visible to readers.
         for fp in created_files:
             with suppress(OSError):
                 fp.unlink(missing_ok=True)
         raise
 
+    batch = state.get("batch")
+    if target:
+        state = deliver_submitted(target, state)
     vision_opt.record_token_savings(vision_saved=total_vision_saved)
-    notify = bool(parent_state.get("linked") and bound_tid and not data.get("manual_only"))
-    state = submit_review(
-        rid,
-        Submission(version=current_version, notify=notify),
-        rejecting_cid=data.get("_rejecting_cid"),
-    )
-    batch = state.get("batch") or state.get("completed") or state.get("receipt")
-    if request_id:
-        with db(True) as con:
-            s = get(con, rid)
-            rec = (s.get("request_receipts") or {}).get(request_id)
-            if isinstance(rec, dict):
-                rec["batch"] = batch
-                rec["delivery"] = state.get("delivery", "local")
-                save(con, s)
     if state.get("pending_verify"):
         with db(True) as con:
             s = get(con, rid)
@@ -618,8 +580,8 @@ def _prepare_bound_batch(
             rid, batch, rich_entries, deliverable_kind=deliv_kind, version=current_version
         ),
     }
-    if len(added_cids) == 1:
-        out["comment_id"] = added_cids[0]
+    if len(staged.comments) == 1:
+        out["comment_id"] = staged.comments[0]["id"]
     if state.get("delivery_error"):
         out["delivery_error"] = state["delivery_error"]
     return out
@@ -802,6 +764,10 @@ def _build_icns(dest_icns: Path):
 
 
 def default_app_bundle() -> Path:
+    from .standalone import app_path
+
+    if app := app_path():
+        return app
     apps = Path("/Applications")
     if apps.is_dir() and os.access(apps, os.W_OK):
         return apps / "AgentReview.app"
@@ -819,6 +785,13 @@ def has_stable_signing() -> bool:
         return False
     bundle = default_app_bundle()
     return bool(_signing_requirement(bundle))
+
+
+def _standalone_installed(bundle: Path) -> bool:
+    with suppress(OSError, ValueError, plistlib.InvalidFileException):
+        meta = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+        return isinstance(meta, dict) and meta.get("ARStandalone") is True
+    return False
 
 
 def _signing_requirement(bundle):
@@ -887,6 +860,10 @@ def setup_local_signing() -> dict:
     """Create a persistent self-signed code-signing cert in login Keychain so TCC survives rebuilds."""
     if sys.platform != "darwin":
         raise ValueError("本地签名证书仅支持 macOS")
+    from .standalone import app_path
+
+    if app_path() or _standalone_installed(default_app_bundle()):
+        raise ValueError("独立版不能原地重签名。请安装已签名的独立版，保留现有应用和数据。")
     if _resolve_codesign_identity(portable=False) == LOCAL_SIGNING_CERT:
         return _finish_local_signing(existing=True)
     keychain = str(Path.home() / "Library/Keychains/login.keychain-db")
@@ -1021,7 +998,7 @@ def _native_digest(universal: bool) -> str:
     # Stable across checkouts, package reinstalls and backend-only updates.
     h = hashlib.sha256(b"agentreview-native-v3-O2")
     h.update(b"universal" if universal else os.uname().machine.encode())
-    for name in ("Desktop.m", "Client.h", "Client.inc", "Regions.h", "Recording.inc", "Verification.inc", "Queue.inc", "Evidence.inc", "LiveCapture.inc", "LiveSelection.inc", "VisualRegions.h"):
+    for name in ("Desktop.m", "Client.h", "Client.inc", "Practice.h", "Regions.h", "Recording.inc", "Verification.inc", "Queue.inc", "Evidence.inc", "LiveCapture.inc", "LiveSelection.inc", "VisualRegions.h"):
         h.update(Path(__file__).with_name(name).read_bytes())
     brands_dir = Path(__file__).with_name("brands")
     if brands_dir.is_dir():
@@ -1088,12 +1065,25 @@ def build(
     force: bool = False,
     portable: bool = False,
     universal: bool = False,
+    standalone: bool = False,
 ):
     if sys.platform != "darwin":
         raise ValueError("桌面原型仅支持 macOS")
+    if standalone and not portable:
+        raise ValueError("独立版只支持可移动的应用包")
     bundle = app_dir or default_app_bundle()
     app = bundle / "Contents"
     binary = app / "MacOS/AgentReview"
+    from .standalone import app_path
+
+    running = app_path()
+    if running and bundle.resolve() == running.resolve():
+        # `desktop` launched via the bundled CLI must never recompile or
+        # strip the backend from the app it is running inside.
+        if force or not binary.is_file():
+            raise ValueError("请重新下载并替换独立版，无法原地重新编译")
+        _verify_replacement(bundle, "")
+        return binary
     if bundle.is_symlink():
         raise ValueError("应用目录为符号链接，已保留原应用")
     digest = _native_digest(universal)
@@ -1109,16 +1099,23 @@ def build(
                 native_match = meta.get("ARNativeDigest") == _native_digest(True)
             elif meta.get("ARPythonPath") != (None if portable else sys.executable):
                 native_match = False
+            if standalone and not meta.get("ARStandalone"):
+                native_match = False
             if native_match:
                 _verify_replacement(bundle, "")
                 return binary
+        if meta.get("ARStandalone") and not standalone:
+            raise ValueError(
+                "已保留自带运行环境的独立版。请直接打开 AgentReview.app，"
+                "或使用 --cli-only 安装命令行工具。更新独立版请替换完整应用。"
+            )
     requirement = _signing_requirement(bundle)
     bundle.parent.mkdir(parents=True, exist_ok=True)
     # Stage on the destination volume so publishing cannot turn into a partial copy.
     stage = Path(tempfile.mkdtemp(prefix=".agentreview-build-", dir=bundle.parent))
     try:
         staged = stage / "AgentReview.app"
-        _compile_bundle(staged, digest, portable=portable, universal=universal)
+        _compile_bundle(staged, digest, portable=portable, universal=universal, standalone=standalone)
         _verify_replacement(staged,requirement)
         _publish_bundle(staged, bundle)
     finally:
@@ -1133,7 +1130,7 @@ def build(
     return binary
 
 
-def _compile_bundle(bundle, digest, *, portable, universal):
+def _compile_bundle(bundle, digest, *, portable, universal, standalone=False):
     app = bundle / "Contents"
     binary = app / "MacOS/AgentReview"
     icns = app / "Resources/AppIcon.icns"
@@ -1154,7 +1151,7 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         "CFBundleName": "AgentReview",
         "CFBundleDisplayName": "AgentReview",
         "CFBundleShortVersionString": updater.current_version(),
-        "CFBundleVersion": "15",
+        "CFBundleVersion": "16",
         "CFBundlePackageType": "APPL",
         "CFBundleIconFile": "AppIcon",
         "CFBundleURLTypes": [{
@@ -1164,12 +1161,17 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
     }
+    if standalone:
+        plist_data["ARStandalone"] = True
+        plist_data["LSMinimumSystemVersion"] = "13.0"
     if not portable:
         plist_data["ARPythonPath"] = sys.executable
     (app / "Info.plist").write_bytes(plistlib.dumps(plist_data))
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "AgentReview"
-        cmd = ["/usr/bin/clang"]
+        cmd = ["/usr/bin/clang", "-DAR_PACKAGED=1"]
+        if standalone:
+            cmd.append("-mmacosx-version-min=13.0")
         if universal:
             cmd.extend(["-arch", "arm64", "-arch", "x86_64"])
         cmd.extend(
@@ -1208,6 +1210,10 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         shutil.copy2(out, binary)
         binary.chmod(0o755)
     identity = _resolve_codesign_identity(portable=portable)
+    if standalone:
+        from .bundle_build import embed
+
+        embed(bundle, universal=universal, identity=identity, version=plist_data["CFBundleShortVersionString"])
     sign_cmd = ["/usr/bin/codesign", "--force"]
     if identity.startswith("Developer ID Application:"):
         sign_cmd.extend(["--options", "runtime", "--timestamp"])
@@ -1219,11 +1225,11 @@ def _compile_bundle(bundle, digest, *, portable, universal):
         signed = subprocess.run(sign_cmd, check=False, timeout=25)
         sign_ok = signed.returncode == 0
         if not sign_ok and (
-            os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-"
+            standalone or os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-"
         ):
             signed.check_returncode()
     except subprocess.TimeoutExpired:
-        if os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-":
+        if standalone or os.getenv("AGENTREVIEW_CODESIGN_ID", "").strip() or identity == "-":
             raise
     if not sign_ok:
         for cstemp in (app / "MacOS").glob("*.cstemp"):
@@ -1240,20 +1246,21 @@ def build_dmg(output: Path | None = None, *, universal: bool = True) -> dict:
     """Package a portable AgentReview.app into a standard macOS drag-to-Applications DMG."""
     if sys.platform != "darwin":
         raise ValueError("DMG 打包仅支持 macOS")
+    profile = os.getenv("AGENTREVIEW_NOTARY_PROFILE")
+    if profile and not _resolve_codesign_identity(portable=True).startswith("Developer ID Application:"):
+        raise ValueError("公证需要 Developer ID Application 证书，已保留之前的安装包")
     out_path = (
         Path(output).expanduser().resolve()
         if output
         else (Path.cwd() / "dist/AgentReview-macOS.dmg").resolve()
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        out_path.unlink()
-
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(prefix=".agentreview-dmg-", dir=out_path.parent) as tmp:
+        packaged = Path(tmp) / "AgentReview-macOS.dmg"
         stage = Path(tmp) / "stage"
         stage.mkdir()
         app_bundle = stage / "AgentReview.app"
-        build(app_dir=app_bundle, force=True, portable=True, universal=universal)
+        build(app_dir=app_bundle, force=True, portable=True, universal=universal, standalone=True)
         (stage / "Applications").symlink_to("/Applications")
 
         rw_dmg = Path(tmp) / "AgentReview-rw.dmg"
@@ -1272,6 +1279,7 @@ def build_dmg(output: Path | None = None, *, universal: bool = True) -> dict:
             ],
             check=True,
             capture_output=True,
+            timeout=600,
         )
 
         mount_dir = Path(tmp) / "mnt"
@@ -1285,12 +1293,14 @@ def build_dmg(output: Path | None = None, *, universal: bool = True) -> dict:
                     "-readwrite",
                     "-noverify",
                     "-noautoopen",
+                    "-nobrowse",
                     "-mountpoint",
                     str(mount_dir),
                     str(rw_dmg),
                 ],
                 check=True,
                 capture_output=True,
+                timeout=120,
             )
             attached = True
             icns_src = app_bundle / "Contents/Resources/AppIcon.icns"
@@ -1329,33 +1339,35 @@ def build_dmg(output: Path | None = None, *, universal: bool = True) -> dict:
                 "-imagekey",
                 "zlib-level=9",
                 "-o",
-                str(out_path),
+                str(packaged),
             ],
             check=True,
             capture_output=True,
+            timeout=600,
         )
-
-    profile = os.getenv("AGENTREVIEW_NOTARY_PROFILE")
-    if profile:
-        subprocess.run(
-            [
-                "xcrun",
-                "notarytool",
-                "submit",
-                str(out_path),
-                "--keychain-profile",
-                profile,
-                "--wait",
-            ],
-            check=True,
-        )
-        subprocess.run(["xcrun", "stapler", "staple", str(out_path)], check=True)
-        subprocess.run(["xcrun", "stapler", "validate", str(out_path)], check=True)
+        identity = _resolve_codesign_identity(portable=True)
+        if identity.startswith("Developer ID Application:"):
+            subprocess.run(["/usr/bin/codesign", "--force", "--timestamp", "-s", identity, str(packaged)],
+                           check=True, timeout=25)
+        if profile:
+            submission = subprocess.run(
+                ["xcrun", "notarytool", "submit", str(packaged), "--keychain-profile", profile,
+                 "--wait", "--output-format", "json"], text=True, capture_output=True, check=True, timeout=1800,
+            )
+            reply = json.loads(submission.stdout)
+            if reply.get("status") != "Accepted":
+                raise RuntimeError(f"Apple 未接受本次公证，请检查提交记录 {reply.get('id', '')}")
+            for action in ("staple", "validate"):
+                subprocess.run(["xcrun", "stapler", action, str(packaged)], check=True, timeout=90)
+        subprocess.run(["/usr/bin/hdiutil", "verify", str(packaged)], check=True, capture_output=True, timeout=180)
+        os.replace(packaged, out_path)
     return {
         "dmg": str(out_path),
         "size_bytes": out_path.stat().st_size,
         "app_bundle": "AgentReview.app",
         "portable": True,
+        "standalone": True,
+        "notarized": bool(profile),
         "universal": universal,
     }
 
@@ -1388,8 +1400,12 @@ def check_bundle(bundle):
     """LaunchServices attributes the check to the app instead of a parent IDE."""
     with tempfile.TemporaryDirectory() as td:
         output = Path(td) / "check.json"
-        subprocess.run(["/usr/bin/open", "-W", "-n", "-g", str(bundle), "--args",
-                        "--check-out", str(output)], capture_output=True, timeout=10, check=True)
+        cmd = ["/usr/bin/open", "-W", "-n", "-g", str(bundle)]
+        for name in ("AGENTREVIEW_HOME", "AGENTREVIEW_CONFIG_HOME", "AGENTREVIEW_PORT"):
+            if os.getenv(name):
+                cmd.extend(["--env", f"{name}={os.environ[name]}"])
+        subprocess.run([*cmd, "--args", "--check-out", str(output)],
+                       capture_output=True, timeout=45, check=True)
         return json.loads(output.read_text(encoding="utf-8"))
 
 
@@ -1401,7 +1417,13 @@ def launch(local=False, check=False):
     bundle = build().parents[2]
     if check:
         return check_bundle(bundle)
-    env = dict(os.environ, AR_PYTHON=sys.executable)
+    env = dict(os.environ)
+    from .standalone import app_path
+
+    if app_path():
+        env.pop("AR_PYTHON", None)
+    else:
+        env["AR_PYTHON"] = sys.executable
     for key in ("AR_FIRST_RUN", "AR_MANUAL_ONLY"):
         env.pop(key, None)
     if local:
@@ -1428,6 +1450,7 @@ def launch(local=False, check=False):
             "AR_SHOW_CLIENT",
             "AR_MANUAL_ONLY",
             "AGENTREVIEW_HOME",
+            "AGENTREVIEW_CONFIG_HOME",
             "AGENTREVIEW_PORT",
             "T3CODE_THREAD_ID",
         ):
@@ -1457,7 +1480,11 @@ def launch(local=False, check=False):
 if __name__ == "__main__":
     try:
         data = json.load(sys.stdin)
-        if data.get("client"):
+        if data.get("runtime_check"):
+            from .standalone import app_path
+
+            print(json.dumps({"embedded": bool(app_path()), "version": updater.current_version()}))
+        elif data.get("client"):
             from .client import request
 
             print(json.dumps(request(data)))
@@ -1475,6 +1502,7 @@ if __name__ == "__main__":
                         "target": tid or "",
                         "label": agents.desktop_label(tid),
                         "first_run": not (agents.home() / "agent.json").exists(),
+                        "active_review": deliverable.get_active_review(),
                     }
                 )
             )

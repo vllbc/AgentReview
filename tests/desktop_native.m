@@ -295,6 +295,10 @@ static void testSelectionPriority(void) {
     runs=arReconcileText(mixed,@[[NSValue valueWithRect:NSMakeRect(63,103,159,17)],
                                  [NSValue valueWithRect:NSMakeRect(250,103,144,16)]]);
     if (runs.count!=2) exit(141);
+    // The same sentence can also have several ink runs split by wide word spaces.
+    runs=arReconcileText(mixed,@[[NSValue valueWithRect:NSMakeRect(63,103,165,17)],
+                                 [NSValue valueWithRect:NSMakeRect(240,103,154,16)]]);
+    if (runs.count!=1 || NSWidth([runs[0][@"rect"] rectValue])<330) exit(142);
     NSLog(@"Dense lines, adjacent contours, clickable AX controls, nested text and cropped metadata OK");
 }
 
@@ -416,6 +420,15 @@ static void testLiveElements(void) {
 
 static void testLiveCaptureAndQuickPopover(Desk *desk, NSImage *img) {
     NSString *savedTarget = desk.target;
+    desk.target = @"";
+    [desk showQuickNotePopoverForImage:img info:[NSMutableDictionary dictionary] quartzRect:NSMakeRect(140,140,240,120)];
+    BOOL copyAction=NO;
+    for (NSView *view in desk.quickNotePanel.contentView.subviews) {
+        if ([view isKindOfClass:NSButton.class] && [(NSButton *)view action]==@selector(quickNoteSendNow:))
+            copyAction=[[(NSButton *)view title] isEqual:L(@"复制",@"Copy")];
+    }
+    if (!copyAction) exit(183);
+    [desk dismissQuickNotePopover];
     desk.target = @"live-session";
     // 1. Inline Quick-Note Popover: show beside box, snapshot, type note, queue & continue
     NSMutableDictionary *info = [@{
@@ -681,9 +694,26 @@ static void testStartupReceipts(Desk *desk,NSData *png) {
     if (![desk saveQueueToDisk]) exit(74);
     NSDictionary *check=@{@"client":@"receipts",@"batches":[desk receiptBatches:desk.queue]};
     NSDictionary *receipts=[desk bridge:check][@"receipts"];
-    if (![receipts[key][@"id"] isEqual:reply[@"id"]] || ![desk applyReceipts:receipts]) exit(75);
+    if (![receipts[key][@"id"] isEqual:reply[@"id"]]) exit(75);
+    NSMutableDictionary *confirmed=[receipts[key] mutableCopy];
+    confirmed[@"delivery"]=@"received";
+    if (![desk applyReceipts:@{key:confirmed}]) exit(112);
     if (desk.queue.count!=1 || ![desk.queue.firstObject[@"text"] isEqual:@"stay here"]) exit(76);
     if ([desk applyReceipts:receipts] || ![desk discardQueueEntries:[desk.queue copy]]) exit(77);
+    NSArray *restart=arRestartArguments(@"/tmp/With spaces/AgentReview.app",
+        @{@"AR_MANUAL_ONLY":@"1",@"AGENTREVIEW_HOME":@"/tmp/profile one",@"AR_TARGET":@"wrong",
+          @"T3CODE_THREAD_ID":@"not a target",@"AGENTREVIEW_PORT":@"59141"},@"ScreenCapture");
+    if (![restart containsObject:@"AR_MANUAL_ONLY=1"] || ![restart containsObject:@"AGENTREVIEW_PORT=59141"] ||
+        ![restart containsObject:@"AGENTREVIEW_HOME=/tmp/profile one"] || ![restart containsObject:@"AR_RECHECK_PERMISSION=ScreenCapture"] ||
+        [restart containsObject:@"AR_TARGET=wrong"] || [restart containsObject:@"T3CODE_THREAD_ID=not a target"]) exit(161);
+    [desk.queue addObject:[@{@"text":@"draft across restart",@"target":@"B",@"safe_queue":@YES,@"png":png} mutableCopy]];
+    if (![desk prepareForRestart]) exit(162);
+    [desk.queue removeAllObjects];
+    [desk loadQueueFromDisk];
+    if (desk.queue.count!=1 || ![desk.queue.firstObject[@"target"] isEqual:@"B"] ||
+        ![desk.queue.firstObject[@"text"] isEqual:@"draft across restart"] ||
+        ![arReadQueueImage(desk.queue.firstObject,NO) isEqual:png]) exit(163);
+    if (![desk discardQueueEntries:[desk.queue copy]]) exit(164);
     setenv("AR_MANUAL_ONLY","1",1);
     [desk applyQuickReceiverDict:@{@"target":@"wrong",@"label":@"not allowed"}];
     if ([desk currentDestination].length || ![desk.target isEqual:@"B"]) exit(78);
@@ -735,6 +765,96 @@ static void testRecovery(Desk *desk,NSData *png) {
     desk.queueReadOnly=NO;
     desk.recoveryDirectory=nil;
     NSLog(@"Damaged index, partial batch quarantine, missing file and unsafe link recovery OK");
+}
+
+static NSView *practiceID(NSView *view, NSString *name) {
+    if ([view.identifier isEqual:name]) return view;
+    for (NSView *sub in view.subviews) {
+        NSView *found=practiceID(sub,name);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void practiceShot(NSView *root,NSString *name) {
+    if (!getenv("AR_TEST_SHOTS")) return;
+    [root displayIfNeeded];
+    NSBitmapImageRep *rep=[root bitmapImageRepForCachingDisplayInRect:root.bounds];
+    [root cacheDisplayInRect:root.bounds toBitmapImageRep:rep];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:[NSString stringWithFormat:@"%s/%@.png",getenv("AR_TEST_SHOTS"),name] atomically:YES];
+}
+
+static void testPractice(Desk *desk, BOOL click) {
+    NSString *oldTarget=desk.target;
+    desk.target=@"must-not-send";
+    NSArray *queue=[desk.queue copy];
+    NSData *draft=[NSData dataWithContentsOfFile:desk.draftFile];
+    NSInteger clipboard=NSPasteboard.generalPasteboard.changeCount;
+    __block NSInteger step=0;
+    NSString *note=L(@"把按钮改成「查看报告」",@"Rename the button to ‘View report’");
+    NSTimer *timer=[NSTimer timerWithTimeInterval:0.12 repeats:YES block:^(NSTimer *tick) {
+        NSWindow *win=NSApp.modalWindow;
+        NSView *root=win.contentView;
+        if (!root) return;
+        switch (step++) {
+        case 0: {
+            NSView *area=practiceID(root,@"practiceSelection");
+            if (!area || desk.activeCanvas || !desk.busy) exit(151);
+            NSPoint start=[area convertPoint:click ? NSMakePoint(450,61) : NSMakePoint(480,110) toView:nil];
+            NSPoint end=click ? start : [area convertPoint:NSMakePoint(140,16) toView:nil];
+            [area mouseDown:dragEvent(win,NSEventTypeLeftMouseDown,start.x,start.y)];
+            if (!click) [area mouseDragged:dragEvent(win,NSEventTypeLeftMouseDragged,end.x,end.y)];
+            practiceShot(root,click ? @"practice_click" : @"practice_drag");
+            [area mouseUp:dragEvent(win,NSEventTypeLeftMouseUp,end.x,end.y)];
+            break;
+        }
+        case 1:
+            if (!desk.activeCanvas || !desk.composeActiveInfo[@"practice"] || [desk.composeActiveInfo[@"target"] length] ||
+                desk.composeActiveInfo[@"review_context"] || !desk.composeQueueBtn.hidden || !desk.composeMdBtn.hidden) exit(152);
+            if (!click) {
+                if (fabs(desk.activeCanvas.image.size.width/desk.activeCanvas.image.size.height-340./94.)>0.05) exit(153);
+                [tick invalidate];
+                [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+                break;
+            }
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+            break;
+        case 2:
+            if (!desk.composeValLabel.stringValue.length) exit(154);
+            desk.activeField.stringValue=note;
+            [desk controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
+                                                                    object:desk.activeField]];
+            if (desk.composeValLabel.stringValue.length) exit(160);
+            practiceShot(root,@"practice_note");
+            [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
+            break;
+        case 3:
+            if (!practiceID(root,@"practiceResult")) exit(155);
+            practiceShot(root,@"practice_result");
+            [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+            break;
+        case 4:
+            if (![desk.activeField.stringValue isEqual:note]) exit(156);
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+            break;
+        case 5:
+            if (!practiceID(root,@"practiceResult")) exit(157);
+            [tick invalidate];
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+            break;
+        default: exit(158);
+        }
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+    [desk practiceCapture:nil];
+    [timer invalidate];
+    NSData *after=[NSData dataWithContentsOfFile:desk.draftFile];
+    if (step!=(click ? 6 : 2) || desk.activeCanvas || desk.busy || desk.sending ||
+        ![desk.target isEqual:@"must-not-send"] || ![desk.queue isEqual:queue] ||
+        ((draft || after) && ![draft isEqual:after]) || clipboard!=NSPasteboard.generalPasteboard.changeCount) exit(159);
+    desk.target=oldTarget;
+    NSLog(@"Private practice selection, note validation, preview and cancel OK");
 }
 
 static void testMovie(Desk *desk) {
@@ -911,6 +1031,8 @@ int main(void) {
           testLiveCaptureAndQuickPopover(desk,img);
           desk.target = nil;
           NSLog(@"Queue isolation and restart OK");
+          testPractice(desk,NO);
+          testPractice(desk,YES);
           testMovie(desk);
           respond(NSAlertSecondButtonReturn);
           [desk compose:img info:[NSMutableDictionary dictionary]];

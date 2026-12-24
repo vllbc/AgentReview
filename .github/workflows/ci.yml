@@ -40,18 +40,22 @@ jobs:
       - run: uv build
   macos-native:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"
       - run: uv sync --frozen --python 3.13
       - run: .venv/bin/python -m pytest -q tests/test_desktop.py tests/test_client.py tests/test_discovery.py tests/test_inbox.py tests/test_lifecycle.py tests/test_installer.py tests/test_updater.py tests/test_safety.py
       - name: Native light and dark smoke tests
         run: |
           .venv/bin/python tests/desktop_native.py
-          AR_TEST_DARK=1 .venv/bin/python tests/desktop_native.py
-      - name: Compile and verify the staged app
+          AR_TEST_DARK=1 AR_TEST_EN=1 .venv/bin/python tests/desktop_native.py
+          .venv/bin/python tests/selection_benchmark.py --runs 3 --check
+      - name: Compile and verify the self-contained app
         run: |
-          .venv/bin/python -c 'from pathlib import Path; from agentreview.desktop import build; build(app_dir=Path("dist/AgentReview.app").resolve(),force=True,universal=True)'
+          .venv/bin/python -c 'from pathlib import Path; from agentreview.desktop import build; build(app_dir=Path("dist/AgentReview.app").resolve(),force=True,portable=True,universal=True,standalone=True)'
           codesign --verify --deep --strict dist/AgentReview.app
+          .venv/bin/python tests/standalone_smoke.py dist/AgentReview.app
           lipo dist/AgentReview.app/Contents/MacOS/AgentReview -verify_arch arm64 x86_64

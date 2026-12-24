@@ -368,7 +368,7 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     brandBadge.cornerRadius = 7.5;
     NSTextField *brand = caption(side, @"AgentReview", NSMakeRect(49, 43, 114, 20), 14, YES);
     brand.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: @"0.6"];
+    NSString *verTag = [NSString stringWithFormat:@"v%@", self.appVersion ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.8.0"];
     NSTextField *verLbl = caption(side, verTag, NSMakeRect(sw - 64, 46, 48, 16), 10.5, NO);
     verLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
     verLbl.textColor = NSColor.tertiaryLabelColor;
@@ -490,11 +490,15 @@ static BOOL sessionsListChanged(NSArray *a, NSArray *b) {
     card.borderWidth=1.0;
     card.identifier=@"gettingStarted";
     [view addSubview:card];
-    caption(card,L(@"先试一次批注",@"Try your first annotation"),
+    caption(card,L(@"先试一次 · 无需授权，练习不会发送",@"Practice privately without permissions"),
         NSMakeRect(16,10,w-80,20),14.5,YES).textColor=NSColor.labelColor;
-    NSString *hint=L(@"先选接收对话，再按 ⌥⇧A 试一次。练习只在本机进行，截图时才授权。",
-                     @"Choose a conversation, then press ⌥⇧A. Practice stays local and asks for screen access only when needed.");
+    BOOL copyOnly=getenv("AR_MANUAL_ONLY") || [self.selectedAgent[@"id"] isEqual:@"manual"];
+    NSString *format=copyOnly
+        ? L(@"%@ 框选 → 写意见 → ⌘↩ 复制",@"%@ to select → add a note → ⌘↩ to copy")
+        : L(@"选对话 → %@ 框选并写意见 → ⌘↩ 发送",@"Choose a chat → %@ to annotate → ⌘↩ to send");
+    NSString *hint=[NSString stringWithFormat:format,arCaptureShortcut()];
     NSTextField *help=caption(card,hint,NSMakeRect(16,32,w-52,17),11.5,NO);
+    help.identifier=@"firstRunSteps";
     help.toolTip=hint;
     actionBtn(card,L(@"开始练习",@"Start practice"),NSMakeRect(16,56,112,28),self,
         @selector(practiceCapture:),ARBtnTint,@"play.fill");
@@ -1172,7 +1176,12 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     [self stopLiveSessionsTimer];
     self.showingSettings = NO;
     self.showingHistory = YES;
+    NSString *requested=[sender isKindOfClass:NSString.class] ? sender : nil;
     self.selectedHistoryIndex = -1;
+    if (requested.length) {
+        self.historyFilter=0;
+        self.historySearch.stringValue=@"";
+    }
     [self drawSidebar];
     if (self.historyItems.count) {
         // 0 ms instant render of cached history while refreshing silently over warm RPC
@@ -1188,14 +1197,14 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     [self clientRequest:@{@"client" : @"history", @"limit" : @100}
                    done:^(NSDictionary *reply) {
                      NSArray *fresh = reply[@"items"] ?: @[];
-                     if (self.historyItems.count && [self.historyItems isEqualToArray:fresh] &&
+                     if (!requested.length && self.historyItems.count && [self.historyItems isEqualToArray:fresh] &&
                          self.selectedHistoryIndex < 0)
                          return;
                      NSString *openID =
                          (self.selectedHistoryIndex >= 0 &&
                           self.selectedHistoryIndex < (NSInteger)self.historyItems.count)
                              ? (self.historyItems[self.selectedHistoryIndex][@"id"] ?: @"")
-                             : @"";
+                             : requested;
                      self.historyItems = fresh;
                      if (openID.length) {
                          NSInteger matchedIdx = -1;
@@ -1209,6 +1218,13 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
                      }
                      [self drawHistory];
                    }];
+}
+- (void)openHistorySource:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count ||
+        sender.tag != self.selectedHistoryIndex) return;
+    NSDictionary *item = self.historyItems[sender.tag];
+    if ([item[@"id"] length] && [item[@"kind"] isEqual:@"document"] && [item[@"version"] integerValue]>0)
+        [self openReviewFile:item[@"id"] version:item[@"version"]];
 }
 - (void)openHistoryDetail:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
@@ -1263,22 +1279,27 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
 
     NSDictionary *lease = [item[@"lease"] isKindOfClass:NSDictionary.class] ? item[@"lease"] : nil;
     BOOL claimed = [lease[@"worker"] length] && [lease[@"expires"] doubleValue] > NSDate.date.timeIntervalSince1970;
-    BOOL hasTarget = self.target.length > 0;
+    BOOL hasTarget = self.target.length > 0 && !getenv("AR_MANUAL_ONLY");
+    BOOL uncertain = [item[@"delivery"] isEqual:@"uncertain"];
+    BOOL missing = [item[@"attachment_missing"] boolValue];
+    BOOL retryable = !missing && !claimed && ![item[@"tracked"] boolValue] && [item[@"batch"] length] &&
+        (uncertain || [item[@"delivery"] isEqual:@"blocked"]);
+    BOOL sameReceiver = hasTarget && [item[@"receiver_hash"] isEqual:arImageDigest([self.target dataUsingEncoding:NSUTF8StringEncoding])];
+    BOOL choose = retryable && (!hasTarget || sameReceiver);
     ARActionButton *resendBtn =
-        actionBtn(v, [item[@"delivery"] isEqual:@"uncertain"]
-                         ? L(@"检查后重试", @"Check & retry")
-                         : L(@"重发", @"Resend"),
-                  NSMakeRect(btnRight - 76, 28, 76, 28), self, @selector(resendHistoryRow:),
-                  ARBtnTint, @"paperplane.fill");
+        actionBtn(v, choose ? L(@"换对话", @"Switch") : (hasTarget && !sameReceiver ? L(@"转交", @"Move") : L(@"重发", @"Resend")),
+                  NSMakeRect(btnRight - 76, 28, 76, 28), self, choose ? @selector(refreshCatalog:) : @selector(resendHistoryRow:),
+                  ARBtnTint, choose ? nil : @"paperplane.fill");
     resendBtn.tag = idx;
-    resendBtn.enabled = hasTarget && ![item[@"status"] isEqual:@"transferred"] && ![item[@"status"] isEqual:@"returned"];
-    resendBtn.toolTip = hasTarget
-                            ? ([item[@"delivery"] isEqual:@"uncertain"]
-                                   ? L(@"先检查原对话是否收到，再重新投递",
-                                       @"Check the original conversation before retrying")
-                                   : [NSString stringWithFormat:L(@"重新发给 %@", @"Resend to %@"),
-                                                                self.label ?: @""])
-                            : L(@"先绑定接收者后再重发", @"Select an active receiver first");
+    resendBtn.enabled = (hasTarget || choose) && !getenv("AR_MANUAL_ONLY") && ![item[@"delivery"] isEqual:@"sending"] &&
+        ![item[@"status"] isEqual:@"transferred"] && ![item[@"status"] isEqual:@"returned"];
+    resendBtn.toolTip = choose ? L(@"选择其他接收对话后，在这里转交", @"Pick another chat, then return here to transfer") :
+        hasTarget ? [NSString stringWithFormat:L(@"发送给 %@", @"Send to %@"),self.label ?: @""] :
+                    L(@"先选择接收对话", @"Select a chat first");
+    if (missing) {
+        resendBtn.enabled=NO;
+        resendBtn.toolTip=L(@"附件缺失，请重新批注", @"Missing attachment. Annotate again.");
+    }
     if (claimed) {
         resendBtn.title = L(@"收回", @"Recall");
         resendBtn.action = @selector(releaseHistoryWork:);
@@ -1344,9 +1365,47 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
 
     CGFloat listH = MAX(160, H - 96);
     NSScrollView *scroll = scroller(v, NSMakeRect(pad, 84, W - pad * 2, listH));
+    self.historyScroll = scroll;
     NSView *doc = scroll.documentView;
     CGFloat cardW = W - pad * 2;
     CGFloat y = 4;
+
+    if (missing) {
+        BOOL file=[item[@"kind"] isEqual:@"document"];
+        ARCardView *card=cardBox(doc,NSMakeRect(0,y,cardW,68));
+        CGFloat w=cardW-(file ? 155 : 28);
+        caption(card,L(@"附件缺失，已停止重发",@"Attachment missing. Resend paused."),
+            NSMakeRect(14,10,w,20),13,YES).textColor=NSColor.systemOrangeColor;
+        caption(card,L(@"请核对内容并重新批注。原意见仍保存在下方。",@"Check the source and annotate again. Your notes are below."),
+            NSMakeRect(14,35,w,19),12,NO);
+        if (file) {
+            ARActionButton *open=actionBtn(card,L(@"打开文件",@"Open file"),NSMakeRect(cardW-135,19,122,30),
+                self,@selector(openHistorySource:), ARBtnPrimary,@"doc");
+            open.identifier=@"openMissingSource";
+            open.tag=idx;
+        }
+        y+=78;
+    } else if (retryable) {
+        ARCardView *card=cardBox(doc,NSMakeRect(0,y,cardW,68));
+        NSString *title = uncertain ? L(@"结果未知，先检查原对话", @"Check whether the original chat received this")
+                                    : L(@"未发出，连接恢复后可重试", @"Not sent. Retry after reconnecting.");
+        caption(card,title,NSMakeRect(14,10,cardW-162,20),13,YES);
+        NSString *hint=[item[@"delivery_error"] length] ? item[@"delivery_error"] :
+            L(@"重试只发回原对话，保留原批次。", @"Retry keeps the same chat and batch.");
+        caption(card,hint,NSMakeRect(14,35,cardW-162,19),12,NO).toolTip=hint;
+        ARActionButton *retry=actionBtn(card, uncertain ? L(@"检查后重试", @"Check & retry") : L(@"重试原对话", @"Retry original"),
+            NSMakeRect(cardW-135,19,122,30),self,@selector(retryOriginal:),ARBtnPrimary,nil);
+        retry.identifier=@"retryOriginal";
+        retry.tag=idx;
+        retry.enabled=!self.sending && !getenv("AR_MANUAL_ONLY");
+        y+=78;
+    } else if ([item[@"delivery"] isEqual:@"received"] && !claimed && ![item[@"tracked"] boolValue]) {
+        NSTextField *confirmed=caption(doc,L(@"已收到这批批注，等待处理结果", @"Feedback received. Waiting for the result."),
+            NSMakeRect(2,y,cardW-4,20),13,YES);
+        confirmed.identifier=@"receiptConfirmed";
+        confirmed.textColor=NSColor.systemGreenColor;
+        y+=29;
+    }
 
     NSDictionary *retention = item[@"retention"];
     if (retention) {
@@ -1579,6 +1638,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             @"failed":L(@"处理失败",@"Failed"), @"ready":L(@"已处理",@"Ready"), @"verified":L(@"已对比",@"Compared"),
             @"completed":L(@"处理完成",@"Completed"), @"revision":L(@"已交付修订",@"Revised"),
             @"accepted":L(@"已通过",@"Accepted"), @"rejected":L(@"已打回",@"Rejected"), @"reopened":L(@"重新打开",@"Reopened"),
+            @"delivery_received":L(@"已确认收到批注",@"Receipt confirmed"),
             @"delivery_queued":L(@"已排队",@"Queued"), @"delivery_sent":L(@"已投递",@"Sent"), @"delivery_launched":L(@"已启动接收程序",@"Launched"),
             @"delivery_blocked":L(@"未发出",@"Blocked"), @"delivery_uncertain":L(@"待确认投递",@"Check delivery")
         };
@@ -1782,6 +1842,9 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         } else if ([item[@"tracked"] boolValue]) {
             statusLabel = L(@"待领取", @"Open");
             statusColor = aaAmber;
+        } else if ([item[@"delivery"] isEqual:@"received"]) {
+            statusLabel=L(@"已收到",@"Received");
+            statusColor=aaGreen;
         } else if ([item[@"delivery"] isEqual:@"queued"]) {
             statusLabel=L(@"已排队",@"Queued");
             statusColor=arAccentBlue();
@@ -1794,7 +1857,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             statusLabel = L(@"本地", @"Local");
             statusColor = NSColor.secondaryLabelColor;
         } else if ([item[@"delivery"] isEqual:@"blocked"] || [item[@"delivery"] isEqual:@"uncertain"]) {
-            statusLabel = L(@"待确认", @"Pending");
+            statusLabel = [item[@"delivery"] isEqual:@"blocked"] ? L(@"未发出", @"Blocked") : L(@"待确认", @"Check");
             statusColor = aaAmber;
         }
         pillBadge(r, statusLabel, NSMakeRect(rowW - 196, 27, 58, 20), statusColor,
@@ -1846,8 +1909,8 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             empty,
             q.length ? L(@"试试其他关键词，或按 Esc 清空搜索。",
                          @"Try another keyword, or press Esc to clear search.")
-                     : L(@"在任意窗口按下 ⌥⇧A 点选或框选，即可将视觉修改意见发给 AI。",
-                         @"Press ⌥⇧A in any window to capture, mark up, and send visual feedback."),
+                     : [NSString stringWithFormat:L(@"在任意窗口按 %@ 点选或框选，再写下修改意见。",
+                         @"Press %@ in any window to select an area and add a note."),arCaptureShortcut()],
             NSMakeRect(20, 96, rowW - 40, 18), 12.5, NO);
         es.alignment = NSTextAlignmentCenter;
     }
@@ -1902,6 +1965,36 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         if (self.showingHistory) [self drawHistory];
     }];
 }
+- (void)handleHistoryActivity:(NSNotification *)notification {
+    if (!self.showingHistory || !self.client.visible) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(syncVisibleHistory) object:nil];
+    [self performSelector:@selector(syncVisibleHistory) withObject:nil afterDelay:0.2];
+}
+- (void)syncVisibleHistory {
+    if (!self.showingHistory || !self.client.visible || self.binding || NSApp.modalWindow) return;
+    NSUInteger load=self.loadID;
+    [self performClientAction:@{@"client":@"history", @"limit":@100} done:^(NSDictionary *reply) {
+        NSArray *fresh=reply[@"items"];
+        if (load!=self.loadID || !self.showingHistory || !self.client.visible || NSApp.modalWindow ||
+            ![fresh isKindOfClass:NSArray.class] || [self.historyItems isEqual:fresh]) return;
+        NSPoint pos=self.historyScroll.contentView.bounds.origin;
+        NSInteger idx=self.selectedHistoryIndex;
+        if (idx>=0 && idx<(NSInteger)self.historyItems.count) {
+            NSString *rid=self.historyItems[idx][@"id"];
+            NSUInteger match=[fresh indexOfObjectPassingTest:^BOOL(NSDictionary *row, NSUInteger n, BOOL *stop) {
+                return [row[@"id"] isEqual:rid];
+            }];
+            if (match==NSNotFound) return;
+            self.selectedHistoryIndex=(NSInteger)match;
+            self.historyItems=fresh;
+            [self drawHistory];
+        } else {
+            self.historyItems=fresh;
+            [self drawHistoryListRows]; // Retain focus and marked text in the search field.
+        }
+        [self.historyScroll.documentView scrollPoint:pos];
+    }];
+}
 - (void)refreshHistoryWork:(id)sender {
     if (self.selectedHistoryIndex < 0 || self.selectedHistoryIndex >= (NSInteger)self.historyItems.count) return;
     NSString *rid = self.historyItems[self.selectedHistoryIndex][@"id"];
@@ -1934,6 +2027,24 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             [self refreshHistoryWork:nil];
         }];
 }
+- (void)retryOriginal:(NSButton *)sender {
+    if (self.sending || getenv("AR_MANUAL_ONLY") || sender.tag<0 || sender.tag>=(NSInteger)self.historyItems.count) return;
+    NSDictionary *item=self.historyItems[sender.tag];
+    BOOL uncertain=[item[@"delivery"] isEqual:@"uncertain"];
+    if (!uncertain && ![item[@"delivery"] isEqual:@"blocked"]) return;
+    NSAlert *prompt=[NSAlert new];
+    prompt.messageText=[NSString stringWithFormat:L(@"重试发送到 %@？",@"Retry delivery to %@?"),
+        item[@"receiver_label"] ?: item[@"agent"] ?: @""];
+    prompt.informativeText=uncertain ?
+        L(@"先确认原对话没有收到。这次会沿用原批次，重复发送仍可能让助手做两次。",
+          @"Check the original chat first. This keeps the batch ID, but the assistant could still act twice.") :
+        L(@"只会重试原对话，不会改发到其他会话。",@"Only the original conversation will receive this retry.");
+    [prompt addButtonWithTitle:L(@"取消",@"Cancel")];
+    [prompt addButtonWithTitle:uncertain ? L(@"确认没收到，重试",@"Missing, retry") : L(@"重试",@"Retry")];
+    if ([prompt runModal]!=NSAlertSecondButtonReturn || self.sending) return;
+    [self sendHistoryAction:@{@"client":@"retry_delivery",@"id":item[@"id"],@"batch":item[@"batch"],
+        @"revision":item[@"revision"] ?: @"",@"confirmed":@(uncertain)} sender:sender same:YES];
+}
 - (void)resendHistoryRow:(NSButton *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.historyItems.count)
         return;
@@ -1941,7 +2052,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *rid = item[@"id"] ?: @"";
     if (!rid.length || !self.target.length)
         return;
-    NSString *target=[self currentDestination];
+    NSString *target=self.target;
     if (!target.length || self.sending || [item[@"status"] isEqual:@"transferred"]) return;
     BOOL same=[item[@"receiver_hash"] isEqual:arImageDigest([target dataUsingEncoding:NSUTF8StringEncoding])];
     NSAlert *confirm = [NSAlert new];
@@ -1961,13 +2072,17 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     confirm.informativeText=[NSString stringWithFormat:@"%@ %@%@",scope,handling,files];
     [confirm addButtonWithTitle:L(@"取消",@"Cancel")];
     [confirm addButtonWithTitle:same ? L(@"重发",@"Resend") : L(@"转交",@"Transfer")];
-    if ([confirm runModal]!=NSAlertSecondButtonReturn || ![target isEqual:[self currentDestination]]) return;
+    if ([confirm runModal]!=NSAlertSecondButtonReturn || ![target isEqual:self.target] || self.sending) return;
+    [self sendHistoryAction:@{@"client":@"resend_history",@"id":rid,@"target":target,@"revision":item[@"revision"] ?: @""}
+        sender:sender same:same];
+}
+- (void)sendHistoryAction:(NSDictionary *)command sender:(NSButton *)sender same:(BOOL)same {
     self.sending=YES;
     sender.enabled=NO;
     NSString *title=sender.title;
     sender.title=L(@"发送中…",@"Sending…");
     [self updateBadgeTitle];
-    [self performClientAction:@{@"client":@"resend_history",@"id":rid,@"target":target,@"revision":item[@"revision"] ?: @""}
+    [self performClientAction:command
         done:^(NSDictionary *reply) {
             self.sending=NO;
             [self updateBadgeTitle];
@@ -1979,6 +2094,8 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             } else if (![reply[@"ok"] boolValue]) {
                 alert(L(@"投递未确认",@"Check delivery"),reply[@"delivery_error"] ?:
                     L(@"请在最近发送中查看结果。",@"See History for the result."));
+            } else if ([reply[@"delivery"] isEqual:@"received"]) {
+                [self flashDockToast:L(@"✓ 已确认收到批注",@"✓ Feedback received")];
             } else if ([reply[@"delivery"] isEqual:@"queued"]) {
                 [self flashDockToast:L(@"已排队 · 等待处理",@"Queued · Awaiting processing")];
             } else if ([reply[@"delivery"] isEqual:@"launched"]) {
@@ -2151,19 +2268,39 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
             11, YES)
         .textColor = NSColor.tertiaryLabelColor;
     y += 20;
-    self.lastScreenGrant = CGPreflightScreenCaptureAccess();
+    self.lastScreenGrant = [self hasScreenPermissionForDock];
     self.lastAXGrant = AXIsProcessTrusted();
     NSColor *aaGreen = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0],
                                       [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]);
     NSColor *aaAmber = arDynamicColor([NSColor colorWithRed:0.706 green:0.325 blue:0.035 alpha:1.0],
                                       [NSColor colorWithRed:0.984 green:0.749 blue:0.141 alpha:1.0]);
+    BOOL screenPending=[self.pendingPermission isEqual:@"ScreenCapture"] && !self.lastScreenGrant;
+    BOOL axPending=[self.pendingPermission isEqual:@"Accessibility"] && !self.lastAXGrant;
+    if (screenPending || axPending) {
+        savedY=0;
+        ARCardView *help=cardBox(body, NSMakeRect(pad,y,bw,100));
+        help.identifier=@"permissionRecovery";
+        caption(help,screenPending ? L(@"屏幕录制还没生效",@"Screen access is still off") :
+                L(@"辅助功能还没生效",@"Accessibility is still off"),
+                NSMakeRect(ip,10,bw-ip*2,19),13,YES);
+        NSString *guide=L(@"如果开关已打开，先重新检测。重启会保留待发批注。",
+                          @"Already enabled? Check again. A restart keeps queued notes.");
+        caption(help,guide,NSMakeRect(ip,31,bw-ip*2,18),12,NO).toolTip=guide;
+        actionBtn(help,L(@"重新检测",@"Check again"),NSMakeRect(ip,57,123,29),self,
+                  @selector(recheckPermission:),ARBtnPrimary,@"arrow.clockwise").identifier=@"permissionRecheck";
+        actionBtn(help,L(@"保存并重启",@"Save & restart"),NSMakeRect(ip+132,57,139,29),self,
+                  @selector(relaunch:),ARBtnSecondary,@"arrow.triangle.2.circlepath").identifier=@"permissionRestart";
+        actionBtn(help,L(@"从剪贴板开始",@"Use clipboard"),NSMakeRect(ip+280,57,143,29),self,
+                  @selector(pasteShot:),ARBtnGhost,@"doc.on.clipboard").identifier=@"permissionClipboard";
+        y+=110;
+    }
     ARCardView *permCard = cardBox(body, NSMakeRect(pad, y, bw, 156));
     for (int i = 0; i < 2; i++) {
         CGFloat ry = i * 52;
         BOOL ok = i ? self.lastAXGrant : self.lastScreenGrant;
         NSString *rTitle = i ? L(@"辅助功能", @"Accessibility") : L(@"屏幕录制", @"Screen Recording");
-        NSString *rSub = i ? L(@"悬停元素吸附与滚屏穿透（可选）", @"Element snapping & scroll passthrough (optional)")
-                           : L(@"桌面截图、标注与选区录屏必需", @"Required for screenshots, markup, and recordings");
+        NSString *rSub = i ? L(@"可选，用于吸附元素和滚屏", @"Optional for snapping and scrolling")
+                           : L(@"仅截屏和录屏需要，剪贴板可直接用", @"Only for screenshots and recordings");
         caption(permCard, rTitle, NSMakeRect(ip, ry + 8, 140, 18), 13, YES).textColor = NSColor.labelColor;
         if (!ok) {
             CGFloat tW = ceil([rTitle sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width);
@@ -2187,24 +2324,27 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         }
         hairline(permCard, ip, ry + 52, bw - ip * 2);
     }
-    NSString *sigTitle = L(@"更新后保留权限", @"Keep permissions after updates");
-    caption(permCard, sigTitle, NSMakeRect(ip, 112, 140, 18), 13, YES)
+    BOOL standalone=[self isStandalone];
+    NSString *sigTitle = standalone ? L(@"独立安装版",@"Standalone app") : L(@"更新后保留权限", @"Keep permissions after updates");
+    caption(permCard, sigTitle, NSMakeRect(ip, 112, bw-ip*2-155, 18), 13, YES)
         .textColor = NSColor.labelColor;
     if (!self.signingStable && !self.signingNeedsRestart) {
         CGFloat stW = ceil([sigTitle sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width);
         pillBadge(permCard, L(@"临时签名", @"Ad-hoc"), NSMakeRect(ip + stW + 8, 112, 62, 18),
                   aaAmber, [aaAmber colorWithAlphaComponent:0.14]);
     }
-    caption(permCard, L(@"建议在授权前设置，更新应用后保留系统权限",
-                        @"Keep macOS permissions across app rebuilds"),
-            NSMakeRect(ip, 131, bw - ip * 2 - 150, 16), 11.5, NO);
+    NSString *signHelp=standalone ?
+          L(@"无需本地签名。若更新后授权失效，可在上方修复。",@"No local signing needed. Use Fix if a grant stops working.") :
+          L(@"建议在授权前设置，更新应用后保留系统权限",@"Keep macOS permissions across app rebuilds");
+    caption(permCard,signHelp,NSMakeRect(ip, 131, bw - ip * 2 - (standalone ? 0 : 150), 16), 11.5, NO)
+        .identifier=standalone ? @"standaloneSigning" : @"localSigning";
     if (self.signingNeedsRestart) {
         actionBtn(permCard, L(@"重启生效", @"Restart"), NSMakeRect(bw - ip - 136, 116, 136, 28),
                   self, @selector(relaunch:), ARBtnPrimary, @"arrow.clockwise");
     } else if (self.signingStable) {
         pillBadge(permCard, L(@"● 持久化签名", @"● Persistent"), NSMakeRect(bw - ip - 94, 120, 94, 20),
                   aaGreen, [aaGreen colorWithAlphaComponent:0.13]);
-    } else {
+    } else if (!standalone) {
         ARActionButton *sigBtn =
             actionBtn(permCard,
                       self.settingUpSigning ? L(@"配置中…", @"Setting up…")
@@ -2212,6 +2352,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
                       NSMakeRect(bw - ip - 136, 116, 136, 28), self, @selector(setupSigningNow:),
                       ARBtnPrimary, @"checkmark.seal.fill");
         sigBtn.enabled = !self.settingUpSigning;
+        sigBtn.identifier=@"setupSigning";
     }
     y += 156 + 14;
 
@@ -2502,7 +2643,7 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
     NSString *curVer =
         self.updateInfo[@"current"] ?: self.appVersion
             ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
-            ?: @"0.7.8";
+            ?: @"0.8.0";
     BOOL hasUpd = [self.updateInfo[@"has_update"] boolValue];
     BOOL canAuto = [self.updateInfo[@"can_auto_update"] boolValue];
     NSString *latestVer = self.updateInfo[@"latest"] ?: @"";
@@ -2586,10 +2727,16 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
                            @"FFmpeg: %@ · Relaunch after changing macOS permissions"),
                          self.hasFfmpeg ? L(@"已就绪", @"Ready")
                                         : L(@"未安装（录屏将保存为 .mov）", @"Not installed")];
+    if (screenPending || axPending)
+        envInfo=L(@"不方便授权？用示例图在本机练习。",@"Prefer to skip access? Try a local sample.");
     NSTextField *envLbl = caption(footBar, envInfo, NSMakeRect(pad, 22, bw - 134, 20), 12.0, NO);
     envLbl.textColor = NSColor.secondaryLabelColor;
-    actionBtn(footBar, L(@"重启应用", @"Relaunch"), NSMakeRect(W - pad - 116, 16, 116, 30), self,
-              @selector(relaunch:), ARBtnSecondary, @"arrow.triangle.2.circlepath");
+    if (screenPending || axPending)
+        actionBtn(footBar,L(@"本地练习",@"Practice"),NSMakeRect(W-pad-116,16,116,30),self,
+                  @selector(practiceCapture:),ARBtnSecondary,@"play.fill");
+    else
+        actionBtn(footBar, L(@"重启应用", @"Relaunch"), NSMakeRect(W - pad - 116, 16, 116, 30), self,
+                  @selector(relaunch:), ARBtnSecondary, @"arrow.triangle.2.circlepath");
 }
 - (void)toggleLaunchAtLogin:(NSSwitch *)sw {
     if (@available(macOS 13.0, *)) {
@@ -2734,13 +2881,9 @@ static NSString *arDeliveryNoticeForSession(NSDictionary *item) {
         [self general:nil];
 }
 - (void)setupSigningNow:(id)sender {
-    if (self.settingUpSigning || self.signingNeedsRestart)
+    if ([self isStandalone] || self.settingUpSigning || self.signingNeedsRestart)
         return;
-    if (self.sending || self.binding || self.recSession || self.queue.count) {
-        alert(L(@"暂时无法重启", @"Cannot restart yet"),
-              L(@"请先完成录制和待发批注。", @"Finish recording and pending feedback first."));
-        return;
-    }
+    if (![self prepareForRestart]) return;
     if (sender) {
         NSAlert *a = [NSAlert new];
         a.messageText = L(@"让更新后继续保留系统授权？", @"Keep system access after updates?");

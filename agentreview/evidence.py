@@ -255,44 +255,48 @@ def match_bound_document(
     from . import server, structure
 
     pages: dict[int, list[dict]] = {}
-    with suppress(Exception), server.db() as con:
-        rows = con.execute(
+    count = 0
+    with server.db() as con:
+        row = con.execute(
+            "SELECT json_extract(data, ?) FROM reviews WHERE id=?",
+            (f"$.versions[{int(version or 1)-1}].pages", review_id),
+        ).fetchone()
+        if row:
+            count = int(row[0] or 0)
+        for pnum, raw in con.execute(
             "SELECT p, data FROM structures WHERE id=? AND v=? ORDER BY p",
             (review_id, int(version or 1)),
-        ).fetchall()
-        for pnum, raw in rows:
+        ):
             elems = server.json.loads(raw)
-            if isinstance(elems, list) and elems:
+            if isinstance(elems, list):
                 pages[int(pnum)] = elems
     if not pages and deliverable_path:
         p = Path(deliverable_path)
-        if p.is_file() and p.suffix.lower() in (".pptx", ".docx", ".pdf"):
-            with suppress(OSError, ValueError):
+        with suppress(OSError, ValueError):
+            if p.suffix.lower() in (".pptx", ".docx", ".pdf", ".svg", ".html", ".htm") and p.is_file() and p.stat().st_size <= 100_000_000:
                 pages = structure.extract_document_structure_light(p.name, p.read_bytes())
-    ocr_hit = (
-        structure.match_ocr_to_document(
-            pages, ocr_text, review_id=review_id, version=int(version or 1)
-        )
-        if pages and ocr_text
-        else None
-    )
-    if page_hint and (ocr_hit is None or ocr_hit.get("match_kind") != "exact"):
-        elems = pages.get(int(page_hint)) or []
-        return {
-            "review_id": review_id,
-            "version": int(version or 1),
-            "page": int(page_hint),
-            "match_kind": "exact",
-            "match_label": "精准定位 · 原生页码",
-            "matched_elements": (
-                ocr_hit.get("matched_elements")
-                if ocr_hit and ocr_hit.get("page") == int(page_hint)
-                else elems[:3]
-            ),
-            "candidate_pages": [int(page_hint)],
-            "reason": f"原生窗口页码精准定位第 {int(page_hint)} 页",
-        }
-    return ocr_hit
+    if not count and pages and all(el.get("paginated", True) for elems in pages.values() for el in elems):
+        count = max(pages)
+    ocr_hit = structure.match_ocr_to_document(pages, ocr_text, review_id=review_id, version=version)
+    if not (type(page_hint) is int and 1 <= page_hint <= (count or 2000)):
+        return ocr_hit
+    if ocr_hit and ocr_hit.get("page") == page_hint:
+        return ocr_hit
+    if ocr_hit and ocr_hit.get("page"):
+        # The active page shown by the viewer may be adjacent to the selection.
+        ocr_hit.update(match_kind="inferred", match_label="推测定位", conflict=True,
+                       candidate_pages=list(dict.fromkeys([ocr_hit["page"], page_hint, *ocr_hit["candidate_pages"]]))[:3],
+                       reason=f"文字指向第 {ocr_hit['page']} 页，窗口显示第 {page_hint} 页，请核对")
+        for el in ocr_hit["matched_elements"]:
+            el["match_kind"] = "inferred"
+        return ocr_hit
+    return {
+        "review_id": review_id, "version": int(version or 1), "page": page_hint,
+        "match_kind": "inferred", "match_label": "推测定位 · 窗口页码",
+        "matched_elements": (ocr_hit or {}).get("matched_elements", []),
+        "candidate_pages": [page_hint],
+        "reason": f"窗口显示第 {page_hint} 页，请核对原文",
+    }
 
 
 def entry_project(entry,active,tid,manual_only=False):

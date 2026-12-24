@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -31,6 +32,7 @@ from . import (
     deliverable,
     messages,
     privacy,
+    standalone,
     structure,
     updater,
     work,
@@ -58,6 +60,7 @@ class _ReviewRoute(APIRoute):
 # Freeze the loaded code version. A running process can outlive a package update.
 _SERVER_VERSION = updater.current_version()
 _SERVICE_INSTANCE = secrets.token_hex(16)
+_SERVICE_RUNTIME = standalone.runtime_id()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.router.route_class=_ReviewRoute
 app.add_middleware(
@@ -79,7 +82,7 @@ FAVICON_SVG = (
 def health():
     access.token()
     return {"agentreview": 4, "rpc": access.RPC_VERSION, "version": _SERVER_VERSION,
-            "instance": _SERVICE_INSTANCE}
+            "instance": _SERVICE_INSTANCE, "runtime": _SERVICE_RUNTIME}
 
 
 @app.post("/api/client/stop")
@@ -326,6 +329,7 @@ def recompute_status(s):
         if archived:
             s.setdefault("receipt",archived)
         s.pop("delivery", None)
+        s.pop("delivery_error", None)
         s.pop("sending_at", None)
 
 
@@ -613,6 +617,7 @@ def add(
                 s["completed"]=batch
             s.pop("batch", None)
             s.pop("delivery", None)
+            s.pop("delivery_error", None)
             s.pop("sending_at", None)
             # Keep an editable copy for the agent, including revisions uploaded via UI.
             folder = artifacts.folder(rid_key)
@@ -660,7 +665,7 @@ def add(
                 and isinstance(c.get("desktop_capture"), dict)
                 for c in s["comments"]
             )
-            if has_verify_anchor:
+            if has_verify_anchor or any(r["status"] == "review" and not r.get("follow_up") for r in s.get("recordings", [])):
                 s["pending_verify"] = True
                 s["completed_at"] = time.time()
             from . import verify as verify_mod
@@ -669,6 +674,7 @@ def add(
         source_path = s["deliverable"]["path"]
         saved = save(con, s)
     if rid:
+        work.notify_activity()
         deliverable.notify_revision(
             saved,
             deliverable_path=str(source_path) if source_path else None,
@@ -819,6 +825,17 @@ def add_recording(
     transcript: str = Form(""),
     keyframes: Annotated[list[UploadFile], File()] = (),
 ):
+    with db(True) as con:
+        s = get(con, rid, version)
+        page = max(1, min(page, s["versions"][-1]["pages"]))
+        rec = store_recording(rid, file, version, page, duration_ms, note, transcript, keyframes)
+        s.setdefault("recordings", []).append(rec)
+        s["status"] = "draft"
+        return save(con, s)
+
+
+def store_recording(rid, file, version, page, duration_ms, note, transcript, keyframes):
+    """Write a private attachment. The caller publishes its metadata with the batch."""
     video_bytes = file.file.read(50 * 1024 * 1024 + 1)
     if not video_bytes or len(video_bytes) > 50 * 1024 * 1024:
         raise HTTPException(413, "录制文件为空或超过 50 MB 上限")
@@ -826,36 +843,31 @@ def add_recording(
     if mime not in ("video/mp4", "video/webm", "video/quicktime"):
         raise HTTPException(415, "仅支持 MP4、WebM 和 MOV")
     ext = ".mp4" if "mp4" in mime else (".mov" if "quicktime" in mime else ".webm")
-    with db(True) as con:
-        s = get(con, rid, version)
-        rec_id = uuid.uuid4().hex
-        rec_dir = artifacts.folder(rid, "recordings")
-        video_path = rec_dir / f"{rec_id}{ext}"
-        artifacts.write(video_path,video_bytes)
-        kf_paths = []
+    rec_id = uuid.uuid4().hex
+    rec_dir = artifacts.folder(rid, "recordings")
+    video_path = rec_dir / f"{rec_id}{ext}"
+    kf_paths = []
+    try:
+        artifacts.write(video_path, video_bytes)
         for idx, kf in enumerate(keyframes[:8]):
             kb = kf.file.read(8 * 1024 * 1024 + 1)
             if kb and len(kb) <= 8 * 1024 * 1024:
                 kf_path = rec_dir / f"{rec_id}-kf-{idx}.png"
-                artifacts.write(kf_path,kb)
+                artifacts.write(kf_path, kb)
                 kf_paths.append(str(kf_path))
-        s.setdefault("recordings", []).append(
-            {
-                "id": rec_id,
-                "created": time.time(),
-                "version": version,
-                "page": max(1, min(page, max(1, s["versions"][-1]["pages"]))),
-                "duration_ms": max(0, int(duration_ms)),
-                "note": messages.redact_secrets(note.strip())[:8000],
-                "transcript": messages.redact_secrets(transcript.strip())[:8000],
-                "mime_type": mime,
-                "path": str(video_path),
-                "keyframe_paths": kf_paths,
-                "status": "open",
-            }
-        )
-        s["status"] = "draft"
-        return save(con, s)
+        return {
+            "id": rec_id, "created": time.time(), "version": version, "page": page,
+            "duration_ms": max(0, int(duration_ms)),
+            "note": messages.redact_secrets(note.strip())[:8000],
+            "transcript": messages.redact_secrets(transcript.strip())[:8000],
+            "mime_type": mime, "path": str(video_path), "keyframe_paths": kf_paths,
+            "status": "open",
+        }
+    except Exception:
+        for path in [video_path, *kf_paths]:
+            with suppress(OSError):
+                Path(path).unlink(missing_ok=True)
+        raise
 
 
 @app.get(S + "/recordings/{rec_id}")
@@ -911,70 +923,99 @@ class Submission(Version):
     retry: str | None = None
 
 
-def submit_review(rid: str, d: Submission, *, rejecting_cid: str | None = None):
+@dataclass
+class NativeBatch:
+    """Private prepared items, never populated from the public submission endpoint."""
+    target: str | None
+    previous_batch: str | None
+    request_id: str | None
+    fingerprint: str | None
+    comments: list[dict]
+    recordings: list[dict]
+
+
+def commit_submission(rid: str, d: Submission, *, rejecting_cid=None, native: NativeBatch | None = None):
+    """Publish only the confirmed items and their receipt in a single transaction."""
     with db(True) as con:
         s = get(con, rid, d.version)
         if work.rejecting(s, ignore_cid=rejecting_cid) or work.current(s) or (s.get("batch") and s.get("tracked_batch")==s.get("batch")):
-            raise HTTPException(409,"已有领取记录，请先完成本批次或在历史中重新分派")
-        if s.get("linked") and not d.notify:
-            raise HTTPException(409, "此稿已连接 Agent，请刷新后确认发送")
-        if d.retry:
-            if (
-                not s.get("linked")
-                or s.get("batch") != d.retry
-                or s.get("delivery") not in ("blocked", "uncertain")
-                or s["status"] != "submitted"
-            ):
-                raise HTTPException(409, "批次已变化，请刷新")
-        else:
-            has_open = any(c["status"] == "open" for c in s["comments"]) or any(
-                r["status"] == "open" for r in s.get("recordings", [])
-            )
-            if not has_open:
-                raise HTTPException(409, "没有新批注")
-            for c in s["comments"]:
-                if c["status"] == "open":
-                    c["status"] = "submitted"
-            for r in s.get("recordings", []):
-                if r["status"] == "open":
-                    r["status"] = "submitted"
-            s["status"] = "submitted"
-        s.pop("preparing_until",None)
-        if not s.get("linked"):
-            if s.get("managed"):
-                s["batch"] = uuid.uuid4().hex
-                if s.get("request_id"):
-                    s["receipt"] = s["batch"]
-            work.event(s,"submitted",actor="用户")
-            return save(con, s)
-        tid = con.execute("SELECT thread FROM bindings WHERE id=?", (rid,)).fetchone()[
-            0
-        ]
-        batch = d.retry or uuid.uuid4().hex
+            raise HTTPException(409, "已有领取记录，请先完成本批次或在历史中重新分派")
         if s.get("delivery") == "sending":
             raise HTTPException(409, "上一批正在发送，请稍后再试")
-        s.update(batch=batch, delivery="sending", sending_at=time.time())
-        work.event(s,"retry" if d.retry else "submitted",actor="用户")
-        if s.get("request_id"):
-            s["receipt"] = batch
-        save(con, s)
-    # Commit before waking the agent so it can immediately read the batch.
+        tid = None
+        if s.get("linked"):
+            binding = con.execute("SELECT thread FROM bindings WHERE id=?", (rid,)).fetchone()
+            if not d.notify or not binding or not binding[0]:
+                raise HTTPException(409, "此稿已连接 Agent，请刷新后确认发送")
+            tid = binding[0]
+        if d.retry:
+            if not tid or s.get("batch") != d.retry or s.get("delivery") not in ("blocked", "uncertain") or s["status"] != "submitted":
+                raise HTTPException(409, "批次已变化，请刷新")
+            if any(artifacts.attachment_missing(rid, item)
+                   for item in s["comments"] + s.get("recordings", []) if item["status"] == "submitted"):
+                raise HTTPException(409, "截图或录屏附件已移除，请核对文件并重新批注")
+        else:
+            if native:
+                if (s.get("file_policy", {}).get("restored") or tid != native.target
+                        or native.previous_batch != s.get("batch")):
+                    raise HTTPException(409, "原稿、批次或接收者已变化，请先核对再发送")
+                pending = native.comments + native.recordings
+                s["comments"].extend(native.comments)
+                if native.recordings:
+                    s.setdefault("recordings", []).extend(native.recordings)
+            else:
+                pending = [i for i in s["comments"] + s.get("recordings", []) if i["status"] == "open"]
+            if not pending:
+                raise HTTPException(409, "没有新批注")
+            for item in pending:
+                item["status"] = "submitted"
+            recompute_status(s)
+            s.pop("completed", None)
+        s.pop("preparing_until", None)
+        if tid or s.get("managed"):
+            s["batch"] = d.retry or uuid.uuid4().hex
+            if s.get("request_id"):
+                s["receipt"] = s["batch"]
+        if tid:
+            s.pop("delivery_error", None)
+            s.update(delivery="sending", sending_at=time.time())
+        if native and native.request_id:
+            s.setdefault("request_receipts", {})[native.request_id] = {
+                "submission_digest": native.fingerprint, "batch": s["batch"],
+                "version": d.version,
+                "delivery": s.get("delivery", "local"),
+                "comment_ids": [c["id"] for c in native.comments],
+                "recording_ids": [r["id"] for r in native.recordings],
+            }
+        work.event(s, "retry" if d.retry else "submitted", actor="用户")
+        return tid, save(con, s)
+
+
+def submit_review(rid: str, d: Submission, *, rejecting_cid: str | None = None):
+    tid, s = commit_submission(rid, d, rejecting_cid=rejecting_cid)
+    return deliver_submitted(tid, s) if tid else s
+
+
+def deliver_submitted(tid, submitted):
+    """Dispatch after commit. A response from the consumer outranks the transport."""
+    rid, batch = submitted["id"], submitted["batch"]
     try:
-        result, error_reason = agents.deliver_with_reason(tid, s, batch)
+        result, reason = agents.deliver_with_reason(tid, submitted, batch)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        result, error_reason = "uncertain", "目标未返回结果，请核对原会话后决定是否重试"
+        result, reason = "uncertain", "目标未返回结果，请核对原会话后决定是否重试"
     with db(True) as con:
         s = get(con, rid)
         if s.get("batch") == batch:
-            s.pop("sending_at", None)
-            s["delivery"] = result
-            work.event(s,"delivery_"+result)
-            if error_reason:
-                s["delivery_error"] = privacy.clean(error_reason)
-            else:
-                s.pop("delivery_error", None)
-            save(con, s)
-        return s
+            # A late response from an earlier attempt must not replace a
+            # newer retry or a receipt that arrived while sending.
+            if s.get("delivery") == "sending" and s.get("sending_at") == submitted["sending_at"]:
+                work.set_delivery(s, result, reason)
+                save(con, s)
+            return s
+        if s.get("completed") == batch:
+            return {**s, "delivery": "received"}
+        # A new batch may already be active. Never return its ID as the receipt.
+        return {**submitted, "delivery": "reassigned"}
 
 
 @app.post(S + "/submit")
@@ -1035,13 +1076,16 @@ def feedback(rid: str, include_accepted: bool = False):
                         m["text"] for m in compact_matched if isinstance(m, dict) and m.get("text")
                     )
                 )
-                pages_n = s["versions"][-1]["pages"]
+                pages_n = s["versions"][c["version"]-1]["pages"]
                 item = {
                     **{k: v for k, v in c.items() if k != "desktop_capture"},
                     "crop": f"/api/reviews/{rid}/crop/{c['id']}",
                     "matched_elements": compact_matched,
                 }
-                if pages_n >= c.get("page", 0) >= 1:
+                if not (doc_match or {}).get("page") and not c.get("doc_box"):
+                    # Storage uses a one-based placeholder, which is not location evidence.
+                    item.pop("page", None)
+                elif pages_n >= c.get("page", 0) >= 1 and not (cap.get("masks") or cap.get("minimal")):
                     item["original_page"] = f"/api/reviews/{rid}/pages/{c['version']}/{c['page']}"
                 if isinstance(doc_match, dict):
                     item["document_match"] = doc_match
@@ -1163,7 +1207,13 @@ def crop(rid: str, cid: str, version: int | None = None):
     with db() as con:
         c = comment(get(con, rid), cid)
         cap = c.get("desktop_capture") if isinstance(c.get("desktop_capture"), dict) else None
-        if version is None and cap and artifacts.trusted_file(rid, cap.get("crop_path"), "crops"):
+        if cap is not None:
+            # A dock capture's storage box spans the screenshot, not its source
+            # page. Never substitute the whole document for a missing crop.
+            if version is not None and version != c["version"]:
+                raise HTTPException(404, "此版本没有对应截图，请打开修订文件核对")
+            if not artifacts.trusted_file(rid, cap.get("crop_path"), "crops"):
+                raise HTTPException(404, "原批注截图已移除，请重新框选")
             return Response(
                 Path(cap["crop_path"]).read_bytes(),
                 media_type="image/png",

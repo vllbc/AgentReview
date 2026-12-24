@@ -260,6 +260,81 @@ static NSArray *arVisualRegions(CGImageRef image,NSRect viewport,NSArray **bands
     return nodes;
 }
 
+// Vision occasionally finds high-confidence rectangles in random grain. Use a
+// coarse map of irregular two-dimensional edges, not the image's overall color.
+enum { ARTextureColumns=16, ARTextureRows=12 };
+typedef struct {
+    unsigned char grain[ARTextureRows][ARTextureColumns];
+    int count;
+} ARTextureGrid;
+
+static ARTextureGrid arTextureGrid(CGImageRef image) {
+    ARTextureGrid grid={0};
+    enum { side=10, width=side*ARTextureColumns, height=side*ARTextureRows };
+    if (CGImageGetWidth(image)<width || CGImageGetHeight(image)<height) return grid;
+    uint8_t gray[width*height];
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx=CGBitmapContextCreate(gray,width,height,8,width,cs,kCGImageAlphaNone);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return grid;
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationNone);
+    CGContextSetBlendMode(ctx,kCGBlendModeCopy);
+    CGContextDrawImage(ctx,CGRectMake(0,0,width,height),image);
+    CGContextRelease(ctx);
+    for (int row=0;row<ARTextureRows;row++) {
+        for (int col=0;col<ARTextureColumns;col++) {
+            int edges=0;
+            unsigned shades=0;
+            for (int y=1;y<side;y++) {
+                const uint8_t *line=gray+(row*side+y)*width+col*side;
+                for (int x=1;x<side;x++) {
+                    int value=line[x];
+                    shades|=1u<<(value>>4);
+                    if (abs(value-line[x-1])>32 && abs(value-line[x-width])>32) edges++;
+                }
+            }
+            if (edges>=33 && __builtin_popcount(shades)>=11) {
+                grid.grain[row][col]=1;
+                grid.count++;
+            }
+        }
+    }
+    return grid;
+}
+
+static BOOL arTextureInterior(const ARTextureGrid *grid,CGRect bb) {
+    if (grid->count<4 || bb.size.width>.22 || bb.size.height>.28) return NO;
+    int centerX=(int)(CGRectGetMidX(bb)*ARTextureColumns);
+    int centerY=(int)((1-CGRectGetMidY(bb))*ARTextureRows);
+    int cells=0, noisy=0;
+    for (int y=MAX(0,centerY-1);y<=MIN(ARTextureRows-1,centerY+1);y++)
+        for (int x=MAX(0,centerX-1);x<=MIN(ARTextureColumns-1,centerX+1);x++) {
+            noisy+=grid->grain[y][x];
+            cells++;
+        }
+    return cells && noisy*4>=cells*3;
+}
+
+static CGImageRef arVisionInput(CGImageRef original,const ARTextureGrid *grid) {
+    size_t w=CGImageGetWidth(original), h=CGImageGetHeight(original);
+    // A noise-heavy retina image can cost 100+ ms in the text detector.
+    // Keep the original for actual crops and for the line/fill scanner.
+    if (grid->count<ARTextureColumns*ARTextureRows/5 || MAX(w,h)<=1152)
+        return CGImageRetain(original);
+    double scale=1152.0/MAX(w,h);
+    size_t width=MAX(1,lround(w*scale)),height=MAX(1,lround(h*scale));
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx=CGBitmapContextCreate(NULL,width,height,8,width*4,cs,
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return CGImageRetain(original);
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationLow);
+    CGContextDrawImage(ctx,CGRectMake(0,0,width,height),original);
+    CGImageRef small=CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return small ?: CGImageRetain(original);
+}
+
 // Combine adjacent type runs before ranking them. A font change should
 // not split a sentence, and a Vision box spanning a gutter is not one line.
 typedef struct { NSRect box; BOOL vision; } ARTextRun;
@@ -275,10 +350,23 @@ static NSArray *arReconcileText(NSArray *vision,NSArray *bands) {
     ARTextRun *runs=calloc(capacity,sizeof(ARTextRun));
     if (!runs) return vision;
     NSUInteger n=0;
-    for (NSDictionary *node in vision) {
-        if (n==1000) break;
-        NSRect box=[node[@"rect"] rectValue];
+    for (NSValue *val in bands) {
+        if (n==capacity) break;
+        NSRect box=NSInsetRect(val.rectValue,-3,-3);
         for (NSUInteger j=0;j<n;) {
+            NSRect prev=runs[j].box;
+            CGFloat gap=MAX(NSMinX(box),NSMinX(prev))-MIN(NSMaxX(box),NSMaxX(prev));
+            if (gap>.74*MIN(NSHeight(box),NSHeight(prev)) || !arAlignedText(box,prev)) { j++; continue; }
+            box=NSUnionRect(box,prev);
+            runs[j]=runs[--n];
+        }
+        runs[n++]=(ARTextRun){box,NO};
+    }
+    NSUInteger firstVision=n;
+    for (NSDictionary *node in vision) {
+        if (n==capacity) break;
+        NSRect box=[node[@"rect"] rectValue];
+        for (NSUInteger j=firstVision;j<n;) {
             NSRect prev=runs[j].box;
             CGFloat gap=MAX(NSMinX(box),NSMinX(prev))-MIN(NSMaxX(box),NSMaxX(prev));
             CGFloat height=MIN(NSHeight(box),NSHeight(prev));
@@ -288,8 +376,8 @@ static NSArray *arReconcileText(NSArray *vision,NSArray *bands) {
             if (gap>height || !arAlignedText(box,prev)) { j++; continue; }
             if (gap>.55*height) {
                 BOOL connected=NO;
-                if (shorter>=4*height) for (NSValue *value in bands) {
-                    NSRect band=value.rectValue;
+                if (shorter>=4*height) for (NSUInteger k=0;k<firstVision;k++) {
+                    NSRect band=runs[k].box;
                     if (NSMinX(band)<MIN(NSMaxX(box),NSMaxX(prev)) &&
                         NSMaxX(band)>MAX(NSMinX(box),NSMinX(prev)) &&
                         arAlignedText(band,box) && arAlignedText(band,prev)) {
@@ -303,24 +391,11 @@ static NSArray *arReconcileText(NSArray *vision,NSArray *bands) {
         }
         runs[n++]=(ARTextRun){box,YES};
     }
-    NSUInteger firstBand=n;
-    for (NSValue *val in bands) {
-        if (n==capacity) break;
-        NSRect box=NSInsetRect(val.rectValue,-3,-3);
-        for (NSUInteger j=firstBand;j<n;) {
-            NSRect prev=runs[j].box;
-            CGFloat gap=MAX(NSMinX(box),NSMinX(prev))-MIN(NSMaxX(box),NSMaxX(prev));
-            if (gap>.74*MIN(NSHeight(box),NSHeight(prev)) || !arAlignedText(box,prev)) { j++; continue; }
-            box=NSUnionRect(box,prev);
-            runs[j]=runs[--n];
-        }
-        runs[n++]=(ARTextRun){box,NO};
-    }
-    for (NSUInteger i=0;i<firstBand;i++) {
+    for (NSUInteger i=firstVision;i<n;i++) {
         NSRect box=runs[i].box;
         CGFloat covered=0;
         int parts=0;
-        for (NSUInteger j=firstBand;j<n;j++) {
+        for (NSUInteger j=0;j<firstVision;j++) {
             NSRect prev=runs[j].box;
             if (!NSIntersectsRect(box,prev) || !arAlignedText(box,prev)) continue;
             NSRect common=NSIntersectionRect(box,prev);
@@ -331,11 +406,11 @@ static NSArray *arReconcileText(NSArray *vision,NSArray *bands) {
             runs[i].box=NSZeroRect;
             continue;
         }
-        for (NSUInteger j=firstBand;j<n;j++) {
+        for (NSUInteger j=0;j<firstVision;j++) {
             NSRect prev=runs[j].box;
             if (!NSIntersectsRect(box,prev) || !arAlignedText(box,prev)) continue;
             BOOL crossing=NO;
-            for (NSUInteger k=0;k<firstBand;k++) {
+            for (NSUInteger k=firstVision;k<n;k++) {
                 if (i!=k && NSIntersectsRect(prev,runs[k].box) && arAlignedText(prev,runs[k].box)) {
                     crossing=YES; break;
                 }

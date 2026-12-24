@@ -292,10 +292,13 @@ static NSImage *arAgentBrandImage(NSString *agentKey, NSString *appPath, CGFloat
                 [brandDirs addObject:[NSBundle.mainBundle.resourcePath
                                          stringByAppendingPathComponent:@"brands"]];
             }
+#if !defined(AR_PACKAGED)
+            // Native tests run without an application bundle.
             NSString *srcDir = [[[NSString stringWithUTF8String:__FILE__]
                 stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"brands"];
             if (srcDir.length)
                 [brandDirs addObject:srcDir];
+#endif
             for (NSString *dir in brandDirs) {
                 NSString *cand = [dir stringByAppendingPathComponent:fileName];
                 if ([NSFileManager.defaultManager isReadableFileAtPath:cand]) {

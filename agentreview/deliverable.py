@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -297,17 +297,33 @@ def summon_native_dock() -> bool:
     return notified
 
 
-def _write_state(payload: dict | None) -> None:
-    p = active_review_path()
+@contextmanager
+def _state_writer(path: Path):
+    """CLI and server share this file. Lock the sibling, which survives replace()."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _LOCK:
-        if payload is None:
-            with suppress(OSError):
-                p.unlink(missing_ok=True)
+        if os.name != "posix":
+            yield
             return
-        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        import fcntl
+
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def _write_state(payload: dict | None, *, expected: dict | None = None) -> bool:
+    p = active_review_path()
+    with _state_writer(p):
+        if expected is not None and _read_state() != expected:
+            return False
+        if payload is None:
+            p.unlink(missing_ok=True)
+            return True
         install.atomic_write(p, json.dumps(payload, ensure_ascii=False))
         with suppress(OSError):
             os.chmod(p, 0o600)
+        return True
 
 
 def _read_state() -> dict | None:
@@ -379,10 +395,12 @@ def notify_revision(
         return None
     cur = _read_state()
     deliv = review_state.get("deliverable") or {}
-    if cur and cur.get("review_id") != rid and not (deliv or review_state.get("native_review")):
+    version = int(review_state.get("version") or 1)
+    # A background completion belongs in history. Only an explicit open can
+    # select a different document or bring back a dismissed one.
+    if not cur or cur["review_id"] != rid or version < int(cur.get("version") or 1):
         return None
     now = time.time()
-    version = int(review_state.get("version") or 1)
     prev_path = (cur or {}).get("deliverable_path") or deliv.get("path") or ""
     next_path = str(deliverable_path) if deliverable_path else (deliv.get("path") or prev_path)
     next_snap = str(snapshot_path) if snapshot_path else (deliv.get("snapshot_path") or (cur or {}).get("snapshot_path") or "")
@@ -406,7 +424,8 @@ def notify_revision(
         "pending_verify": bool(review_state.get("pending_verify")),
         "updated_at": now,
     }
-    _write_state(updated)
+    if not _write_state(updated, expected=cur):
+        return None
     post_native_notification()
     return updated
 
@@ -428,7 +447,7 @@ def get_active_review() -> dict | None:
         with server.db() as con:
             row = con.execute("SELECT data FROM reviews WHERE id=?", (rid,)).fetchone()
             if not row:
-                _write_state(None)
+                _write_state(None, expected=state)
                 return None
             s = json.loads(row[0])
             binding = con.execute(
@@ -438,7 +457,7 @@ def get_active_review() -> dict | None:
         return state
 
     if s.get("status") == "transferred":
-        _write_state(None)
+        _write_state(None, expected=state)
         return None
 
     deliv = s.get("deliverable") or {}
@@ -447,8 +466,9 @@ def get_active_review() -> dict | None:
     merged["status"] = s.get("status") or "draft"
     merged["name"] = (s.get("name") or merged.get("name") or "Deliverable")[:160]
     merged["linked"] = bool(s.get("linked"))
-    if binding and binding[0] and not merged.get("target"):
+    if binding and binding[0] and binding[0] != merged.get("target"):
         merged["target"] = binding[0]
+        merged["agent_label"] = agents.desktop_label(binding[0])
     if binding and binding[1] and not merged.get("snapshot_path"):
         merged["snapshot_path"] = binding[1]
     if deliv.get("path"):
@@ -476,8 +496,7 @@ def get_active_review() -> dict | None:
 
 def clear_active_review(review_id: str | None = None) -> dict:
     cur = _read_state()
-    if cur and (review_id is None or cur.get("review_id") == review_id):
-        _write_state(None)
+    if cur and (review_id is None or cur.get("review_id") == review_id) and _write_state(None, expected=cur):
         post_native_notification()
         return {"ok": True, "cleared": cur.get("review_id")}
     return {"ok": True, "cleared": None}

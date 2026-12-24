@@ -77,6 +77,8 @@ def _stop_outdated_server(port: int, *, expected=None) -> bool:
 
 def ensure_server():
     """Start on first use, without inheriting the MCP stdio pipes."""
+    from .standalone import runtime_id
+    runtime = runtime_id()
     started = False
     upgraded = False
     with httpx.Client(trust_env=False, timeout=3) as client:
@@ -90,6 +92,7 @@ def ensure_server():
                         [
                             sys.executable,
                             "-I",
+                            "-B",
                             "-m",
                             "agentreview.cli",
                             "serve",
@@ -124,7 +127,10 @@ def ensure_server():
                     access.socket_path(PORT)
                 except (FileNotFoundError,PermissionError) as exc:
                     raise ValueError(f"{BASE} 正由其他用户或安装使用，请更换 AGENTREVIEW_PORT") from exc
-            if body.get("rpc") != access.RPC_VERSION or body.get("version") != updater.current_version():
+            other = body.get("runtime")
+            changed = (runtime and isinstance(other, dict) and runtime["app"] == other.get("app")
+                       and runtime != other)
+            if changed or body.get("rpc") != access.RPC_VERSION or body.get("version") != updater.current_version():
                 if upgraded or not _stop_outdated_server(PORT,expected=body):
                     raise ValueError(f"{BASE} 的服务版本不兼容。请先退出旧版，或更换 AGENTREVIEW_PORT")
                 upgraded = True
@@ -385,7 +391,9 @@ def present(path, open_browser=True, *, viewer="auto", use_default=False):
     return result
 
 
-def feedback(rid, wait=0, include_accepted=False):
+def feedback(rid, wait=0, include_accepted=False, *, batch=None):
+    if batch is not None:
+        valid(batch)
     ensure_server()
     end = time.monotonic() + max(0, min(wait, 120))
     params = {"include_accepted": "1"} if include_accepted else {}
@@ -399,6 +407,8 @@ def feedback(rid, wait=0, include_accepted=False):
                 .raise_for_status()
                 .json()
             )
+            if batch is not None and data.get("batch") != batch:
+                raise ValueError("批次已更新，请停止处理旧通知")
             if (
                 data["status"] == "approved"
                 or any(c["status"] == "submitted" for c in data["comments"])
@@ -408,7 +418,7 @@ def feedback(rid, wait=0, include_accepted=False):
                 break
             time.sleep(1)
     for c in data["comments"]:
-        if c.get("crop") and data.get("status") != "draft":
+        if c.get("crop") and (data.get("status") != "draft" or c["status"] == "submitted"):
             # Supply an actual local file for CLI agents. HTTP media requires authentication.
             crop_path = (
                 artifacts.folder(valid(rid),"crops")
@@ -425,6 +435,8 @@ def feedback(rid, wait=0, include_accepted=False):
         if r.get("url"):
             r["url"] = BASE + r["url"]
         r["keyframes"] = [BASE + u for u in r.get("keyframes", [])]
+    if batch is not None:
+        data["delivery"], data["cursor"] = work.acknowledge(rid, batch)
     return data
 
 
@@ -478,6 +490,8 @@ def launch_web(
         worker = subprocess.Popen(
             [
                 sys.executable,
+                "-I",
+                "-B",
                 "-m",
                 "agentreview.cli",
                 "web",
@@ -532,10 +546,10 @@ def mcp_server():
 
     @m.tool()
     def review_get_feedback(
-        id: str, wait_seconds: int = 0, include_accepted: bool = False
+        id: str, wait_seconds: int = 0, include_accepted: bool = False, batch: str | None = None
     ) -> dict[str, Any]:
-        """Fetch feedback (unresolved by default, or all when include_accepted=True), optionally waiting for submission for up to 120 s."""
-        return feedback(id, wait_seconds, include_accepted=include_accepted)
+        """Pass the notification batch to confirm receipt and reject stale work. Without a batch this is a read-only fetch, optionally waiting up to 120 s."""
+        return feedback(id, wait_seconds, include_accepted=include_accepted, batch=batch)
 
     @m.tool()
     def review_crop(id: str, comment_id: str, version: int | None = None) -> Image:
@@ -628,7 +642,8 @@ def _maybe_prompt_install_extra(extra: str) -> bool:
 
 
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(prog="agentreview")
+    p.add_argument("--version", action="version", version=updater.current_version())
     cmd = p.add_subparsers(required=True, dest="cmd")
     for name,desc in (("claim","Claim an exclusive batch"), ("renew","Extend an active claim"),
                       ("handback","Hand a batch back to the user")):
@@ -760,6 +775,7 @@ def main():
     rsm.add_argument("--viewer", choices=["auto", "native", "web"], default="auto")
     f = cmd.add_parser("feedback")
     f.add_argument("id")
+    f.add_argument("--batch", help="Confirm receipt only if this submitted batch is still current")
     f.add_argument("--wait", type=int, default=0)
     f.add_argument("--all", action="store_true", dest="include_accepted")
     r = cmd.add_parser("revision")
@@ -869,7 +885,7 @@ def main():
             if a.fix:
                 try:
                     ensure_server()
-                except (OSError, RuntimeError) as exc:
+                except (OSError, RuntimeError, ValueError, httpx.HTTPError, subprocess.SubprocessError) as exc:
                     if a.as_json:
                         print(json.dumps({"ok": False, "fix_error": str(exc)}, ensure_ascii=False))
                         raise SystemExit(1)
@@ -991,7 +1007,9 @@ def main():
             suf = Path(a.path).suffix.lower()
             need_web_reader = a.viewer == "web" or sys.platform != "darwin"
             if need_web_reader:
-                if suf in (".pdf", ".pptx", ".docx", ".doc") and not installer.extras_status()["docs"]:
+                from . import native_pdf
+                if (suf in (".pdf", ".pptx", ".docx", ".doc") and not installer.extras_status()["docs"]
+                        and not native_pdf.helper()):
                     _maybe_prompt_install_extra("docs")
                 elif suf in (".html", ".htm") and not installer.extras_status()["web"]:
                     _maybe_prompt_install_extra("web")
@@ -1002,7 +1020,7 @@ def main():
             if a.cmd == "install"
             else present(a.path, viewer=a.viewer, use_default=a.use_default)
             if a.cmd == "present"
-            else feedback(a.id, a.wait, include_accepted=a.include_accepted)
+            else feedback(a.id, a.wait, include_accepted=a.include_accepted, batch=a.batch)
             if a.cmd == "feedback"
             else open_artifact(a.path, viewer=a.viewer)
             if a.cmd == "open"

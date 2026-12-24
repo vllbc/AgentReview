@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -13,6 +12,7 @@ import uuid
 from pathlib import Path
 
 from . import artifacts, privacy
+from .tool_paths import find_tool
 
 MAX_BYTES = 50 * 1024 * 1024
 
@@ -59,7 +59,7 @@ def filters(entry):
 
 def render(src,entry,output,*,require_export=False):
     options,video,required=filters(entry)
-    ffmpeg=shutil.which("ffmpeg")
+    ffmpeg=find_tool("ffmpeg")
     if not ffmpeg:
         if required or require_export:
             raise ValueError("裁剪、静音或遮挡需要 FFmpeg，未发送原片")
@@ -83,7 +83,7 @@ def render(src,entry,output,*,require_export=False):
 
 
 def duration(video_path, fallback_ms=0):
-    probe=shutil.which("ffprobe")
+    probe=find_tool("ffprobe")
     if probe:
         try:
             out=subprocess.check_output([probe,"-v","error","-show_entries","format=duration",

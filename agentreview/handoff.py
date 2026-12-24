@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import uuid
@@ -31,15 +30,23 @@ def _read(con, rid, expected=None):
     selected=pending or [c for c in items if not c.get("follow_up")]
     if not selected or any(c["status"]=="open" for c in items):
         raise ValueError("包含未提交的草稿或已打回的条目，请查看原审阅")
+    if any(artifacts.attachment_missing(rid, item) for item in selected):
+        raise ValueError("截图或录屏附件已移除，请核对文件并重新批注")
     binding=con.execute("SELECT thread,path FROM bindings WHERE id=?",(rid,)).fetchone()
     return state,revision,selected,binding or (None,None)
 
 
 def _stage_image(con,original,old,stage,folder,page):
     rid=original["id"]
-    image=server.image(con,rid,old["version"],old["page"])
-    elements=server.page_elements(con,rid,old["version"],old["page"])
-    source=elements[0] if elements else {}
+    source=old.get("desktop_capture")
+    if isinstance(source, dict):
+        if not artifacts.trusted_file(rid, source.get("crop_path"), "crops"):
+            raise ValueError("原批注截图已移除，请重新框选")
+        image=privacy.mask_image(Path(source["crop_path"]).read_bytes(),source.get("masks"))
+    else:
+        image=server.image(con,rid,old["version"],old["page"])
+        elements=server.page_elements(con,rid,old["version"],old["page"])
+        source=elements[0] if elements else {}
     # Copy capture geometry and masks, never element text, paths or old hints.
     keep=("box","type","orig_size","screen_rect","window_rect","window_id",
           "scale","size_pt","masks","bundle_id","appearance")
@@ -97,14 +104,17 @@ def _stage(con,original,selected,binding,stage,folder):
         dest="v1"+src.suffix
         artifacts.write(stage/dest,src.read_bytes())
         editable=str(folder/dest)
+        state["deliverable"]={"kind":"file","name":name,"version":1,"path":editable,"snapshot_path":editable}
         state["versions"][0]["pages"]=current["pages"]
+        if current.get("native_only"):
+            state["versions"][0]["native_only"]=state["native_only"]=True
     else:
         state[kind]=True
     for old in selected:
         if old in original.get("recordings",[]):
             rec=_stage_recording(rid,old,stage,folder)
             if doc:
-                if old["page"]>current["pages"]:
+                if old["page"]>current["pages"] and not current.get("native_only"):
                     raise ValueError("录屏所在页已移除，请在最新文档中重新标注")
                 rec["page"]=old["page"]
                 rec["note"]=privacy.clean(old.get("note",""))
@@ -112,13 +122,20 @@ def _stage(con,original,selected,binding,stage,folder):
             state["recordings"].append(rec)
             continue
         page=old["page"] if doc else len(page_map)+1
-        if doc and page>current["pages"]:
+        capture=isinstance(old.get("desktop_capture"),dict)
+        if doc and page>current["pages"] and not (capture and current.get("native_only")):
             raise ValueError("原批注所在页已移除，请在最新文档中重新标注")
         state["comments"].append({"id":uuid.uuid4().hex,"text":privacy.clean(old["text"]),
              "version":1,"page":page,"box":old["box"],"status":"submitted","created":time.time(),"replies":[]})
-        if not doc:
-            evidence=_stage_image(con,original,old,stage,folder,page)
-            page_map.append((old["version"],old["page"],page,evidence))
+        if not doc or capture:
+            # Several native screenshots can share one source page.
+            index=len(state["comments"])
+            evidence=_stage_image(con,original,old,stage,folder,index)
+            if capture:
+                state["comments"][-1]["desktop_capture"]=evidence
+            if doc:
+                continue
+            page_map.append((page,evidence))
             state["versions"][0]["pages"]=page
     if not doc and not page_map and any(rec["keyframe_paths"] for rec in state["recordings"]):
         # Never copy a previous unrelated screenshot as a recording thumbnail.
@@ -141,10 +158,9 @@ def _copy_pages(con,original,state,page_map,stage):
                 con.execute("INSERT INTO images VALUES(?,?,?,?)",
                             (new,1,1,(stage/"recordings"/frame).read_bytes()))
                 break
-    for v,p,q,evidence in page_map:
-        if not con.execute("INSERT INTO images SELECT ?,1,?,data FROM images WHERE id=? AND v=? AND p=?",
-                           (new,q,old,v,p)).rowcount:
-            raise ValueError("原截图已移除，请刷新历史")
+    for q,evidence in page_map:
+        image=stage/"crops"/Path(evidence["crop_path"]).name
+        con.execute("INSERT INTO images VALUES(?,?,?,?)",(new,1,q,image.read_bytes()))
         con.execute("INSERT INTO structures VALUES(?,?,?,?)",(new,1,q,json.dumps([evidence])))
 
 
@@ -199,6 +215,25 @@ def _transfer(rid,target,expected):
         raise
 
 
+def retry_delivery(rid, batch, revision, *, confirmed=False):
+    """Retry the exact failed notification. Never choose a new destination here."""
+    if not revision or not batch:
+        raise ValueError("请刷新历史后再试")
+    with server.db(True) as con:
+        state, _, _, (target, _) = _read(con, rid, revision)
+        if (not target or state.get("batch") != batch or state.get("tracked_batch")
+                or state.get("status") != "submitted"
+                or state.get("delivery") not in ("blocked", "uncertain")):
+            raise ValueError("接收状态已变化，请刷新后核对")
+        if state["delivery"] == "uncertain" and confirmed is not True:
+            raise ValueError("投递结果未知，请先核对原会话")
+        state.pop("delivery_error", None)
+        state.update(delivery="sending", sending_at=time.time())
+        work.event(state, "retry", actor="用户")
+        server.save(con, state)
+    return _dispatch(target, state, transfer=False)
+
+
 def resend(rid,target,revision=None):
     if not target:
         raise ValueError("当前未绑定接收者，请先选择目标 Agent 会话")
@@ -217,20 +252,13 @@ def resend(rid,target,revision=None):
             _begin(con,state,target,binding[1])
     if transfer:
         state=_transfer(rid,target,rev)
+    return _dispatch(target, state, transfer)
+
+
+def _dispatch(target, state, transfer):
     new_id,batch=state["id"],state["batch"]
-    try:
-        delivery,error=agents.deliver_with_reason(target,state,batch)
-    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
-        delivery,error="uncertain","投递结果未知，请先检查接收会话"
-    with server.db(True) as con:
-        state=server.get(con,new_id)
-        if state.get("batch")==batch:
-            state.pop("sending_at",None)
-            state["delivery"]=delivery
-            work.event(state,"delivery_"+delivery)
-            if error:
-                state["delivery_error"]=privacy.clean(error)
-            server.save(con,state)
-    return {"ok":delivery in ("sent","launched","queued"),"id":new_id,"batch":batch,
-            "delivery":delivery,"agent":agents.label(target),"delivery_error":privacy.clean(error or ""),
+    outcome = server.deliver_submitted(target, state)
+    delivery = outcome["delivery"]
+    return {"ok":delivery in ("sent","launched","queued","received"),"id":new_id,"batch":batch,
+            "delivery":delivery,"agent":agents.label(target),"delivery_error":outcome.get("delivery_error", ""),
             "transferred":transfer}

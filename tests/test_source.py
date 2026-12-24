@@ -80,7 +80,7 @@ def test_only_existing_project_coordinates_receive_project_label(project, tmp_pa
 @pytest.mark.parametrize("fallback", [True, False])
 def test_lookup_reads_only_local_ui_files(project, monkeypatch, fallback):
     if fallback:
-        monkeypatch.setattr(locate.shutil, "which", lambda _: None)
+        monkeypatch.setattr(locate, "find_tool", lambda _: None)
     private = project.parent / "External.tsx"
     private.write_text("dont-collect-private")
     (project / "leak.tsx").symlink_to(private)

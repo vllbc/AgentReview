@@ -1,7 +1,6 @@
 """Interactive Chromium sessions. The website never receives a Python binding."""
 
 import json
-import shutil
 import subprocess
 import tempfile
 import time
@@ -13,6 +12,7 @@ from fastapi import HTTPException, UploadFile
 
 from . import agents, artifacts, locate, privacy, work
 from .server import Submission, add_recording, db, get, recompute_status, save, submit
+from .tool_paths import find_tool
 
 
 def origin(url):
@@ -31,7 +31,9 @@ def create(url, tid):
 
 
 def create_session(name, tid, kind, *, request_id=None, submission_digest=None):
-    if tid:
+    # Desktop delivery validates the exact destination in the transport after
+    # commit. A disconnected chat must still leave a recoverable history item.
+    if tid and kind != "desktop":
         agents.check(tid)
     rid = uuid.uuid4().hex
     with db(True) as con:
@@ -68,14 +70,18 @@ def report_progress(rid, batch, cid, state, message="",ticket=None):
         for item in s["comments"] + s.get("recordings", []):
             if item["id"] != cid or item["status"] != "submitted":
                 continue
+            work.received(s)
             work.event(s,state,item=item,text=message.strip()[:1000],
                        actor=(work.current(s) or {}).get("worker") or s.get("agent") or "Agent")
             item.update(
                 progress=state, reply=privacy.clean(message)[:1000], updated=time.time()
             )
             save(con, s)
-            return {"id": cid, "progress": state}
-    raise ValueError("未找到待处理项")
+            break
+        else:
+            raise ValueError("未找到待处理项")
+    work.notify_activity()
+    return {"id": cid, "progress": state}
 
 
 def create_native_web(url, tid, *, project=None):
@@ -118,10 +124,13 @@ def complete(rid, batch, kind="web",ticket=None):
             and isinstance((item.get("desktop_capture") or {}).get("screen_rect"), list)
             for item in s["comments"]
         )
-        if has_desktop_anchor:
+        if has_desktop_anchor or (s.get("native_review") and any(
+            item["status"] == "review" and not item.get("follow_up") for item in items
+        )):
             s["pending_verify"] = True
             s["completed_at"] = time.time()
         saved = save(con, s)
+    work.notify_activity()
     if saved.get("native_review") or saved.get("deliverable"):
         from . import deliverable
 
@@ -301,11 +310,14 @@ class Session:
         frames, self.frames = self.frames, []
         if not frames:
             return
+        ffmpeg = find_tool("ffmpeg")
+        if not ffmpeg:
+            raise ValueError("录制需要安装 FFmpeg")
         duration = max(0.2, time.monotonic() - self.started)
         with tempfile.TemporaryFile() as f:
             subprocess.run(
                 [
-                    "ffmpeg",
+                    ffmpeg,
                     "-loglevel",
                     "error",
                     "-f",
@@ -428,7 +440,7 @@ class Session:
                 else "已提交"
             )
         elif a == "record":
-            if not shutil.which("ffmpeg"):
+            if not find_tool("ffmpeg"):
                 raise ValueError("录制需要安装 FFmpeg")
             self.frames = []
             self.started = time.monotonic()

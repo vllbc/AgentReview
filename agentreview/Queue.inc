@@ -271,7 +271,8 @@
         if (!entry[@"request_id"] || ![entry[@"target"] length]) continue;
         NSDictionary *receipt=receipts[entry[@"request_id"]];
         if ([receipt[@"matched"] boolValue] && [receipt[@"batch"] length] &&
-            ([receipt[@"delivery"] isEqual:@"sent"] || [receipt[@"delivery"] isEqual:@"queued"] || [receipt[@"completed"] boolValue]))
+            ([receipt[@"delivery"] isEqual:@"received"] || [receipt[@"delivery"] isEqual:@"sent"] ||
+             [receipt[@"delivery"] isEqual:@"queued"] || [receipt[@"completed"] boolValue]))
             [accepted addObject:entry];
     }
     BOOL removed=accepted.count && [self discardQueueEntries:accepted];

@@ -1,0 +1,3 @@
+include uv.lock install.sh INSTALL.md
+include tests/*.m tests/*.py
+include examples/*.pdf examples/*.docx examples/*.pptx examples/*.html examples/*.png

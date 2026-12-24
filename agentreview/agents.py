@@ -538,14 +538,13 @@ def _try_codex_queue(cfg: dict, prompt: str) -> str | None:
     if res.returncode == 0:
         return "queued"
     error = (res.stderr or "").lower()
-    if not res.stdout and any(msg in error for msg in ("no active daemon", "unrecognized subcommand", "unknown command", "unexpected argument")):
+    # A nonzero exit can occur *after* enqueue. Only an explicit refusal
+    # before dispatch allows the exact-session fallback below.
+    if not res.stdout and "queued" not in error and any(
+        msg in error for msg in ("no active daemon", "unrecognized subcommand", "unknown command", "unexpected argument")
+    ):
         return None
-    # Preserve the no-duplicate safeguard when Codex explicitly says it queued
-    # something but could not resume. Ordinary command errors are safe to retry
-    # through the live terminal or a normal CLI launch.
-    if "queued" in error and ("could not" in error or "unable" in error):
-        return "uncertain"
-    return None
+    return "uncertain"
 
 
 def _try_opencode_http(cfg: dict, prompt: str) -> str | None:

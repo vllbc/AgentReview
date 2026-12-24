@@ -2,6 +2,15 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.8.0] — Unreleased
+
+- Add a relocatable Universal2 standalone runtime and PDFKit fallback for PDF review.
+- Keep optional extensions outside the signed app, retain installed extras, restart only the matching local service, and roll back on timeout.
+- Keep uncertain page matches and recordings out of the default approval set. Let reviewers correct page pairs manually.
+- Add a no-permission three-step local practice flow with click or drag selection, note editing and private preview.
+- Improve delivery receipts, exact-batch retry, reconnect recovery, review-context isolation and native permission recheck.
+- Improve PDF, DOCX, PPTX, HTML and SVG grounding with high-accuracy OCR, table cells, grouped shapes, reordered slides, duplicate evidence downgrading and manual candidates.
+
 ## [0.7.8] - 2026-12-23
 
 - Add `agentreview doctor --fix` to start the local service before diagnostics.

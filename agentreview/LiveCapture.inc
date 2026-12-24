@@ -571,7 +571,10 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
                                          self, @selector(dismissQuickNotePopover), ARBtnGhost, @"xmark"); \
     closeBtn.keyEquivalent = @"\x1b"; \
     closeBtn.toolTip = L(@"取消 (Esc)", @"Cancel (Esc)"); \
-    NSTextField *sub = caption(root, L(@"↩ 入队继续标 · ⌘↩ 发送 · ⌘E 标注", @"↩ Queue · ⌘↩ Send · ⌘E Markup"), \
+    BOOL linked = [info[@"target"] length]>0; \
+    NSString *shortcut = linked ? L(@"↩ 入队继续标 · ⌘↩ 发送 · ⌘E 标注", @"↩ Queue · ⌘↩ Send · ⌘E Markup") \
+                                : L(@"↩ 入队继续标 · ⌘↩ 复制 · ⌘E 标注", @"↩ Queue · ⌘↩ Copy · ⌘E Markup"); \
+    NSTextField *sub = caption(root, shortcut, \
                                NSMakeRect(72, H - 46, W - 84, 15), 10.5, NO); \
     sub.textColor = NSColor.secondaryLabelColor; \
     NSTextField *sec = caption(root, @"", NSMakeRect(12, 39, W - 116, 16), 10.5, YES); \
@@ -608,8 +611,8 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     markupBtn.keyEquivalent = @"e"; \
     markupBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand; \
     markupBtn.toolTip = L(@"展开完整标注/马赛克画布 (⌘E)", @"Open full markup & redaction canvas (⌘E)"); \
-    ARActionButton *sendBtn = actionBtn(root, L(@"发送", @"Send"), NSMakeRect(W - 84, 9, 72, 26), \
-                                        self, @selector(quickNoteSendNow:), ARBtnPrimary, @"paperplane.fill"); \
+    ARActionButton *sendBtn = actionBtn(root, linked ? L(@"发送", @"Send") : L(@"复制", @"Copy"), NSMakeRect(W - 84, 9, 72, 26), \
+                                        self, @selector(quickNoteSendNow:), ARBtnPrimary, linked ? @"paperplane.fill" : @"doc.on.doc"); \
     sendBtn.keyEquivalent = @"\r"; \
     sendBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand; \
     ARActionButton *addBtn = actionBtn(root, L(@"入队", @"Queue"), NSMakeRect(W - 160, 9, 70, 26), \

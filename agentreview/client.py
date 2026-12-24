@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +26,7 @@ from . import (
     work,
 )
 from . import install as installer
+from .tool_paths import find_tool
 
 _CACHE_LOCK = threading.Lock()
 _SESSIONS_CACHE: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
@@ -251,7 +251,7 @@ def catalog(target, *, force: bool = False, manual_only: bool = False):
         "active": active,
         "session": sid,
         "project": project,
-        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffmpeg": bool(find_tool("ffmpeg")),
         "version": updater.current_version(),
         "integrations": installer.integration_status(),
         "extras": installer.extras_status(),
@@ -322,6 +322,8 @@ def _materialize_crop(con, rid: str, comment: dict, existing_path: str = "") -> 
     """Return an on-disk PNG path for a comment, lazily extracting from SQLite images if needed."""
     if artifacts.trusted_file(rid,existing_path,"crops"):
         return existing_path
+    if isinstance(comment.get("desktop_capture"), dict):
+        return ""
     v = int(comment.get("version") or 1)
     p = int(comment.get("page") or 1)
     cid = str(comment.get("id") or f"{v}-{p}")
@@ -384,7 +386,7 @@ def _history_files_present(result: dict) -> bool:
         rid=item["id"]
         if item.get("lease") and item["lease"]["expires"]<=work._now():
             return False
-        if item.get("delivery")=="sending":
+        if item.get("delivery")=="sending" or item.get("attachment_missing"):
             return False
         tp = item.get("thumb_path")
         if tp and not any(artifacts.trusted_file(rid,tp,d) for d in ("crops","recordings")):
@@ -401,9 +403,29 @@ def _history_files_present(result: dict) -> bool:
     return True
 
 
-def history(limit: int = 30, *, review_id=None):
+def _receipt_entries(state, receipt_id):
+    """A restored copy action must not collect notes from other requests."""
+    comments = state.get("comments") or []
+    recs = state.get("recordings") or []
+    if not receipt_id or state.get("request_id") == receipt_id:
+        return comments, recs
+    receipt = state.get("request_receipts", {}).get(receipt_id) or {}
+    cids = set(receipt.get("comment_ids", ()))
+    rids = set(receipt.get("recording_ids", ()))
+    comments = [c for c in comments if c["id"] in cids]
+    recs = [r for r in recs if r["id"] in rids]
+    if (not (cids or rids) or len(comments) != len(cids) or len(recs) != len(rids)
+            or receipt.get("batch") != state.get("batch")
+            or any(x.get("status") != "submitted" for x in comments + recs)):
+        raise ValueError("原批注已更新，请从历史中重新复制")
+    return comments, recs
+
+
+def history(limit: int = 30, *, review_id=None, receipt_id=None):
     from .server import db, page_elements
 
+    if receipt_id and not review_id:
+        raise ValueError("恢复批注时需要原审阅编号")
     cache_key = (str(agents.home()), int(limit))
     retention_days=server.retention_config()["days"]
     sig = (_db_signature(),retention_days)
@@ -426,8 +448,7 @@ def history(limit: int = 30, *, review_id=None):
             if s.get("delivery")=="sending" and time.time()-s.get("sending_at",0)>90:
                 s["delivery"]="uncertain"
             rid = s["id"]
-            comments = s.get("comments") or []
-            recs = s.get("recordings") or []
+            comments, recs = _receipt_entries(s, receipt_id)
             times = [float(x.get("created") or 0) for x in comments + recs]
             first_text = ""
             if comments:
@@ -606,7 +627,7 @@ def history(limit: int = 30, *, review_id=None):
                     if vp and not artifacts.trusted_file(rid,vp,"recordings"):
                         vp = ""
                     kfs = [k for k in (r.get("keyframe_paths") or []) if artifacts.trusted_file(rid,k,"recordings")]
-                    if dock_entries:
+                    if dock_entries or receipt_id:
                         dock_entries.append({"text": r.get("note", ""), "video_file_path": vp or None, "keyframe_paths": kfs})
                     detail_entries.append(
                         {
@@ -659,6 +680,7 @@ def history(limit: int = 30, *, review_id=None):
                     "receiver_label":privacy.clean(receiver),
                     "name": s.get("name", "未命名"),
                     "kind": kind,
+                    "version": s.get("version", 1),
                     "batch":s.get("batch",""),
                     "lease":work.current(s) or {},
                     "tracked":bool(s.get("tracked_batch")),
@@ -680,6 +702,10 @@ def history(limit: int = 30, *, review_id=None):
                     "revision":server.row_revision(raw),
                     "comment_id": first_cid or "",
                     "remaining": len(verify._waiting(s)),
+                    "attachment_missing": any(
+                        artifacts.attachment_missing(rid, row)
+                        for row in (verify._waiting(s) or comments + recs)
+                    ),
                     "can_verify": bool(first_screen_rect or verify.batch_items(s)),
                     "verify_count": len(verify.batch_items(s)),
                     "screen_rect": first_screen_rect,
@@ -746,6 +772,14 @@ def request(data):
         return res
     if op == "release_work":
         return work.handback(data.get("id"),data.get("batch"),None,by_user=True,claim_id=data.get("claim_id") or None)
+    if op == "retry_delivery":
+        from .handoff import retry_delivery
+        if data.get("manual_only"):
+            raise ValueError("仅复制模式下不能重试投递")
+        result = retry_delivery(data["id"], data.get("batch"), data.get("revision"),
+                                confirmed=data.get("confirmed"))
+        invalidate_caches(storage=True)
+        return result
     if op == "resend_history":
         from .handoff import resend
         result=resend(data.get("id"),data.get("target"),data.get("revision"))
@@ -842,7 +876,7 @@ def request(data):
         return verify.select_document_page(data["id"],data["comment_id"],data["report_id"],int(data["page"]),data.get("before"))
     if op == "accept_verify":
         res = verify.accept_verification(
-            str(data.get("id") or ""), data.get("comment_id"),expected=data.get("report_id"),version=data.get("version")
+            str(data.get("id") or ""), data.get("comment_id"),expected=data.get("report_id"),version=data.get("version"),revision=data.get("revision")
         )
         invalidate_caches(storage=True)
         return res

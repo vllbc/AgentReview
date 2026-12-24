@@ -110,3 +110,24 @@ def test_opencode_current_protocol_and_no_double_post(tmp_path, monkeypatch):
             assert posted[0][1]["parts"][0]["text"] == "one"
         finally:
             http.shutdown()
+
+
+@pytest.mark.parametrize("stdout, stderr", [
+    ("queued", "connection reset while waiting for reply"),
+    ("", "unexpected EOF"),
+    ("", "message queued but no active daemon"),
+])
+def test_unknown_queue_failure_does_not_fall_through_to_second_delivery(tmp_path, monkeypatch, stdout, stderr):
+    monkeypatch.setenv("AGENTREVIEW_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(agents, "installed", lambda _: "/bin/sh")
+    cfg = agents.configure("codex", tmp_path, session_id="session")
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, 1, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(terminal_bridge, "deliver_live_terminal", lambda *a, **kw: "simulated")
+    assert agents.launch_terminal(cfg, "one") == "uncertain"
+    assert calls == ["queue"]

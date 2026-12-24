@@ -62,6 +62,46 @@ def _batch(s,batch):
         raise ValueError("该批次已完成")
 
 
+def set_delivery(s, result, reason=None):
+    """Keep the current batch and its native restart receipt in sync."""
+    s["delivery"] = result
+    s.pop("sending_at", None)
+    s.pop("delivery_error", None)
+    if reason:
+        s["delivery_error"] = privacy.clean(reason)
+    for receipt in s.get("request_receipts", {}).values():
+        if receipt.get("batch") == s["batch"]:
+            receipt["delivery"] = result
+    event(s, "delivery_" + result)
+
+
+def received(s):
+    """Only called after validating a consumer action against the live batch."""
+    if s.get("linked") and s.get("batch") and s.get("delivery") != "received":
+        set_delivery(s, "received")
+
+
+def notify_activity():
+    """Send only a wakeup, scoped to this data directory, after commit."""
+    from . import deliverable
+    deliverable.post_native_notification("local.agentreview.activity")
+
+
+def acknowledge(rid, batch):
+    """An exact CLI/MCP fetch succeeded, including the local attachments."""
+    from .server import db, get, save
+    with db(True) as con:
+        s = get(con, rid)
+        _batch(s, batch)
+        changed = s.get("linked") and s.get("delivery") != "received"
+        if changed:
+            received(s)
+            save(con, s)
+    if changed:
+        notify_activity()
+    return s.get("delivery"), s.get("event_seq", 0)
+
+
 def check(con,s,batch,ticket=None,*,finishing=False):
     _batch(s,batch)
     if ticket or s.get("tracked_batch") == batch or s.get("lease"):
@@ -82,6 +122,8 @@ def check(con,s,batch,ticket=None,*,finishing=False):
 
 
 def close(con,s,action,*,reason="",actor=""):
+    if action in ("completed", "revision"):
+        received(s)
     if action in ("expired","released","handback"):
         for item in s["comments"] + s.get("recordings",[]):
             if item.get("status")=="submitted" and item.get("progress") in ("working","received"):
@@ -112,9 +154,11 @@ def claim(rid,batch,worker,ttl=900):
         lease={"claim_id":secrets.token_hex(12),"worker":worker,"batch":batch,"started":now,"expires":now+ttl}
         con.execute("INSERT OR REPLACE INTO claims VALUES(?,?)",(rid,ticket))
         s.update(lease=lease,tracked_batch=batch)
+        received(s)
         event(s,"claimed",actor=worker)
         save(con,s)
-        return {"id":rid,**lease,"ticket":ticket}
+    notify_activity()
+    return {"id":rid,**lease,"ticket":ticket}
 
 
 def renew(rid,batch,ticket,ttl=900):
@@ -144,7 +188,8 @@ def handback(rid,batch,ticket,reason="",*,by_user=False,claim_id=None):
             raise ValueError("处理者已变更，请刷新后确认")
         close(con,s,"released" if by_user else "handback",reason=reason,actor="用户" if by_user else "")
         save(con,s)
-        return {"id":rid,"batch":batch,"released":True}
+    notify_activity()
+    return {"id":rid,"batch":batch,"released":True}
 
 
 def expire(rid):

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import httpx
 
+from .tool_paths import find_tool
+
 
 def _config_home() -> Path:
     return Path(os.environ.get("AGENTREVIEW_CONFIG_HOME", Path.home())).expanduser()
@@ -39,6 +41,10 @@ def _skill_source() -> Path:
 
 
 def _executable_path() -> str:
+    from .standalone import app_path
+
+    if app := app_path():
+        return str(app / "Contents/Helpers/agentreview")
     sibling = Path(sys.executable).parent / (
         "agentreview.exe" if os.name == "nt" else "agentreview"
     )
@@ -82,7 +88,7 @@ def extras_status() -> dict[str, bool]:
         "docs": importlib.util.find_spec("pypdfium2") is not None
         and importlib.util.find_spec("pptx") is not None,
         "web": importlib.util.find_spec("playwright") is not None,
-        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffmpeg": bool(find_tool("ffmpeg")),
         "libreoffice": bool(soffice),
     }
 
@@ -128,7 +134,11 @@ def _install_extras(extra: str) -> dict:
     for k in wanted_keys:
         pkgs.extend(EXTRA_PACKAGES[k])
 
+    from .standalone import app_path, install_extensions
+
     uv = _find_uv_binary()
+    if app := app_path():
+        return install_extensions(app, key, cur, uv)
     repo_root = Path(__file__).resolve().parent.parent
     is_checkout = (repo_root / "pyproject.toml").is_file() and (
         repo_root / "uv.lock"
@@ -546,12 +556,13 @@ def uninstall(
 
 
 def status(port: int = 7823) -> dict:
-    from . import access
+    from . import access, native_pdf
 
     home = _config_home()
     server_ok = False
     review_count = None
     conflict = False
+    pdf_ready = importlib.util.find_spec("pypdfium2") is not None or bool(native_pdf.helper())
     with suppress(httpx.HTTPError, OSError, ValueError):
         health = httpx.get(f"http://127.0.0.1:{port}/api/health",trust_env=False,timeout=2)
         conflict = True
@@ -589,12 +600,11 @@ def status(port: int = 7823) -> dict:
         },
         "capabilities": {
             "images": True,
-            "pdf_and_images": importlib.util.find_spec("pypdfium2") is not None,
-            "pptx_and_docx_render": bool(soffice)
-            and importlib.util.find_spec("pypdfium2") is not None,
+            "pdf_and_images": pdf_ready,
+            "pptx_and_docx_render": bool(soffice) and pdf_ready,
             "pptx_structure": importlib.util.find_spec("pptx") is not None,
             "html_reports": browser_ready(),
-            "ffmpeg": bool(shutil.which("ffmpeg")),
+            "ffmpeg": bool(find_tool("ffmpeg")),
             "desktop_app": (
                 sys.platform == "darwin"
                 and (
@@ -787,7 +797,7 @@ def _install(target, dry_run):
 
 def doctor(port: int = 7823) -> dict:
     """Run comprehensive local diagnostics for AgentReview."""
-    from . import agents, discovery
+    from . import agents, discovery, standalone
 
     st = status(port=port)
     checks: list[dict] = []
@@ -838,7 +848,7 @@ def doctor(port: int = 7823) -> dict:
     else:
         add("database", True, f"尚未初始化（首次使用时创建于 {db_file}）")
 
-    ff = shutil.which("ffmpeg")
+    ff = find_tool("ffmpeg")
     add(
         "ffmpeg",
         bool(ff),
@@ -879,17 +889,21 @@ def doctor(port: int = 7823) -> dict:
     )
 
     if sys.platform == "darwin":
-        bundle = next((p for p in _app_locations(_config_home()) if _owned_app(p)),
-                      _config_home() / "Applications/AgentReview.app")
+        bundled = standalone.app_path()
+        bundle = bundled or next((p for p in _app_locations(_config_home()) if _owned_app(p)),
+                                 _config_home() / "Applications/AgentReview.app")
         binary = bundle / "Contents/MacOS/AgentReview"
         if binary.is_file() and _owned_app(bundle):
             try:
                 from .desktop import check_bundle
                 info = check_bundle(bundle)
+                standalone_app = bool(bundled or "backend" in info)
+                backend_ok = not standalone_app or info.get("backend") is True
                 add(
                     "mac_app",
-                    True,
-                    f"{bundle}（检测到 {info.get('displays', 1)} 块显示器）",
+                    backend_ok,
+                    f"{bundle}（检测到 {info.get('displays', 1)} 块显示器）" if backend_ok else "内置服务未通过自检",
+                    "请重新下载独立版并替换应用",
                 )
                 dr = subprocess.run(
                     ["/usr/bin/codesign", "-d", "-r", "-", str(bundle)],
@@ -906,6 +920,7 @@ def doctor(port: int = 7823) -> dict:
                     "持久化签名（有助于保留授权）"
                     if stable_sig
                     else "临时签名（可选设置，更新后可能需要重新授权）",
+                    "升级独立版后若授权失效，请在通用设置中选择「修复」" if standalone_app else
                     "可在首次授权前运行 agentreview setup-signing，完成后先重启应用",
                 )
                 add(
@@ -923,7 +938,8 @@ def doctor(port: int = 7823) -> dict:
                     "系统设置 → 隐私与安全性 → 辅助功能 → 开启 AgentReview。开关已开但未生效时，在应用通用设置中点对应的「修复」",
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                add("mac_app", False, f"自检失败：{exc}", "运行 agentreview desktop 重建")
+                add("mac_app", False, f"自检失败：{exc}", "请重新下载独立版并替换应用" if bundled else
+                    "运行 agentreview desktop 重建")
         else:
             clt = subprocess.run(
                 ["/usr/bin/xcode-select", "-p"], capture_output=True, check=False

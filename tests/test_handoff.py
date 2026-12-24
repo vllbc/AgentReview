@@ -177,3 +177,90 @@ def test_approved_then_moved_cannot_be_reopened_through_old_verification(isolate
     with pytest.raises(ValueError,match="转交"):
         verify.accept_verification(rid)
     assert server.review(rid)["status"]=="transferred"
+
+
+def _native_screenshot(kind, *, clean=True):
+    if kind == "web":
+        rid = live.create_native_web("https://example.org/private", "A")
+    else:
+        file = UploadFile(io.BytesIO(base64.b64decode(shot("red")["png"])), filename="design.png")
+        rid = server.add(file, target="A")["id"]
+    ctx = {"review_id": rid, "version": 1, "kind": kind}
+    entry = shot("blue", review_context=ctx, text="keep this crop", window="other tab",
+                 masks=[[0.2, 0.2, 0.8, 0.8]], minimal=True)
+    if clean:
+        entry["safe_baseline_png"] = shot("white")["png"]
+    result = desktop.send({"items": [entry]}, "A")
+    assert result["id"] == rid
+    return rid, result["comment_id"]
+
+
+@pytest.mark.parametrize("kind", ["file", "web"])
+def test_transfer_keeps_only_the_selected_masked_image_and_clean_baseline(kind, isolated):
+    from PIL import Image
+
+    rid, _cid = _native_screenshot(kind)
+    sent = client.request({"client": "resend_history", "id": rid, "target": "B"})
+    new = sent["id"]
+    server.delete_review(rid)
+    row, = server.feedback(new)["comments"]
+    assert not row.get("original_page") and not row.get("current_crop")
+    assert rid not in json.dumps(row) and "other tab" not in json.dumps(row)
+    with Image.open(io.BytesIO(server.crop(new, row["id"]).body)) as crop:
+        assert crop.convert("RGB").getpixel((5, 5)) == (0, 0, 255)
+        assert crop.convert("RGB").getpixel((80, 50)) == (24, 25, 29)
+    with server.db() as db:
+        moved = server.get(db, new)["comments"][0]["desktop_capture"]
+    assert moved["masks"] and moved["minimal"] and moved["baseline_safe"]
+    with Image.open(moved["raw_before_path"]) as clean:
+        assert clean.convert("RGB").getpixel((5, 5)) == (255, 255, 255)
+        assert clean.convert("RGB").getpixel((80, 50)) == (24, 25, 29)
+
+
+def test_missing_capture_never_expands_to_the_source_document(isolated):
+    from fastapi import HTTPException
+
+    rid, cid = _native_screenshot("file", clean=False)
+    assert server.crop(rid, cid, version=1).body == server.crop(rid, cid).body
+    entry = client.history(review_id=rid)["items"][0]["entries"][0]
+    Path(entry["crop_path"]).unlink()
+    with pytest.raises(HTTPException, match="截图"):
+        server.crop(rid, cid)
+    detail = client.history(review_id=rid)["items"][0]
+    assert detail["attachment_missing"] and not detail["entries"][0]["crop_path"]
+    with pytest.raises(ValueError, match="截图"):
+        verify.verify_desktop_capture(rid, base64.b64decode(shot()["png"]), cid)
+    for target in ("A", "B"):
+        with pytest.raises(ValueError, match="截图"):
+            client.request({"client": "resend_history", "id": rid, "target": target})
+    assert len(isolated) == 1 and server.review(rid)["status"] == "submitted"
+
+
+def test_native_word_transfer_preserves_each_selection_without_rendered_pages(isolated, monkeypatch):
+    from PIL import Image
+
+    from agentreview import deliverable
+
+    def unavailable(name, data):
+        raise ValueError("No office renderer")
+
+    monkeypatch.setattr(server, "render_document", unavailable)
+    file = Path(__file__).resolve().parents[1] / "examples" / "sample-brief.docx"
+    uploaded = UploadFile(io.BytesIO(file.read_bytes()), filename=file.name)
+    rid = server.add(uploaded, target="A", allow_native_fallback=True)["id"]
+    ctx = {"review_id": rid, "version": 1, "kind": "file"}
+    notes = [shot(color, text=color, review_context=ctx) for color in ("red", "blue")]
+    desktop.send({"items": notes}, "A")
+    sent = client.request({"client": "resend_history", "id": rid, "target": "B"})
+    new = sent["id"]
+    server.delete_review(rid)
+    detail = client.history(review_id=new)["items"][0]
+    assert not detail["attachment_missing"] and detail["version"] == 1
+    assert server.review(new)["native_only"]
+    for row, expected in zip(server.feedback(new)["comments"], [(255, 0, 0), (0, 0, 255)], strict=True):
+        assert "page" not in row and "original_page" not in row
+        with Image.open(io.BytesIO(server.crop(new, row["id"]).body)) as crop:
+            assert crop.convert("RGB").getpixel((10, 10)) == expected
+    monkeypatch.setattr(deliverable, "open_deliverable", lambda path, **kw: {"opened": True})
+    result = client.request({"client": "reopen_review", "id": new, "version": detail["version"]})
+    assert result["opened"] and Path(result["target"]).read_bytes() == file.read_bytes()
