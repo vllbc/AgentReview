@@ -24,7 +24,7 @@
 | --- | --- |
 | Comment on an open window | Choose a conversation from the menu bar and press `⌥⇧A` in the target window. Copy-only mode works too. |
 | Review an agent’s deliverable | Ask in the original conversation, “Open this file for review with AgentReview.” |
-| Return to a review | Click **Continue review** in the conversation or run `agentreview resume ID`. |
+| Return to a review | Open the agent’s `resume_url` (`agentreview://resume/ID`) or run `agentreview resume ID`. |
 
 Both workflows share the macOS floating bar. Files open in system apps and URLs in your default browser. T3 Code is optional.
 
@@ -54,7 +54,7 @@ Install AgentReview from https://github.com/vllbc/AgentReview for this coding ag
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh
 ```
 
-The installer sets up `~/.local/bin/agentreview` and the shared Skill, installs and starts the menu bar app on macOS, then runs `agentreview doctor`. Local macOS builds need Xcode Command Line Tools (`xcode-select --install`). If your shell cannot find the command, check that `~/.local/bin` is on `PATH`.
+The installer sets up `~/.local/bin/agentreview` and the shared Skill, installs and starts the menu bar app, then runs `agentreview doctor`. Local builds need Xcode Command Line Tools (`xcode-select --install`). If your shell cannot find the command, check that `~/.local/bin` is on `PATH`.
 
 The default tracks `main`. To pin [v0.9.0](https://github.com/vllbc/AgentReview/releases/tag/v0.9.0), use this command instead.
 
@@ -62,7 +62,7 @@ The default tracks `main`. To pin [v0.9.0](https://github.com/vllbc/AgentReview/
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/v0.9.0/install.sh | sh -s -- --ref v0.9.0
 ```
 
-Combine installer flags by replacing the first command’s `| sh` with `| sh -s -- --target claude --extras docs`, for example. Use `--cli-only` to skip the desktop app. On an existing install, preview integration changes with `agentreview install --dry-run`.
+Combine installer flags by replacing the first command’s `| sh` with `| sh -s -- --target claude --extras docs`, for example. Supported `--target` values: `skill` (default), `claude`, `codex`, `cursor`, `gemini`, `windsurf`, `opencode`, and `auto`. Use `--cli-only` to skip the desktop app. On an existing install, preview integration changes with `agentreview install --dry-run`.
 
 **First launch.** Opening a file and copying text require no Screen Recording access. Grant it when capturing screenshots or video. Optional Accessibility access helps identify controls and windows. For local builds, set up persistent signing and restart before granting permissions. If an enabled permission still fails after restart, use **Fix** beside that permission in General and grant it again.
 
@@ -72,7 +72,7 @@ Combine installer flags by replacing the first command’s `| sh` with `| sh -s 
 ```sh
 uv tool install git+https://github.com/vllbc/AgentReview.git
 agentreview install --target skill
-agentreview desktop  # macOS
+agentreview desktop
 agentreview doctor
 ```
 
@@ -81,7 +81,7 @@ For a fresh checkout, run these commands at the repository root. Preserve instal
 ```sh
 uv sync --frozen --no-dev
 .venv/bin/agentreview install --target skill
-.venv/bin/agentreview desktop  # macOS
+.venv/bin/agentreview desktop
 .venv/bin/agentreview doctor
 ```
 
@@ -136,7 +136,7 @@ If an older review has no registered original, select a file that matches the sa
 
 ## Conversations and delivery status
 
-Choose a default receiver in the menu bar or with `agentreview init`. Existing reviews keep their original binding. GUI and CLI entries in the same project can appear together when their identities match. Names alone are insufficient. Hover to check the available delivery route.
+Choose a default receiver in the menu bar or with `agentreview init`. AgentReview discovers local sessions across T3 Code, Claude Code, Codex, OpenCode, Gemini CLI, Pi, and Antigravity—including live TUI tabs in Ghostty, tmux, WezTerm, Kitty, iTerm2, and Terminal.app—and works with any other client via copy-only mode or MCP. Existing reviews keep their original binding. GUI and CLI entries in the same project can appear together when their identities match. Names alone are insufficient. Hover to check the available delivery route.
 
 - A sent or queued request has reached the transport. A receipt (`received`) means the agent read the specified batch, claimed it or reported progress. Review the actual changes before approving.
 - For a failed delivery, retry the original conversation or choose a new receiver in History. For `uncertain`, check the original conversation for the batch first to avoid duplicate messages.
@@ -150,8 +150,11 @@ Choose a default receiver in the menu bar or with `agentreview init`. Existing r
 | `review_listen` | `agentreview listen --name LABEL --wait 120` |
 | `review_present` | `agentreview present FILE` |
 | `review_open` (always unbound) | `agentreview open FILE` |
-| `review_get_feedback` | `agentreview feedback ID --wait 45` |
+| — | `agentreview resume ID` |
+| `review_get_feedback` | `agentreview feedback ID --batch BATCH` / `--wait 45` |
 | `review_crop` | — |
+| `review_progress` | `agentreview progress ID BATCH COMMENT_ID STATE --message TEXT` |
+| `review_claim` / `review_renew` / `review_handback` / `review_activity` | `agentreview claim` / `renew` / `handback` / `activity` |
 | `review_submit_revision` | `agentreview revision ID VERSION NEW_FILE --batch BATCH` |
 | `review_desktop_done` | `agentreview desktop-done ID BATCH` |
 | `review_web_open` / `review_web_done` | `agentreview web --detach URL` / `agentreview web-done ID BATCH` |
@@ -164,10 +167,10 @@ The core has six direct dependencies. Viewing a local file in its system app req
 
 | Need | Install |
 | --- | --- |
-| PDF rendering and text extraction, PPTX structure | `agentreview install-extras docs` |
-| Full-page PPTX / DOCX rendering | Add LibreOffice to docs, using `brew install --cask libreoffice` on macOS |
+| PDF rendering and text extraction (source installs; standalone includes PDFKit), PPTX structure | `agentreview install-extras docs` |
+| Full-page PPTX / DOCX rendering | Add LibreOffice to docs (`brew install --cask libreoffice`) |
 | HTML snapshots, live DOM and React hints | `agentreview install-extras web` plus Chrome or Playwright Chromium |
-| MP4 encoding, recording edits and keyframes | Install FFmpeg, using `brew install ffmpeg` on macOS |
+| MP4 encoding, recording edits and keyframes | Install FFmpeg (`brew install ffmpeg`) |
 
 The first command uses your default browser and the floating bar. The second explicitly selects the experimental Playwright overlay viewer. In experimental web mode, add `--diagnostics` only when you want to include redacted console errors and failed request paths.
 
@@ -178,19 +181,19 @@ agentreview web --viewer web --detach http://localhost:3000
 
 ## Privacy and cleanup
 
-- Preview images, text and location hints before sending. Reduce context or copy just the marked image. Detection can miss secrets. Video masks stay at fixed positions as content moves. Your agent may forward data to its model provider. Disable browser speech recognition for sensitive work as it may use an online service.
+- Preview images, text and location hints before sending. Reduce context or copy just the marked image. Detection can miss secrets. Video masks stay at fixed positions as content moves. Your agent may forward data to its model provider.
 - Open only trusted files and keep `127.0.0.1:7823` private. The local service accepts only requests signed by this installation.
 - History defaults to `~/.agentreview` with 30-day retention. Automatic cleanup skips active tasks and pending verification. Preview with `agentreview prune --dry-run`. The unsent queue and optional drafts live separately in `~/Library/Application Support/AgentReview`. Local deletion cannot recall messages or clipboard copies.
 
 ## Update and uninstall
 
-Check with `agentreview update --check` and apply with `agentreview update`. For script installs, uninstall with the command below. Review data is kept by default.
+Check with `agentreview update --check`. Apply updates with `agentreview update` for source or uv tool installs; for the standalone app, replace it with a verified release from [Releases](https://github.com/vllbc/AgentReview/releases). For script installs, uninstall with the command below. Review data is kept by default.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vllbc/AgentReview/main/install.sh | sh -s -- --uninstall
 ```
 
-Append `--purge` only if you intend to delete local review data. For uv tool installs, remove integrations with `agentreview uninstall`, then run `uv tool uninstall agentreview-local`.
+Append `--purge` only if you intend to delete local review data. For uv tool installs, remove integrations with `agentreview uninstall`, then run `uv tool uninstall agentreview-local`. For the standalone app, quit AgentReview and run `/Applications/AgentReview.app/Contents/Helpers/agentreview uninstall` (or move `AgentReview.app` to Trash if no integrations were installed).
 
 ## Development
 
