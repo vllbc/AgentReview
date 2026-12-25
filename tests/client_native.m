@@ -547,6 +547,7 @@ int main(void) {
                                    [NSRunLoop.mainRunLoop addTimer:editorTimer forMode:NSModalPanelRunLoopMode];
                                    [desk ignoreVerificationRegions:nil];
                                    NSMutableDictionary *pageReport=[desk.verifyReport mutableCopy];
+                                   pageReport[@"ok"]=@YES;
                                    pageReport[@"comparison_scope"]=@"page";
                                    pageReport[@"page"]=@3;
                                    pageReport[@"after_page"]=@4;
@@ -554,9 +555,27 @@ int main(void) {
                                    pageReport[@"before_count"]=@8;
                                    pageReport[@"page_match"]=@"content";
                                    pageReport[@"annotation_path"]=bPath;
+                                   // Exercise sequential batch navigation inside VerifyPanel (1/2 -> 2/2 -> 1/2)
+                                   NSMutableDictionary *pageReport2=[pageReport mutableCopy];
+                                   pageReport2[@"comment_id"]=@"c2";
+                                   pageReport2[@"note"]=@"第二条：把表头字号略微放大并保持两栏对齐。";
+                                   pageReport2[@"page"]=@7;
+                                   pageReport2[@"after_page"]=@6;
+                                   desk.verifyBatchReviewId=@"rev456";
+                                   desk.verifyBatchItems=[@[
+                                       @{@"id":@"rev456",@"comment_id":@"c1",@"note":pageReport[@"note"],@"auto_report":pageReport},
+                                       @{@"id":@"rev456",@"comment_id":@"c2",@"note":pageReport2[@"note"],@"auto_report":pageReport2},
+                                   ] mutableCopy];
+                                   desk.verifyBatchIndex=0;
                                    [desk showVerifyModalForReport:pageReport];
                                    if (desk.verifyPages.count!=2) exit(79);
+                                   if (![desk.verifyAcceptBtn.title isEqualToString:@"通过并下一条"]) exit(112);
                                    snapshot(desk.verifyPanel.contentView,@"verify_pages");
+                                   [desk verifyNextItem:nil];
+                                   if (desk.verifyBatchIndex!=1 || ![desk.verifyReport[@"comment_id"] isEqualToString:@"c2"]) exit(113);
+                                   [desk verifyPrevItem:nil];
+                                   if (desk.verifyBatchIndex!=0 || ![desk.verifyReport[@"comment_id"] isEqualToString:@"c1"]) exit(114);
+                                   [desk clearVerifyBatch];
                                    NSButton *zoom=[NSButton new]; zoom.tag=1;
                                    [desk zoomDocumentProof:zoom];
                                    if (desk.verifyPages.lastObject.magnification<=1) exit(80);

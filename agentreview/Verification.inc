@@ -1,3 +1,59 @@
+- (void)clearVerifyBatch {
+    self.verifyBatchItems = nil;
+    self.verifyBatchReviewId = nil;
+    self.verifyBatchIndex = 0;
+}
+- (void)syncPendingAfterDecision:(id)pending forReview:(NSString *)rid {
+    if (!rid.length) return;
+    if ([pending isKindOfClass:NSDictionary.class]) {
+        self.pendingVerifyInfo = pending;
+        self.verifyUnavailable = NO;
+        self.lastNotifiedVerifyId = nil;
+    } else if ([(self.pendingVerifyInfo[@"id"] ?: @"") isEqualToString:rid]) {
+        self.pendingVerifyInfo = nil;
+        self.verifyUnavailable = NO;
+    }
+    [self layoutFloatingDock];
+    [self syncFloatingDock];
+}
+- (void)advanceVerifyBatchWithItems:(NSArray *)items
+                           reviewId:(NSString *)rid
+                     preferredIndex:(NSInteger)preferredIndex
+                              toast:(NSString *)toast {
+    if (!items.count || !rid.length) {
+        [self clearVerifyBatch];
+        [self.verifyPanel orderOut:nil];
+        return;
+    }
+    self.verifyBatchReviewId = rid;
+    self.verifyBatchItems = [items mutableCopy];
+    NSInteger nextIdx = MAX(0, MIN(preferredIndex, (NSInteger)items.count - 1));
+    self.verifyBatchIndex = nextIdx;
+    if (toast.length)
+        [self flashDockToast:toast];
+    [self inspectPendingItem:items[nextIdx]];
+}
+- (void)verifyPrevItem:(id)sender {
+    if (self.verifying || self.verifyBatchItems.count <= 1 || self.verifyBatchIndex <= 0)
+        return;
+    self.verifyBatchIndex--;
+    [self inspectPendingItem:self.verifyBatchItems[self.verifyBatchIndex]];
+}
+- (void)verifyNextItem:(id)sender {
+    if (self.verifying || self.verifyBatchItems.count <= 1 ||
+        self.verifyBatchIndex + 1 >= (NSInteger)self.verifyBatchItems.count)
+        return;
+    self.verifyBatchIndex++;
+    [self inspectPendingItem:self.verifyBatchItems[self.verifyBatchIndex]];
+}
+- (void)verifyBackToList:(id)sender {
+    if (self.verifying)
+        return;
+    NSString *rid = self.verifyBatchReviewId ?: self.verifyReport[@"id"] ?: @"";
+    [self.verifyPanel orderOut:nil];
+    if (rid.length)
+        [self loadBatchReview:rid];
+}
 - (void)toggleBatchCheck:(NSButton *)sender {
     if (sender==self.batchAll)
         for (NSButton *box in self.batchChecks) box.state=sender.state==NSControlStateValueOff ? NSControlStateValueOff : NSControlStateValueOn;
@@ -16,7 +72,7 @@
     if (!rows.count || self.batchChecks) return;
     NSAlert *dialog=[NSAlert new];
     dialog.messageText=[NSString stringWithFormat:L(@"验收 %lu 条批注",@"Review %lu comments"),(unsigned long)rows.count];
-    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"需要手动核对的条目默认不勾选。点「查看」逐条检查，再通过所选项。",@"Items that need a manual check start unchecked. Inspect them before approving.")];
+    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"需要手动核对的条目默认不勾选。点「查看」可连续逐条核对与通过，或勾选后批量通过。",@"Items that need a manual check start unchecked. Click Inspect to step through them sequentially, or select to bulk-approve.")];
     [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
     self.batchApprove=[dialog addButtonWithTitle:L(@"通过所选",@"Approve selected")];
     CGFloat width=490, height=MIN(330,rows.count*56);
@@ -81,7 +137,10 @@
     self.batchUnchecked=unchecked;
     self.batchChecks=nil; self.batchAll=nil; self.batchApprove=nil;
     if (code>=2000 && code-2000<rows.count) {
-        [self inspectPendingItem:rows[code-2000]];
+        self.verifyBatchReviewId = rid;
+        self.verifyBatchItems = [rows mutableCopy];
+        self.verifyBatchIndex = code - 2000;
+        [self inspectPendingItem:rows[self.verifyBatchIndex]];
         return;
     }
     if (code!=NSAlertSecondButtonReturn) return;
@@ -94,12 +153,9 @@
         NSDictionary *reply=[self bridge:@{@"client":@"accept_batch",@"id":rid,@"revision":list[@"revision"],@"items":ids}];
         dispatch_async(dispatch_get_main_queue(),^{
             self.verifying=NO;
-            if ([self.pendingVerifyInfo[@"id"] isEqual:rid] && [reply[@"ok"] boolValue]) {
-                self.pendingVerifyInfo=[reply[@"pending"] isKindOfClass:NSDictionary.class] ? reply[@"pending"] : nil;
-                self.verifyUnavailable=NO;
-                self.lastNotifiedVerifyId=nil;
-                [self layoutFloatingDock];
-                [self syncFloatingDock];
+            if ([reply[@"ok"] boolValue]) {
+                [self clearVerifyBatch];
+                [self syncPendingAfterDecision:reply[@"pending"] forReview:rid];
             }
             if (self.activeReview) [self refreshActiveReview:nil];
             if (self.showingHistory) [self showHistory:nil];
@@ -149,18 +205,25 @@
         return;
     }
     if ([item[@"deliverable_kind"] isEqual:@"file"] || [item[@"manual_only"] boolValue]) {
+        [self.verifyPanel orderOut:nil];
+        NSString *rid = item[@"id"] ?: @"";
+        BOOL inBatch = self.verifyBatchItems.count > 1 && [self.verifyBatchReviewId isEqualToString:rid];
+        NSInteger prevIdx = self.verifyBatchIndex;
         NSAlert *a=[NSAlert new];
         BOOL video=[item[@"recording"] boolValue], file=[item[@"deliverable_kind"] isEqual:@"file"];
         BOOL canPlay=video && [item[@"video_path"] length];
-        a.messageText=video ? L(@"核对录屏中的操作",@"Check the recorded interaction") :
+        NSString *baseTitle = video ? L(@"核对录屏中的操作",@"Check the recorded interaction") :
             (file ? L(@"请直接核对交付物",@"Review the delivery directly") : L(@"请核对原批注",@"Check the original note"));
+        a.messageText = inBatch
+            ? [NSString stringWithFormat:@"%@ (%ld / %lu)", baseTitle, (long)prevIdx + 1, (unsigned long)self.verifyBatchItems.count]
+            : baseTitle;
         NSString *tip=video ? L(@"回放原录屏，在修订后重复操作，再确认结果。",@"Play the original recording and repeat the steps after the fix.") :
             (file ? L(@"无法可靠匹配页面。打开最新文件核对后，可直接通过。",@"Page matching is uncertain. Open the latest file to check it before approving.") :
              L(@"没有可用的屏幕选区，请在历史中核对原批注。",@"No capture region is available. Check the original note in History."));
         a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",item[@"note"] ?: @"",tip];
         [a addButtonWithTitle:L(@"稍后",@"Later")];
         [a addButtonWithTitle:canPlay ? L(@"播放录屏",@"Play recording") : (file ? L(@"打开文件",@"Open file") : L(@"查看记录",@"History"))];
-        [a addButtonWithTitle:L(@"已核对，通过",@"Approve")];
+        [a addButtonWithTitle:inBatch ? L(@"通过并下一条",@"Approve & Next") : L(@"已核对，通过",@"Approve")];
         NSModalResponse result=[a runModal];
         if (result==NSAlertSecondButtonReturn) {
             if (canPlay) {
@@ -169,18 +232,30 @@
             else [self showHistory:item[@"id"]];
         } else if (result==NSAlertThirdButtonReturn) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-                NSDictionary *reply=[self bridge:@{@"client":@"accept_verify",@"id":item[@"id"],@"comment_id":item[@"comment_id"],@"version":item[@"version"],@"revision":item[@"revision"] ?: @""}];
+                NSDictionary *reply=[self bridge:@{@"client":@"accept_verify",@"id":rid,@"comment_id":item[@"comment_id"],@"version":item[@"version"],@"revision":item[@"revision"] ?: @""}];
+                NSDictionary *nextList = nil;
+                if ([reply[@"ok"] boolValue] && [reply[@"pending"] isKindOfClass:NSDictionary.class]) {
+                    nextList = [self bridge:@{@"client":@"verify_list",@"id":rid}];
+                }
                 dispatch_async(dispatch_get_main_queue(),^{
                     if ([reply[@"ok"] boolValue]) {
-                        if ([self.pendingVerifyInfo[@"id"] isEqual:item[@"id"]]) {
-                            self.pendingVerifyInfo=[reply[@"pending"] isKindOfClass:NSDictionary.class] ? reply[@"pending"] : nil;
-                            self.verifyUnavailable=NO;
+                        [self syncPendingAfterDecision:reply[@"pending"] forReview:rid];
+                        if (self.showingHistory) [self showHistory:rid];
+                        [self refreshActiveReview:nil];
+                        NSArray *nextItems = [nextList[@"ok"] boolValue] && [nextList[@"items"] isKindOfClass:NSArray.class]
+                                                 ? nextList[@"items"] : nil;
+                        if (nextItems.count) {
+                            [self advanceVerifyBatchWithItems:nextItems reviewId:rid preferredIndex:prevIdx
+                                                        toast:[NSString stringWithFormat:L(@"✓ 已通过 · 剩余 %lu 条",@"✓ Approved · %lu left"),(unsigned long)nextItems.count]];
+                            return;
                         }
-                        if (self.showingHistory) [self showHistory:item[@"id"]];
-                        [self flashDockToast:L(@"已验收",@"Approved")];
-                    } else alert(L(@"验收未保存",@"Decision not saved"),reply[@"error"] ?: @"");
-                    [self refreshActiveReview:nil];
-                    [self layoutFloatingDock];
+                        [self clearVerifyBatch];
+                        [self flashDockToast:inBatch ? L(@"✓ 全部批注验收通过",@"✓ All Fixes Verified") : L(@"已验收",@"Approved")];
+                    } else {
+                        alert(L(@"验收未保存",@"Decision not saved"),reply[@"error"] ?: @"");
+                        [self refreshActiveReview:nil];
+                        [self layoutFloatingDock];
+                    }
                 });
             });
         } else if ([self.pendingVerifyInfo[@"count"] integerValue]<=1) { self.verifyUnavailable=YES; [self layoutFloatingDock]; }
@@ -471,32 +546,53 @@
     NSString *version=report[@"report_id"] ?: @"";
     NSString *cid = self.verifyReport[@"comment_id"] ?: @"";
     NSString *rid = self.verifyReport[@"id"] ?: @"";
-    NSDictionary *pendingBefore = self.pendingVerifyInfo;
-    [self.verifyPanel orderOut:nil];
-    if (!rid.length)
+    if (!rid.length) {
+        [self.verifyPanel orderOut:nil];
         return;
-    [self clearPendingVerifyIfMatching:rid];
+    }
+    BOOL hadBatch = self.verifyBatchItems.count > 1 && [self.verifyBatchReviewId isEqualToString:rid];
+    NSInteger prevIdx = self.verifyBatchIndex;
+    self.verifying = YES;
+    self.verifyAcceptBtn.enabled = NO;
+    self.verifyRejectBtn.enabled = NO;
+    [self.verifyAcceptBtn setNeedsDisplay:YES];
+    [self.verifyRejectBtn setNeedsDisplay:YES];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *result = [self bridge:@{@"client" : @"accept_verify", @"id" : rid, @"comment_id":cid, @"report_id":version}];
+      NSDictionary *nextList = nil;
+      if ([result[@"ok"] boolValue] && [result[@"pending"] isKindOfClass:NSDictionary.class]) {
+          nextList = [self bridge:@{@"client" : @"verify_list", @"id" : rid}];
+      }
       dispatch_async(dispatch_get_main_queue(), ^{
+        self.verifying = NO;
         if (![result[@"ok"] boolValue]) {
-            if (!self.pendingVerifyInfo && [pendingBefore[@"id"] isEqualToString:rid]) {
-                self.pendingVerifyInfo = pendingBefore;
-                self.verifyUnavailable = NO;
-                [self layoutFloatingDock];
-                [self syncFloatingDock];
-            }
+            self.verifyAcceptBtn.enabled = YES;
+            self.verifyRejectBtn.enabled = YES;
+            [self.verifyAcceptBtn setNeedsDisplay:YES];
+            [self.verifyRejectBtn setNeedsDisplay:YES];
             if (version.length && self.verifyReport==report) [self.verifyPanel makeKeyAndOrderFront:nil];
-            alert(L(@"验收未保存", @"Decision not saved"),result[@"error"] ?: @""); return;
+            alert(L(@"验收未保存", @"Decision not saved"),result[@"error"] ?: @"");
+            return;
         }
-        if ([result[@"ok"] boolValue]) {
-            self.hasUnverifiedDesktopBatch = YES;
-            self.lastNotifiedVerifyId = nil;
-            [self ensureVerifyPollTimer];
-        }
-        [self flashDockToast:L(@"✓ 视觉验收通过", @"✓ Visual Fix Verified")];
+        [self syncPendingAfterDecision:result[@"pending"] forReview:rid];
         if (self.showingHistory)
             [self showHistory:nil];
+        if (self.activeReview)
+            [self refreshActiveReview:nil];
+        NSArray *nextItems = [nextList[@"ok"] boolValue] && [nextList[@"items"] isKindOfClass:NSArray.class]
+                                 ? nextList[@"items"] : nil;
+        if (nextItems.count) {
+            [self advanceVerifyBatchWithItems:nextItems reviewId:rid preferredIndex:prevIdx
+                                        toast:[NSString stringWithFormat:L(@"✓ 已通过 · 剩余 %lu 条", @"✓ Approved · %lu left"), (unsigned long)nextItems.count]];
+            return;
+        }
+        [self clearVerifyBatch];
+        [self.verifyPanel orderOut:nil];
+        self.hasUnverifiedDesktopBatch = YES;
+        self.lastNotifiedVerifyId = nil;
+        [self ensureVerifyPollTimer];
+        [self flashDockToast:hadBatch ? L(@"✓ 全部批注验收通过", @"✓ All Fixes Verified")
+                                      : L(@"✓ 视觉验收通过", @"✓ Visual Fix Verified")];
       });
     });
 }
@@ -509,10 +605,16 @@
     NSString *rid = self.verifyReport[@"id"] ?: @"";
     NSString *reason = self.verifyRejectField.stringValue ?: @"";
     NSString *tgt = self.target ?: @"";
-    [self.verifyPanel orderOut:nil];
-    if (!rid.length)
+    if (!rid.length) {
+        [self.verifyPanel orderOut:nil];
         return;
-    [self clearPendingVerifyIfMatching:rid];
+    }
+    NSInteger prevIdx = self.verifyBatchIndex;
+    self.verifying = YES;
+    self.verifyAcceptBtn.enabled = NO;
+    self.verifyRejectBtn.enabled = NO;
+    [self.verifyAcceptBtn setNeedsDisplay:YES];
+    [self.verifyRejectBtn setNeedsDisplay:YES];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       NSDictionary *rep = [self bridge:@{
           @"client" : @"reject_verify", @"comment_id":cid, @"report_id":version,
@@ -520,38 +622,85 @@
           @"reason" : reason,
           @"target" : tgt
       }];
+      NSDictionary *nextList = nil;
+      if ([rep[@"ok"] boolValue] && [rep[@"pending"] isKindOfClass:NSDictionary.class]) {
+          nextList = [self bridge:@{@"client" : @"verify_list", @"id" : rid}];
+      }
       dispatch_async(dispatch_get_main_queue(), ^{
+        self.verifying = NO;
         NSString *delivery = rep[@"delivery"] ?: @"";
         BOOL sentToAgent = [delivery isEqual:@"sent"] || [delivery isEqual:@"queued"] || [delivery isEqual:@"launched"];
         if (rep[@"markdown"] || rep[@"message"]) {
             self.lastSentMarkdown = rep[@"markdown"] ?: rep[@"message"];
             [self updateLabel];
         }
-        if ([rep[@"ok"] boolValue] && sentToAgent) {
-            self.lastNotifiedVerifyId = nil;
-            self.hasUnverifiedDesktopBatch = YES;
-            [self ensureVerifyPollTimer];
-            [self flashDockToast:[delivery isEqual:@"queued"] ? L(@"打回意见已排队",@"Revision request queued") : L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
-        } else if ([rep[@"ok"] boolValue]) {
+        if (![rep[@"ok"] boolValue]) {
+            self.verifyAcceptBtn.enabled = YES;
+            self.verifyRejectBtn.enabled = YES;
+            [self.verifyAcceptBtn setNeedsDisplay:YES];
+            [self.verifyRejectBtn setNeedsDisplay:YES];
+            if (!rep[@"id"] && self.verifyReport==report) [self.verifyPanel makeKeyAndOrderFront:nil];
+            alert(L(@"打回重修未送达", @"Reject delivery failed"),
+                  rep[@"delivery_error"] ?: rep[@"error"] ?: L(@"请检查目标会话", @"Check the target conversation"));
+            return;
+        }
+        [self syncPendingAfterDecision:rep[@"pending"] forReview:rid];
+        if (!sentToAgent) {
             NSString *clip = rep[@"markdown"] ?: rep[@"message"] ?: @"";
             if (clip.length) {
                 [NSPasteboard.generalPasteboard clearContents];
                 [NSPasteboard.generalPasteboard setString:clip forType:NSPasteboardTypeString];
             }
-            [self flashDockToast:L(@"✓ 已复制重修说明 MD", @"✓ Copied Reject MD")];
         } else {
-            if (!rep[@"id"] && self.verifyReport==report) [self.verifyPanel makeKeyAndOrderFront:nil];
-            alert(L(@"打回重修未送达", @"Reject delivery failed"),
-                  rep[@"delivery_error"] ?: rep[@"error"] ?: L(@"请检查目标会话", @"Check the target conversation"));
+            self.lastNotifiedVerifyId = nil;
+            self.hasUnverifiedDesktopBatch = YES;
+            [self ensureVerifyPollTimer];
         }
         if (self.showingHistory)
             [self showHistory:nil];
+        if (self.activeReview)
+            [self refreshActiveReview:nil];
+        NSArray *nextItems = [nextList[@"ok"] boolValue] && [nextList[@"items"] isKindOfClass:NSArray.class]
+                                 ? nextList[@"items"] : nil;
+        if (nextItems.count) {
+            NSString *msg = sentToAgent
+                ? [NSString stringWithFormat:L(@"↺ 已打回重修 · 剩余 %lu 条", @"↺ Rejected · %lu left"), (unsigned long)nextItems.count]
+                : [NSString stringWithFormat:L(@"✓ 已复制重修说明 · 剩余 %lu 条", @"✓ Copied Reject MD · %lu left"), (unsigned long)nextItems.count];
+            [self advanceVerifyBatchWithItems:nextItems reviewId:rid preferredIndex:prevIdx toast:msg];
+            return;
+        }
+        [self clearVerifyBatch];
+        [self.verifyPanel orderOut:nil];
+        if (sentToAgent) {
+            [self flashDockToast:[delivery isEqual:@"queued"] ? L(@"打回意见已排队",@"Revision request queued") : L(@"↺ 已打回让 AI 重修", @"↺ Sent Diff Back to AI")];
+        } else {
+            [self flashDockToast:L(@"✓ 已复制重修说明 MD", @"✓ Copied Reject MD")];
+        }
       });
     });
 }
 
 - (void)showVerifyModalForReport:(NSDictionary *)rep {
     self.verifyReport = rep;
+    NSString *repRid = rep[@"id"] ?: @"";
+    NSString *repCid = rep[@"comment_id"] ?: @"";
+    if (self.verifyBatchReviewId.length && ![self.verifyBatchReviewId isEqualToString:repRid]) {
+        [self clearVerifyBatch];
+    } else if (self.verifyBatchItems.count && repCid.length) {
+        for (NSUInteger i = 0; i < self.verifyBatchItems.count; i++) {
+            NSDictionary *row = self.verifyBatchItems[i];
+            if ([row[@"comment_id"] isEqualToString:repCid]) {
+                self.verifyBatchIndex = (NSInteger)i;
+                NSMutableDictionary *updated = [row mutableCopy];
+                updated[@"auto_report"] = rep;
+                self.verifyBatchItems[i] = updated;
+                break;
+            }
+        }
+    }
+    BOOL inBatch = self.verifyBatchItems.count > 1 && [self.verifyBatchReviewId isEqualToString:repRid];
+    NSInteger batchIdx = self.verifyBatchIndex;
+    NSUInteger batchCount = self.verifyBatchItems.count;
     BOOL pages=[rep[@"comparison_scope"] isEqual:@"page"];
     self.verifyPages=nil;
     NSSize available=(NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame.size;
@@ -572,6 +721,13 @@
         p.hasShadow = YES;
         self.verifyPanel = p;
     }
+    __weak Desk *weakSelf = self;
+    ((VerifyPanel *)self.verifyPanel).onNavigate = ^(NSInteger delta) {
+        if (delta < 0) [weakSelf verifyPrevItem:nil];
+        else if (delta > 0) [weakSelf verifyNextItem:nil];
+    };
+    BOOL wasVisible = self.verifyPanel.isVisible;
+    NSSize prevSz = wasVisible ? self.verifyPanel.contentView.bounds.size : NSZeroSize;
     [self.verifyPanel setContentSize:NSMakeSize(W,H)];
     ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
     bg.bgColor = arCanvasBg();
@@ -635,13 +791,61 @@
     quoteBar.borderColor = arCardBorder();
     quoteBar.borderWidth = 0.85;
     [bg addSubview:quoteBar];
+    CGFloat qbW = W - 40;
+    CGFloat navReserve = 0;
+    if (inBatch) {
+        CGFloat listW = arUseEnglish() ? 50.0 : 52.0;
+        CGFloat listX = qbW - listW - 5;
+        ARActionButton *listBtn =
+            actionBtn(quoteBar, L(@"列表", @"List"), NSMakeRect(listX, 4, listW, 22), self,
+                      @selector(verifyBackToList:), ARBtnGhost, @"list.bullet");
+        listBtn.cornerRadius = 6;
+        listBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+        listBtn.symbolPointSize = 10.0;
+        listBtn.toolTip = L(@"返回全部待验收列表", @"Back to pending list");
+
+        ARDynamicBox *qSep = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(listX - 5, 7, 1, 16)];
+        qSep.bgColor = arHairlineColor();
+        [quoteBar addSubview:qSep];
+
+        CGFloat nextX = listX - 5 - 24 - 2;
+        ARActionButton *nextBtn =
+            actionBtn(quoteBar, @"", NSMakeRect(nextX, 4, 24, 22), self, @selector(verifyNextItem:),
+                      ARBtnGhost, @"chevron.right");
+        nextBtn.cornerRadius = 6;
+        nextBtn.symbolPointSize = 10.0;
+        nextBtn.enabled = (batchIdx + 1 < (NSInteger)batchCount);
+        nextBtn.toolTip = L(@"下一条待验收批注 (⌘])", @"Next pending comment (⌘])");
+
+        CGFloat idxW = 42.0;
+        CGFloat idxX = nextX - idxW - 1;
+        NSTextField *idxLbl = [NSTextField
+            labelWithString:[NSString stringWithFormat:@"%ld / %lu", (long)batchIdx + 1,
+                                                       (unsigned long)batchCount]];
+        idxLbl.frame = NSMakeRect(idxX, 6, idxW, 17);
+        idxLbl.alignment = NSTextAlignmentCenter;
+        idxLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        idxLbl.textColor = arAccentBlue();
+        [quoteBar addSubview:idxLbl];
+
+        CGFloat prevX = idxX - 24 - 1;
+        ARActionButton *prevBtn =
+            actionBtn(quoteBar, @"", NSMakeRect(prevX, 4, 24, 22), self, @selector(verifyPrevItem:),
+                      ARBtnGhost, @"chevron.left");
+        prevBtn.cornerRadius = 6;
+        prevBtn.symbolPointSize = 10.0;
+        prevBtn.enabled = (batchIdx > 0);
+        prevBtn.toolTip = L(@"上一条待验收批注 (⌘[)", @"Previous pending comment (⌘[)");
+
+        navReserve = qbW - prevX + 8;
+    }
     if (original.length) {
         NSString *badgeTxt = L(@"原批注", @"Request");
         CGFloat bw = arUseEnglish() ? 60.0 : 48.0;
         pillBadge(quoteBar, badgeTxt, NSMakeRect(8, 5, bw, 20),
                   arAccentBlue(), [arAccentBlue() colorWithAlphaComponent:0.12]);
         NSTextField *note = [NSTextField labelWithString:original];
-        note.frame = NSMakeRect(14 + bw, 6, W - 64 - bw, 18);
+        note.frame = NSMakeRect(14 + bw, 6, MAX(80, qbW - 24 - bw - navReserve), 18);
         note.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
         note.textColor = NSColor.labelColor;
         note.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -653,7 +857,7 @@
         NSTextField *note = [NSTextField labelWithString:
             L(@"拖动滑块或按左右方向键查看修改，空格切换前后。",
               @"Use arrows or drag to compare. Space toggles between images.")];
-        note.frame = NSMakeRect(10, 6, W - 60, 18);
+        note.frame = NSMakeRect(10, 6, MAX(80, qbW - 20 - navReserve), 18);
         note.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
         note.textColor = NSColor.secondaryLabelColor;
         note.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -756,18 +960,25 @@
     actionBtn(vFoot, L(@"重新框选", @"Reselect"), NSMakeRect(126, 15, 104, 32), self,
               @selector(reframeVerify:), ARBtnSecondary, @"crop").cornerRadius=8.5;
     }
+    CGFloat okW = inBatch ? 128 : 114;
     ARActionButton *okBtn =
-        actionBtn(vFoot, L(@"验收通过", @"Accept Fix"), NSMakeRect(W - 134, 15, 114, 32), self,
+        actionBtn(vFoot, inBatch ? L(@"通过并下一条", @"Accept & Next") : L(@"验收通过", @"Accept Fix"),
+                  NSMakeRect(W - 20 - okW, 15, okW, 32), self,
                   @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
     okBtn.cornerRadius = 8.5;
+    okBtn.toolTip = inBatch ? L(@"通过当前批注并自动进入下一条", @"Approve this item and continue to the next")
+                            : L(@"标记当前修改已验收通过", @"Mark this fix as verified");
+    self.verifyAcceptBtn = okBtn;
 
     ARActionButton *rejBtn =
-        actionBtn(vFoot, L(@"打回重修", @"Reject & Fix"), NSMakeRect(W - 260, 15, 118, 32), self,
+        actionBtn(vFoot, L(@"打回重修", @"Reject & Fix"), NSMakeRect(W - 20 - okW - 12 - 118, 15, 118, 32), self,
                   @selector(rejectVerifyNow:), ARBtnDanger, @"arrow.uturn.backward");
     rejBtn.cornerRadius = 8.5;
+    self.verifyRejectBtn = rejBtn;
 
     [NSApp activateIgnoringOtherApps:YES];
-    [self centerPanelOnActiveScreen:self.verifyPanel];
+    if (!wasVisible || fabs(prevSz.width - W) > 1 || fabs(prevSz.height - H) > 1)
+        [self centerPanelOnActiveScreen:self.verifyPanel];
     [self.verifyPanel makeKeyAndOrderFront:nil];
     if (!pages) [self.verifyPanel makeFirstResponder:cmp];
     arHaptic(NSHapticFeedbackPatternGeneric);

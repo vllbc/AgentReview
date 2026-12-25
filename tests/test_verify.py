@@ -228,3 +228,21 @@ def test_batch_accept_is_atomic_and_scoped(capture):
     rows = client.request({"client":"verify_list", "id":rid})
     assert approve([ids[1]])["status"] == "approved"
     assert verify.pending_verification(review_id=rid) is None
+
+
+def test_reject_verification_returns_remaining_pending_for_sequential_review(capture):
+    from agentreview import live
+
+    sent = desktop.send({"items": [
+        {"png": base64.b64encode(frame()).decode(), "text": note,
+         "screen_rect": [1, 2, 200, 100]} for note in ("first fix", "second fix")
+    ]}, None)
+    rid = sent["id"]
+    live.complete(rid, sent["batch"], "desktop")
+    first, second = [row["comment_id"] for row in client.request({"client": "verify_list", "id": rid})["items"]]
+    verify.verify_desktop_capture(rid, frame(), cid=first)
+    rejected = verify.reject_verification(rid, "still misaligned", None, cid=first)
+    assert rejected["ok"] is True
+    assert rejected["pending"] is not None
+    assert rejected["pending"]["comment_id"] == second
+    assert rejected["pending"]["count"] == 1

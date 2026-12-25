@@ -894,7 +894,7 @@ def reject_verification(rid: str, reason: str, target: str | None, cid=None,*,ex
 
         deliverable.post_native_notification()
     delivered = True if not target else (res.get("delivery") in ("sent", "launched", "queued"))
-    return {"ok": delivered, **res}
+    return {"ok": delivered, **res, "pending": pending_verification(review_id=rid)}
 
 
 def review_verify_anchor(rid: str, cid=None) -> dict | None:

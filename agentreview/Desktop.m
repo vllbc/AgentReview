@@ -626,6 +626,7 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
 #import "Practice.h"
 
 @interface VerifyPanel : NSPanel
+@property(copy) void (^onNavigate)(NSInteger delta);
 @end
 @implementation VerifyPanel
 - (BOOL)canBecomeKeyWindow {
@@ -640,6 +641,16 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
     if (mods == NSEventModifierFlagCommand && [key isEqual:@"w"]) {
         [self orderOut:nil];
         return YES;
+    }
+    if (mods == NSEventModifierFlagCommand && self.onNavigate) {
+        if ([key isEqual:@"["]) {
+            self.onNavigate(-1);
+            return YES;
+        }
+        if ([key isEqual:@"]"]) {
+            self.onNavigate(1);
+            return YES;
+        }
     }
     if (event.keyCode == kVK_Escape && mods == 0) {
         BOOL imeActive = [self.firstResponder isKindOfClass:NSTextView.class] &&
@@ -1245,8 +1256,13 @@ static NSImage *statusIcon(void) {
 @property(strong) ARCompareView *verifyCompareView;
 @property(copy) NSArray<NSScrollView *> *verifyPages;
 @property(strong) ARActionButton *verifyDiffBtn;
+@property(weak) ARActionButton *verifyAcceptBtn;
+@property(weak) ARActionButton *verifyRejectBtn;
 @property(strong) NSTextField *verifyRejectField;
 @property(strong) NSDictionary *verifyReport;
+@property(strong) NSMutableArray<NSDictionary *> *verifyBatchItems;
+@property(copy) NSString *verifyBatchReviewId;
+@property NSInteger verifyBatchIndex;
 @property(strong) NSDictionary *pendingVerifyInfo;
 @property BOOL verifyUnavailable;
 @property(strong) NSArray<NSButton *> *batchChecks;
