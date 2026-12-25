@@ -567,6 +567,72 @@ static void respond(NSInteger response) {
                               if (fabs(mw.frame.origin.x - winOrig.x) > 0.5 ||
                                   fabs(mw.frame.origin.y - winOrig.y) > 0.5)
                                   exit(19);
+                              // Verify zoom in/out/reset, anchor-preserving zoom, panning, fine zoomed markup,
+                              // zoom-invariant export, and Compose expand/restore layout.
+                              NSData *pngAt1x = pngFor([d.activeCanvas renderedImage]);
+                              NSRect fitRect = [d.activeCanvas fitImageRect];
+                              [d markupZoomIn:nil];
+                              if (d.activeCanvas.zoomScale <= 1.05 ||
+                                  ![d.composeZoomResetBtn.title isEqualToString:@"125%"])
+                                  exit(180);
+                              // Anchor-preserving zoom to 400% around a non-center point
+                              NSPoint anchor = NSMakePoint(NSMidX(fitRect) + fitRect.size.width * 0.25,
+                                                           NSMidY(fitRect) - fitRect.size.height * 0.2);
+                              NSPoint normBefore = [d.activeCanvas normFromViewPoint:anchor];
+                              [d.activeCanvas setZoomScale:4.0 aroundViewPoint:anchor];
+                              NSPoint normAfter = [d.activeCanvas normFromViewPoint:anchor];
+                              if (fabs(normBefore.x - normAfter.x) > 0.02 ||
+                                  fabs(normBefore.y - normAfter.y) > 0.02)
+                                  exit(181);
+                              if (![d.composeZoomResetBtn.title isEqualToString:@"400%"] ||
+                                  ![d.activeCanvas canPan])
+                                  exit(182);
+                              // Zoomed export must be byte-identical to 1x export
+                              NSData *pngAt4x = pngFor([d.activeCanvas renderedImage]);
+                              if (![pngAt1x isEqualToData:pngAt4x])
+                                  exit(183);
+                              // Drag-to-pan in View tool moves panOffset without drawing or moving window
+                              d.activeCanvas.tool = ARMarkupToolNone;
+                              NSPoint panBefore = d.activeCanvas.panOffset;
+                              NSPoint c0 = [d.activeCanvas convertPoint:NSMakePoint(NSMidX(d.activeCanvas.bounds),
+                                                                                    NSMidY(d.activeCanvas.bounds))
+                                                                 toView:nil];
+                              [d.activeCanvas mouseDown:dragEvent(mw, NSEventTypeLeftMouseDown, c0.x, c0.y)];
+                              [d.activeCanvas mouseDragged:dragEvent(mw, NSEventTypeLeftMouseDragged, c0.x + 28, c0.y - 18)];
+                              [d.activeCanvas mouseUp:dragEvent(mw, NSEventTypeLeftMouseUp, c0.x + 28, c0.y - 18)];
+                              if (fabs(d.activeCanvas.panOffset.x - panBefore.x) < 1.0 &&
+                                  fabs(d.activeCanvas.panOffset.y - panBefore.y) < 1.0)
+                                  exit(184);
+                              if (d.activeCanvas.shapes.count != 1)
+                                  exit(185);
+                              // Fine-grained small box while zoomed at 400% (norm delta < 0.015, view delta > 5pt)
+                              d.activeCanvas.tool = ARMarkupToolRect;
+                              [d.activeCanvas mouseDown:dragEvent(mw, NSEventTypeLeftMouseDown, c0.x, c0.y)];
+                              [d.activeCanvas mouseDragged:dragEvent(mw, NSEventTypeLeftMouseDragged, c0.x + 8, c0.y + 8)];
+                              [d.activeCanvas mouseUp:dragEvent(mw, NSEventTypeLeftMouseUp, c0.x + 8, c0.y + 8)];
+                              if (d.activeCanvas.shapes.count != 2)
+                                  exit(186);
+                              // Zoom out below 100% and reset to 100%
+                              [d markupZoomReset:nil];
+                              if (fabs(d.activeCanvas.zoomScale - 1.0) > 0.001 ||
+                                  d.activeCanvas.panOffset.x != 0 || d.activeCanvas.panOffset.y != 0)
+                                  exit(187);
+                              [d markupZoomOut:nil];
+                              if (d.activeCanvas.zoomScale >= 0.99 ||
+                                  ![d.composeZoomResetBtn.title isEqualToString:@"75%"])
+                                  exit(188);
+                              [d markupZoomReset:nil];
+                              // Expand & restore Compose window, verify canvas grows and zoomHud never overlaps sBanner
+                              NSRect normalCanvas = d.activeCanvas.frame;
+                              [d toggleComposeExpand:nil];
+                              if (!d.composeExpanded || d.activeCanvas.frame.size.height <= normalCanvas.size.height + 10)
+                                  exit(189);
+                              if (NSIntersectsRect(d.composeZoomHud.frame, d.secretBanner.frame))
+                                  exit(190);
+                              [d toggleComposeExpand:nil];
+                              if (d.composeExpanded ||
+                                  fabs(d.activeCanvas.frame.size.height - normalCanvas.size.height) > 2.0)
+                                  exit(191);
                               [d.activeCanvas clearAll];
                           }
                           if (getenv("AR_TEST_SHOTS") && response == NSAlertFirstButtonReturn) {

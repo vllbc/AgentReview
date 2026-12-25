@@ -179,10 +179,14 @@ static NSColor *arAgentTint(NSString *key) {
 @property CGFloat borderWidth;
 @property BOOL flippedCoords;
 @property BOOL elevatedShadow;
+@property BOOL blockWindowDrag;
 @end
 @implementation ARDynamicBox
 - (BOOL)isFlipped {
     return self.flippedCoords;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return !self.blockWindowDrag;
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
@@ -1199,15 +1203,29 @@ static NSString *arRedactedText(NSString *text) {
 @end
 
 @interface ARMarkupCanvas : NSView <NSTextFieldDelegate>
-@property(strong) NSImage *image;
+@property(strong, nonatomic) NSImage *image;
 @property ARMarkupTool tool;
 @property(strong) NSColor *strokeColor;
 @property(strong) NSMutableArray<ARMarkupShape *> *shapes;
 @property(strong) ARMarkupShape *activeShape;
 @property(strong) NSTextField *inlineTextEditor;
 @property NSPoint pendingTextNorm;
+@property(nonatomic) CGFloat zoomScale;
+@property(nonatomic) NSPoint panOffset;
+@property BOOL isPanning;
+@property NSPoint panStartViewPoint;
+@property NSPoint panStartOffset;
+@property BOOL spacePanHeld;
 @property(copy) void (^onChange)(NSUInteger count);
+@property(copy) void (^onZoomChange)(CGFloat zoomScale);
+- (NSRect)fitImageRect;
 - (NSRect)imageDrawRect;
+- (BOOL)canPan;
+- (void)clampPanOffset;
+- (void)setZoomScale:(CGFloat)zoom aroundViewPoint:(NSPoint)anchor;
+- (void)zoomIn;
+- (void)zoomOut;
+- (void)resetZoom;
 - (void)commitInlineText;
 - (void)cancelInlineText;
 - (void)undoLast;
@@ -1216,6 +1234,9 @@ static NSString *arRedactedText(NSString *text) {
 - (NSImage *)renderedImageMasksOnly:(BOOL)masksOnly;
 @end
 
+static const CGFloat kARMarkupMinZoom = 0.5;
+static const CGFloat kARMarkupMaxZoom = 8.0;
+
 @implementation ARMarkupCanvas
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -1223,8 +1244,23 @@ static NSString *arRedactedText(NSString *text) {
         _shapes = [NSMutableArray array];
         _tool = ARMarkupToolArrow;
         _strokeColor = [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        _zoomScale = 1.0;
+        _panOffset = NSZeroPoint;
     }
     return self;
+}
+- (void)setImage:(NSImage *)image {
+    _image = image;
+    _zoomScale = 1.0;
+    _panOffset = NSZeroPoint;
+    [self setNeedsDisplay:YES];
+    if (self.onZoomChange)
+        self.onZoomChange(_zoomScale);
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self clampPanOffset];
+    [self setNeedsDisplay:YES];
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
@@ -1232,14 +1268,111 @@ static NSString *arRedactedText(NSString *text) {
 - (BOOL)mouseDownCanMoveWindow {
     return NO;
 }
+- (BOOL)canPan {
+    if (!self.image || self.image.size.width <= 0 || self.image.size.height <= 0)
+        return NO;
+    NSRect base = [self fitImageRect];
+    CGFloat z = _zoomScale > 0 ? _zoomScale : 1.0;
+    NSRect stage = NSInsetRect(self.bounds, 12, 12);
+    return (base.size.width * z > stage.size.width + 0.5) ||
+           (base.size.height * z > stage.size.height + 0.5);
+}
+- (void)clampPanOffset {
+    if (!self.image || self.image.size.width <= 0 || self.image.size.height <= 0) {
+        _panOffset = NSZeroPoint;
+        return;
+    }
+    NSRect base = [self fitImageRect];
+    CGFloat z = _zoomScale > 0 ? _zoomScale : 1.0;
+    CGFloat w = base.size.width * z;
+    CGFloat h = base.size.height * z;
+    NSRect stage = NSInsetRect(self.bounds, 12, 12);
+    CGFloat maxX = w > stage.size.width ? (w - stage.size.width) * 0.5 + 24.0 : 0.0;
+    CGFloat maxY = h > stage.size.height ? (h - stage.size.height) * 0.5 + 24.0 : 0.0;
+    _panOffset.x = MAX(-maxX, MIN(maxX, _panOffset.x));
+    _panOffset.y = MAX(-maxY, MIN(maxY, _panOffset.y));
+}
+- (void)setPanOffset:(NSPoint)panOffset {
+    _panOffset = panOffset;
+    [self clampPanOffset];
+    [self setNeedsDisplay:YES];
+}
+- (void)setZoomScale:(CGFloat)zoomScale {
+    NSPoint center = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
+    [self setZoomScale:zoomScale aroundViewPoint:center];
+}
+- (void)setZoomScale:(CGFloat)zoom aroundViewPoint:(NSPoint)anchor {
+    [self commitInlineText];
+    CGFloat clamped = MAX(kARMarkupMinZoom, MIN(kARMarkupMaxZoom, zoom));
+    if (fabs(clamped - 1.0) < 0.015)
+        clamped = 1.0;
+    CGFloat oldZ = _zoomScale > 0 ? _zoomScale : 1.0;
+    NSRect base = [self fitImageRect];
+    CGFloat baseCx = NSMidX(base);
+    CGFloat baseCy = NSMidY(base);
+    CGFloat oldCx = baseCx + _panOffset.x;
+    CGFloat oldCy = baseCy + _panOffset.y;
+    CGFloat ratio = clamped / oldZ;
+    _zoomScale = clamped;
+    if (clamped <= 1.0) {
+        _panOffset = NSZeroPoint;
+    } else {
+        _panOffset = NSMakePoint(anchor.x - baseCx - (anchor.x - oldCx) * ratio,
+                                 anchor.y - baseCy - (anchor.y - oldCy) * ratio);
+        [self clampPanOffset];
+    }
+    [self.window invalidateCursorRectsForView:self];
+    [self setNeedsDisplay:YES];
+    if (self.onZoomChange)
+        self.onZoomChange(_zoomScale);
+}
+- (void)zoomIn {
+    static const CGFloat stops[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0};
+    CGFloat target = kARMarkupMaxZoom;
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+        if (stops[i] > _zoomScale + 0.02) {
+            target = stops[i];
+            break;
+        }
+    }
+    [self setZoomScale:target aroundViewPoint:NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds))];
+}
+- (void)zoomOut {
+    static const CGFloat stops[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0};
+    CGFloat target = kARMarkupMinZoom;
+    for (NSInteger i = (NSInteger)(sizeof(stops) / sizeof(stops[0])) - 1; i >= 0; i--) {
+        if (stops[i] < _zoomScale - 0.02) {
+            target = stops[i];
+            break;
+        }
+    }
+    [self setZoomScale:target aroundViewPoint:NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds))];
+}
+- (void)resetZoom {
+    [self commitInlineText];
+    _zoomScale = 1.0;
+    _panOffset = NSZeroPoint;
+    [self.window invalidateCursorRectsForView:self];
+    [self setNeedsDisplay:YES];
+    if (self.onZoomChange)
+        self.onZoomChange(_zoomScale);
+}
 - (void)resetCursorRects {
-    NSCursor *c = self.tool == ARMarkupToolNone
-                      ? NSCursor.arrowCursor
-                      : (self.tool == ARMarkupToolText ? NSCursor.IBeamCursor
-                                                       : NSCursor.crosshairCursor);
+    NSCursor *c;
+    if (self.isPanning) {
+        c = NSCursor.closedHandCursor;
+    } else if ((self.spacePanHeld || self.tool == ARMarkupToolNone) && [self canPan]) {
+        c = NSCursor.openHandCursor;
+    } else if (self.tool == ARMarkupToolNone) {
+        c = NSCursor.arrowCursor;
+    } else if (self.tool == ARMarkupToolText) {
+        c = NSCursor.IBeamCursor;
+    } else {
+        c = NSCursor.crosshairCursor;
+    }
     [self addCursorRect:self.bounds cursor:c];
 }
-- (NSRect)imageDrawRect {
+- (NSRect)fitImageRect {
     if (!self.image || self.image.size.width <= 0 || self.image.size.height <= 0)
         return self.bounds;
     NSRect b = NSInsetRect(self.bounds, 12, 12);
@@ -1250,6 +1383,17 @@ static NSString *arRedactedText(NSString *text) {
     CGFloat h = self.image.size.height * s;
     return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
                       b.origin.y + (b.size.height - h) * 0.5, w, h);
+}
+- (NSRect)imageDrawRect {
+    if (!self.image || self.image.size.width <= 0 || self.image.size.height <= 0)
+        return self.bounds;
+    NSRect base = [self fitImageRect];
+    CGFloat z = _zoomScale > 0 ? _zoomScale : 1.0;
+    CGFloat w = base.size.width * z;
+    CGFloat h = base.size.height * z;
+    CGFloat cx = NSMidX(base) + _panOffset.x;
+    CGFloat cy = NSMidY(base) + _panOffset.y;
+    return NSMakeRect(cx - w * 0.5, cy - h * 0.5, w, h);
 }
 - (NSPoint)normFromViewPoint:(NSPoint)pt {
     NSRect ir = [self imageDrawRect];
@@ -1320,11 +1464,152 @@ static NSString *arRedactedText(NSString *text) {
 - (BOOL)acceptsFirstResponder {
     return YES;
 }
-- (void)mouseDown:(NSEvent *)event {
-    [self commitInlineText];
-    if (self.tool == ARMarkupToolNone || !self.image)
+- (BOOL)resignFirstResponder {
+    if (self.spacePanHeld) {
+        self.spacePanHeld = NO;
+        [self.window invalidateCursorRectsForView:self];
+    }
+    return [super resignFirstResponder];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 49 && !event.isARepeat && !self.inlineTextEditor) {
+        self.spacePanHeld = YES;
+        [self.window invalidateCursorRectsForView:self];
+        return;
+    }
+    [super keyDown:event];
+}
+- (void)keyUp:(NSEvent *)event {
+    if (event.keyCode == 49) {
+        self.spacePanHeld = NO;
+        if (self.isPanning)
+            self.isPanning = NO;
+        [self.window invalidateCursorRectsForView:self];
+        return;
+    }
+    [super keyUp:event];
+}
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (!self.image)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat factor = MAX(0.5, MIN(2.0, 1.0 + event.magnification));
+    [self setZoomScale:self.zoomScale * factor aroundViewPoint:p];
+}
+- (void)smartMagnifyWithEvent:(NSEvent *)event {
+    if (!self.image)
+        return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (fabs(self.zoomScale - 1.0) > 0.05)
+        [self resetZoom];
+    else
+        [self setZoomScale:2.5 aroundViewPoint:p];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (!self.image)
+        return;
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL zoomMod = (mods & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                            NSEventModifierFlagControl)) != 0;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (zoomMod || !event.hasPreciseScrollingDeltas) {
+        CGFloat dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY * 10.0;
+        if (fabs(dy) < 0.01)
+            return;
+        CGFloat factor = exp(dy * (event.hasPreciseScrollingDeltas ? 0.008 : 0.02));
+        factor = MAX(0.7, MIN(1.45, factor));
+        [self setZoomScale:self.zoomScale * factor aroundViewPoint:p];
+        return;
+    }
+    if ([self canPan]) {
+        [self commitInlineText];
+        self.panOffset = NSMakePoint(self.panOffset.x + event.scrollingDeltaX,
+                                     self.panOffset.y - event.scrollingDeltaY);
+    }
+}
+- (void)beginPanAtEvent:(NSEvent *)event {
+    [self commitInlineText];
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    self.isPanning = YES;
+    self.panStartViewPoint = p;
+    self.panStartOffset = self.panOffset;
+    [self.window invalidateCursorRectsForView:self];
+    [NSCursor.closedHandCursor set];
+}
+- (void)updatePanAtEvent:(NSEvent *)event {
+    if (!self.isPanning)
+        return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    self.panOffset = NSMakePoint(self.panStartOffset.x + (p.x - self.panStartViewPoint.x),
+                                 self.panStartOffset.y + (p.y - self.panStartViewPoint.y));
+}
+- (void)endPan {
+    if (!self.isPanning)
+        return;
+    self.isPanning = NO;
+    [self.window invalidateCursorRectsForView:self];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    if ([self canPan]) {
+        [self beginPanAtEvent:event];
+        return;
+    }
+    [super rightMouseDown:event];
+}
+- (void)rightMouseDragged:(NSEvent *)event {
+    if (self.isPanning) {
+        [self updatePanAtEvent:event];
+        return;
+    }
+    [super rightMouseDragged:event];
+}
+- (void)rightMouseUp:(NSEvent *)event {
+    if (self.isPanning) {
+        [self endPan];
+        return;
+    }
+    [super rightMouseUp:event];
+}
+- (void)otherMouseDown:(NSEvent *)event {
+    if ([self canPan]) {
+        [self beginPanAtEvent:event];
+        return;
+    }
+    [super otherMouseDown:event];
+}
+- (void)otherMouseDragged:(NSEvent *)event {
+    if (self.isPanning) {
+        [self updatePanAtEvent:event];
+        return;
+    }
+    [super otherMouseDragged:event];
+}
+- (void)otherMouseUp:(NSEvent *)event {
+    if (self.isPanning) {
+        [self endPan];
+        return;
+    }
+    [super otherMouseUp:event];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self commitInlineText];
+    if (!self.image)
+        return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (self.tool == ARMarkupToolNone && event.clickCount == 2) {
+        if (fabs(self.zoomScale - 1.0) > 0.05)
+            [self resetZoom];
+        else
+            [self setZoomScale:2.5 aroundViewPoint:p];
+        return;
+    }
+    if ((self.spacePanHeld || self.tool == ARMarkupToolNone) && [self canPan]) {
+        [self.window makeFirstResponder:self];
+        [self beginPanAtEvent:event];
+        return;
+    }
+    if (self.tool == ARMarkupToolNone)
+        return;
     if (!NSPointInRect(p, NSInsetRect([self imageDrawRect], -10, -10)))
         return;
     if (self.tool != ARMarkupToolText)
@@ -1380,22 +1665,34 @@ static NSString *arRedactedText(NSString *text) {
     [self setNeedsDisplay:YES];
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (self.isPanning) {
+        [self updatePanAtEvent:event];
+        return;
+    }
     if (!self.activeShape)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect ir = [self imageDrawRect];
     NSPoint norm = [self normFromViewPoint:p];
     self.activeShape.endNorm = norm;
     if (self.activeShape.tool == ARMarkupToolPen) {
         NSPoint last = [self.activeShape.points.lastObject pointValue];
-        if (hypot(norm.x - last.x, norm.y - last.y) > 0.004)
+        CGFloat viewDist = hypot((norm.x - last.x) * ir.size.width,
+                                 (norm.y - last.y) * ir.size.height);
+        if (viewDist > 2.0)
             [self.activeShape.points addObject:[NSValue valueWithPoint:norm]];
     }
     [self setNeedsDisplay:YES];
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (self.isPanning) {
+        [self endPan];
+        return;
+    }
     if (!self.activeShape)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect ir = [self imageDrawRect];
     NSPoint norm = [self normFromViewPoint:p];
     self.activeShape.endNorm = norm;
     BOOL keep = NO;
@@ -1405,7 +1702,8 @@ static NSString *arRedactedText(NSString *text) {
     } else {
         CGFloat dx = fabs(self.activeShape.endNorm.x - self.activeShape.startNorm.x);
         CGFloat dy = fabs(self.activeShape.endNorm.y - self.activeShape.startNorm.y);
-        keep = hypot(dx, dy) > 0.015;
+        CGFloat viewDist = hypot(dx * ir.size.width, dy * ir.size.height);
+        keep = viewDist > 5.0 || hypot(dx, dy) > 0.015;
     }
     if (keep) {
         [self.shapes addObject:self.activeShape];
@@ -1618,10 +1916,15 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
                       fromRect:NSZeroRect
                      operation:NSCompositingOperationSourceOver
                       fraction:1.0];
+        CGFloat baseW = [self fitImageRect].size.width;
+        CGImageRef cg = [self.image CGImageForProposedRect:NULL context:nil hints:nil];
+        CGFloat pxW = cg ? (CGFloat)CGImageGetWidth(cg) : self.image.size.width;
+        CGFloat exportScale = MAX(1.0, MIN(3.0, pxW / MAX(1.0, baseW)));
+        CGFloat screenScale = MAX(MIN(1.0, self.zoomScale), exportScale * (ir.size.width / MAX(1.0, pxW)));
         for (ARMarkupShape *s in self.shapes)
-            [ARMarkupCanvas drawShape:s inRect:ir lineScale:1.0];
+            [ARMarkupCanvas drawShape:s inRect:ir lineScale:screenScale];
         if (self.activeShape)
-            [ARMarkupCanvas drawShape:self.activeShape inRect:ir lineScale:1.0];
+            [ARMarkupCanvas drawShape:self.activeShape inRect:ir lineScale:screenScale];
         [NSGraphicsContext restoreGraphicsState];
 
         [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.16 : 0.09] setStroke];
@@ -1661,7 +1964,7 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
     if (!rep)
         return nil;
     NSRect canvasRect = NSMakeRect(0, 0, pxW, pxH);
-    CGFloat scale = MAX(1.0, MIN(3.0, (CGFloat)pxW / MAX(1.0, [self imageDrawRect].size.width)));
+    CGFloat scale = MAX(1.0, MIN(3.0, (CGFloat)pxW / MAX(1.0, [self fitImageRect].size.width)));
     NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     if (!ctx) return nil;
     [NSGraphicsContext saveGraphicsState];

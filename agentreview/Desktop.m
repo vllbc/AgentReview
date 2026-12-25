@@ -537,6 +537,7 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
 @property(copy) void (^onCopyImage)(void);
 @property(copy) BOOL (^onUndoMarkup)(void);
 @property(copy) BOOL (^onCancelOverride)(void);
+@property(copy) void (^onZoomStep)(NSInteger delta);
 @end
 @implementation ComposePanel
 - (BOOL)canBecomeKeyWindow {
@@ -566,6 +567,23 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
         }
         if ([key isEqual:@"z"] && self.onUndoMarkup && self.onUndoMarkup())
             return YES;
+        if (self.onZoomStep) {
+            if ([key isEqual:@"="] || [key isEqual:@"+"] ||
+                event.keyCode == kVK_ANSI_Equal || event.keyCode == kVK_ANSI_KeypadPlus) {
+                self.onZoomStep(1);
+                return YES;
+            }
+            if ([key isEqual:@"-"] || event.keyCode == kVK_ANSI_Minus ||
+                event.keyCode == kVK_ANSI_KeypadMinus) {
+                self.onZoomStep(-1);
+                return YES;
+            }
+            if ([key isEqual:@"0"] || event.keyCode == kVK_ANSI_0 ||
+                event.keyCode == kVK_ANSI_Keypad0) {
+                self.onZoomStep(0);
+                return YES;
+            }
+        }
         if (self.onSelectTool && key.length == 1) {
             unichar ch = [key characterAtIndex:0];
             if (ch >= '1' && ch <= '7') {
@@ -582,6 +600,12 @@ static const NSModalResponse ARComposeCopyMarkdown = 1005;
         }[key];
         if (action && [NSApp sendAction:NSSelectorFromString(action) to:self.firstResponder from:self])
             return YES;
+    } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+               self.onZoomStep &&
+               ([key isEqual:@"="] || [key isEqual:@"+"] ||
+                event.keyCode == kVK_ANSI_Equal || event.keyCode == kVK_ANSI_KeypadPlus)) {
+        self.onZoomStep(1);
+        return YES;
     } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqual:@"c"]) {
         if (self.onCopyImage) {
             self.onCopyImage();
@@ -1187,6 +1211,26 @@ static NSImage *statusIcon(void) {
 @property(weak) NSTextField *composeSubLabel;
 @property(weak) NSMutableDictionary *composeActiveInfo;
 @property CGFloat composePanelWidth;
+@property(weak) ComposePanel *composePanel;
+@property(weak) ARBadgeIcon *composeBadge;
+@property(weak) NSTextField *composeTitleLabel;
+@property(weak) ARDynamicBox *composeToolBar;
+@property(weak) ARDynamicBox *composeToolSep1;
+@property(weak) ARDynamicBox *composeToolSep2;
+@property(weak) ARActionButton *composeUndoBtn;
+@property(weak) ARActionButton *composeClearBtn;
+@property(weak) ARDynamicBox *composePreviewFrame;
+@property(weak) ARDynamicBox *composeZoomHud;
+@property(weak) ARActionButton *composeZoomOutBtn;
+@property(weak) ARActionButton *composeZoomResetBtn;
+@property(weak) ARActionButton *composeZoomInBtn;
+@property(weak) ARActionButton *composeExpandBtn;
+@property(weak) ARDynamicBox *composeFieldBox;
+@property(weak) ARDynamicBox *composeFooter;
+@property(weak) NSView *composeFooterLine;
+@property CGFloat composeChipsMaxX;
+@property BOOL composeExpanded;
+@property NSRect composeNormalFrame;
 @property(strong) NSPanel *toastPanel;
 @property(strong) NSDictionary *updateInfo;
 @property(strong) NSDictionary *integrations;
@@ -5001,6 +5045,173 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
 - (void)markupClear:(id)sender {
     [self.activeCanvas clearAll];
 }
+- (void)markupZoomIn:(id)sender {
+    [self.activeCanvas zoomIn];
+}
+- (void)markupZoomOut:(id)sender {
+    [self.activeCanvas zoomOut];
+}
+- (void)markupZoomReset:(id)sender {
+    [self.activeCanvas resetZoom];
+}
+- (void)syncComposeZoomHud {
+    ARMarkupCanvas *canvas = self.activeCanvas;
+    if (!canvas)
+        return;
+    CGFloat z = canvas.zoomScale > 0 ? canvas.zoomScale : 1.0;
+    NSInteger pct = (NSInteger)llround(z * 100.0);
+    if (self.composeZoomResetBtn) {
+        self.composeZoomResetBtn.title = [NSString stringWithFormat:@"%ld%%", (long)pct];
+        self.composeZoomResetBtn.activeState = fabs(z - 1.0) > 0.01;
+        [self.composeZoomResetBtn setNeedsDisplay:YES];
+    }
+    if (self.composeZoomOutBtn) {
+        self.composeZoomOutBtn.enabled = z > kARMarkupMinZoom + 0.01;
+        [self.composeZoomOutBtn setNeedsDisplay:YES];
+    }
+    if (self.composeZoomInBtn) {
+        self.composeZoomInBtn.enabled = z < kARMarkupMaxZoom - 0.01;
+        [self.composeZoomInBtn setNeedsDisplay:YES];
+    }
+}
+- (void)toggleComposeExpand:(id)sender {
+    ComposePanel *panel = self.composePanel;
+    if (!panel)
+        return;
+    NSScreen *scr = panel.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    if (!self.composeExpanded) {
+        self.composeNormalFrame = panel.frame;
+        CGFloat ew = MAX(720, MIN(1080, floor(vis.size.width * 0.86)));
+        CGFloat eh = MAX(640, MIN(860, floor(vis.size.height * 0.88)));
+        NSRect target = NSMakeRect(floor(vis.origin.x + (vis.size.width - ew) * 0.5),
+                                   floor(vis.origin.y + (vis.size.height - eh) * 0.52), ew, eh);
+        self.composeExpanded = YES;
+        [panel setFrame:target display:YES animate:YES];
+    } else {
+        self.composeExpanded = NO;
+        NSRect target = NSIsEmptyRect(self.composeNormalFrame)
+                            ? NSMakeRect(floor(vis.origin.x + (vis.size.width - 700) * 0.5),
+                                         floor(vis.origin.y + (vis.size.height - 620) * 0.52), 700, 620)
+                            : self.composeNormalFrame;
+        [panel setFrame:target display:YES animate:YES];
+    }
+    if (self.composeExpandBtn) {
+        self.composeExpandBtn.symbolName =
+            self.composeExpanded ? @"arrow.down.right.and.arrow.up.left"
+                                 : @"arrow.up.left.and.arrow.down.right";
+        self.composeExpandBtn.activeState = self.composeExpanded;
+        self.composeExpandBtn.toolTip =
+            self.composeExpanded ? L(@"还原窗口大小", @"Restore window size")
+                                 : L(@"展开大画布便于细致标注", @"Expand canvas for detailed markup");
+        [self.composeExpandBtn setNeedsDisplay:YES];
+    }
+    [self layoutComposePanel];
+}
+- (void)layoutComposePanel {
+    ComposePanel *panel = self.composePanel;
+    if (!panel || !panel.contentView)
+        return;
+    NSSize sz = panel.contentView.bounds.size;
+    CGFloat W = sz.width, H = sz.height;
+    if (W < 400 || H < 360)
+        return;
+    self.composePanelWidth = W;
+
+    if (self.composeBadge)
+        self.composeBadge.frame = NSMakeRect(20, H - 52, 30, 30);
+    if (self.composeTitleLabel)
+        self.composeTitleLabel.frame = NSMakeRect(58, H - 40, 240, 20);
+    if (self.composeReceiverBtn) {
+        CGFloat bw = self.composeReceiverBtn.frame.size.width;
+        self.composeReceiverBtn.frame = NSMakeRect(W - bw - 20, H - 48, bw, 24);
+    }
+    if (self.composeSubLabel) {
+        CGFloat rightX = self.composeReceiverBtn ? self.composeReceiverBtn.frame.origin.x : (W - 20);
+        self.composeSubLabel.frame = NSMakeRect(58, H - 56, MAX(80, rightX - 68), 15);
+    }
+
+    CGFloat tbW = W - 40;
+    if (self.composeToolBar)
+        self.composeToolBar.frame = NSMakeRect(20, H - 102, tbW, 38);
+    if (self.composeToolSep1)
+        self.composeToolSep1.frame = NSMakeRect(tbW - 213, 9, 1, 20);
+    CGFloat sx = tbW - 204;
+    for (NSButton *sb in self.colorSwatchBtns) {
+        sb.frame = NSMakeRect(sx, 8, 22, 22);
+        sx += 23;
+    }
+    if (self.composeToolSep2)
+        self.composeToolSep2.frame = NSMakeRect(tbW - 105, 9, 1, 20);
+    if (self.composeCopyImgBtn)
+        self.composeCopyImgBtn.frame = NSMakeRect(tbW - 96, 5, 28, 28);
+    if (self.composeUndoBtn)
+        self.composeUndoBtn.frame = NSMakeRect(tbW - 66, 5, 28, 28);
+    if (self.composeClearBtn)
+        self.composeClearBtn.frame = NSMakeRect(tbW - 36, 5, 28, 28);
+
+    CGFloat canvasH = MAX(180, H - 322);
+    if (self.composePreviewFrame)
+        self.composePreviewFrame.frame = NSMakeRect(20, 210, tbW, canvasH);
+    if (self.activeCanvas)
+        self.activeCanvas.frame = NSMakeRect(0, 0, tbW, canvasH);
+    if (self.composeZoomHud) {
+        CGFloat hudW = self.composeZoomHud.frame.size.width;
+        CGFloat hudH = self.composeZoomHud.frame.size.height;
+        self.composeZoomHud.frame = NSMakeRect(tbW - hudW - 10, 10, hudW, hudH);
+    }
+
+    if (self.composeSourceBtn) {
+        CGFloat availW = MAX(136, (W - 20) - (self.composeChipsMaxX + 4));
+        CGFloat pw = MIN(availW, self.composeSourceBtn.frame.size.width);
+        self.composeSourceBtn.frame = NSMakeRect(W - 20 - pw, 174, pw, 24);
+    }
+
+    if (self.composeFieldBox)
+        self.composeFieldBox.frame = NSMakeRect(20, 76, W - 40, 88);
+    if (self.activeField)
+        self.activeField.frame = NSMakeRect(12, 8, W - 64, 72);
+    if (self.composeValLabel)
+        self.composeValLabel.frame = NSMakeRect(22, 62, W - 44, 14);
+
+    if (self.composeFooter)
+        self.composeFooter.frame = NSMakeRect(0, 0, W, 62);
+    if (self.composeFooterLine)
+        self.composeFooterLine.frame = NSMakeRect(0, 61, W, 1);
+    BOOL practicing = [self.composeActiveInfo[@"practice"] boolValue];
+    BOOL linked = !practicing && [self currentDestination].length > 0;
+    [self reflowComposeFooterForLinked:linked];
+}
+- (void)windowDidResize:(NSNotification *)note {
+    if (note.object == self.composePanel)
+        [self layoutComposePanel];
+}
+- (void)clearComposeState {
+    self.composePanel.delegate = nil;
+    self.composePanel = nil;
+    self.composeBadge = nil;
+    self.composeTitleLabel = nil;
+    self.composeToolBar = nil;
+    self.composeToolSep1 = nil;
+    self.composeToolSep2 = nil;
+    self.composeUndoBtn = nil;
+    self.composeClearBtn = nil;
+    self.composePreviewFrame = nil;
+    self.composeZoomHud = nil;
+    self.composeZoomOutBtn = nil;
+    self.composeZoomResetBtn = nil;
+    self.composeZoomInBtn = nil;
+    self.composeExpandBtn = nil;
+    self.composeFieldBox = nil;
+    self.composeFooter = nil;
+    self.composeFooterLine = nil;
+    self.composeExpanded = NO;
+    self.composeNormalFrame = NSZeroRect;
+    self.activeCanvas = nil;
+    self.activeField = nil;
+    self.composeValLabel = nil;
+    self.composeActiveInfo = nil;
+}
 - (BOOL)reviewNoteForSecrets {
     NSString *value=self.activeField.stringValue ?: @"";
     NSString *safe=arRedactedText(value);
@@ -5417,18 +5628,35 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         [parts addObject:winTitle];
     NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"桌面选区批注";
 
-    CGFloat W = 648, H = 544;
+    NSScreen *activeScr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSPoint curMouse = NSEvent.mouseLocation;
+    for (NSScreen *s in NSScreen.screens) {
+        if (NSPointInRect(curMouse, s.frame)) {
+            activeScr = s;
+            break;
+        }
+    }
+    CGFloat maxScrW = activeScr ? MAX(648, floor(activeScr.visibleFrame.size.width - 48)) : 1200;
+    CGFloat maxScrH = activeScr ? MAX(520, floor(activeScr.visibleFrame.size.height - 48)) : 800;
+    CGFloat W = MIN(maxScrW, 700), H = MIN(maxScrH, 620);
+    CGFloat canvasH = MAX(180, H - 322);
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
+                                                  NSWindowStyleMaskResizable |
                                                   NSWindowStyleMaskFullSizeContentView
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
     panel.titleVisibility = NSWindowTitleHidden;
     panel.titlebarAppearsTransparent = YES;
     panel.movableByWindowBackground = YES;
+    panel.minSize = NSMakeSize(648, 520);
     panel.level = NSFloatingWindowLevel;
     panel.hasShadow = YES;
+    panel.delegate = self;
+    self.composePanel = panel;
+    self.composeExpanded = NO;
+    self.composeNormalFrame = NSZeroRect;
 
     ARDynamicBox *bg = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
     bg.bgColor = arCanvasBg();
@@ -5439,6 +5667,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         iconBadge(bg, @"viewfinder", arAccentBlue(), NSMakeRect(20, H - 52, 30, 30));
     cmpBadge.brandStyle = YES;
     cmpBadge.cornerRadius = 8.0;
+    self.composeBadge = cmpBadge;
 
     NSTextField *titleLabel =
         [NSTextField labelWithString:L(@"这里怎么改？", @"What should change?")];
@@ -5446,6 +5675,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     titleLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
     titleLabel.textColor = NSColor.labelColor;
     [bg addSubview:titleLabel];
+    self.composeTitleLabel = titleLabel;
 
     NSString *agentTag =
         linked ? [NSString stringWithFormat:@"● %@", self.label.length ? self.label : L(@"已连接", @"Connected")]
@@ -5482,6 +5712,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     toolBar.bgColor = arCardBg();
     toolBar.elevatedShadow = YES;
     [bg addSubview:toolBar];
+    self.composeToolBar = toolBar;
 
     NSArray<NSString *> *toolLabels =
         arUseEnglish() ? @[ @"View", @"Arrow", @"Box", @"Pin", @"Pen", @"Text", @"Redact" ]
@@ -5523,10 +5754,19 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
       }
       return NO;
     };
+    panel.onZoomStep = ^(NSInteger delta) {
+      if (delta > 0)
+          [weakSelf markupZoomIn:nil];
+      else if (delta < 0)
+          [weakSelf markupZoomOut:nil];
+      else
+          [weakSelf markupZoomReset:nil];
+    };
 
     ARDynamicBox *tSep = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(tbW - 213, 9, 1, 20)];
     tSep.bgColor = arHairlineColor();
     [toolBar addSubview:tSep];
+    self.composeToolSep1 = tSep;
 
     NSArray<NSColor *> *palette = markupPalette();
     NSMutableArray<NSButton *> *swatches = [NSMutableArray array];
@@ -5548,6 +5788,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     ARDynamicBox *tSep2 = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(tbW - 105, 9, 1, 20)];
     tSep2.bgColor = arHairlineColor();
     [toolBar addSubview:tSep2];
+    self.composeToolSep2 = tSep2;
 
     ARActionButton *copyImgBtn =
         actionBtn(toolBar, @"", NSMakeRect(tbW - 96, 5, 28, 28), self,
@@ -5562,6 +5803,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     undoBtn.cornerRadius = 7;
     undoBtn.enabled = NO;
     undoBtn.toolTip = L(@"撤销上一笔 (⌘Z)", @"Undo last stroke (⌘Z)");
+    self.composeUndoBtn = undoBtn;
 
     ARActionButton *clearBtn =
         actionBtn(toolBar, @"", NSMakeRect(tbW - 36, 5, 28, 28), self, @selector(markupClear:),
@@ -5569,16 +5811,18 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     clearBtn.cornerRadius = 7;
     clearBtn.enabled = NO;
     clearBtn.toolTip = L(@"清除全部标注", @"Clear all markup");
+    self.composeClearBtn = clearBtn;
 
     // Studio canvas frame (ARMarkupCanvas renders its own crisp 10pt rounded stage + hairline)
-    ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 210, W - 40, 222)];
+    ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 210, tbW, canvasH)];
     previewFrame.cornerRadius = 10;
     previewFrame.bgColor = NSColor.clearColor;
     previewFrame.wantsLayer = YES;
     previewFrame.layer.cornerRadius = 10;
     previewFrame.layer.masksToBounds = YES;
+    self.composePreviewFrame = previewFrame;
     ARMarkupCanvas *canvas =
-        [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, W - 40, 222)];
+        [[ARMarkupCanvas alloc] initWithFrame:NSMakeRect(0, 0, tbW, canvasH)];
     canvas.image = img;
     canvas.tool = ARMarkupToolArrow;
     __weak ARMarkupCanvas *trackingCanvas = canvas;
@@ -5599,7 +5843,60 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
       [undoBtn setNeedsDisplay:YES];
       [clearBtn setNeedsDisplay:YES];
     };
+    canvas.onZoomChange = ^(CGFloat z) {
+      [weakSelf syncComposeZoomHud];
+    };
     [previewFrame addSubview:canvas];
+
+    // Floating Zoom & Expand HUD pill (bottom-right inside canvas, zero overlap with toolbar or secret banner)
+    CGFloat hudW = 136, hudH = 28;
+    ARDynamicBox *zoomHud =
+        [[ARDynamicBox alloc] initWithFrame:NSMakeRect(tbW - hudW - 10, 10, hudW, hudH)];
+    zoomHud.cornerRadius = 8.5;
+    zoomHud.borderWidth = 1.0;
+    zoomHud.borderColor = arCardBorder();
+    zoomHud.bgColor = arDynamicColor(
+        [NSColor colorWithWhite:1.0 alpha:0.94],
+        [NSColor colorWithRed:0.125 green:0.133 blue:0.156 alpha:0.94]);
+    zoomHud.elevatedShadow = YES;
+    zoomHud.blockWindowDrag = YES;
+
+    ARActionButton *zOut = actionBtn(zoomHud, @"", NSMakeRect(4, 3, 24, 22), self,
+                                     @selector(markupZoomOut:), ARBtnGhost, @"minus");
+    zOut.cornerRadius = 6;
+    zOut.symbolPointSize = 10.5;
+    zOut.toolTip = L(@"缩小图片 (⌘- / 滚轮 / 双指捏合)", @"Zoom out (⌘- / Scroll / Pinch)");
+    self.composeZoomOutBtn = zOut;
+
+    ARActionButton *zReset = actionBtn(zoomHud, @"100%", NSMakeRect(30, 3, 44, 22), self,
+                                       @selector(markupZoomReset:), ARBtnGhost, nil);
+    zReset.cornerRadius = 6;
+    zReset.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
+    zReset.toolTip = L(@"点击重置为适应画布 (⌘0 · 放大后可双指/右键/空格拖动)",
+                       @"Reset zoom to fit (⌘0 · Two-finger/Right-drag/Space-drag to pan)");
+    self.composeZoomResetBtn = zReset;
+
+    ARActionButton *zIn = actionBtn(zoomHud, @"", NSMakeRect(76, 3, 24, 22), self,
+                                    @selector(markupZoomIn:), ARBtnGhost, @"plus");
+    zIn.cornerRadius = 6;
+    zIn.symbolPointSize = 10.5;
+    zIn.toolTip = L(@"放大图片便于细致标注 (⌘+ / 滚轮 / 双指捏合)", @"Zoom in for detailed markup (⌘+ / Scroll / Pinch)");
+    self.composeZoomInBtn = zIn;
+
+    ARDynamicBox *zSep = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(104, 7, 1, 14)];
+    zSep.bgColor = arHairlineColor();
+    [zoomHud addSubview:zSep];
+
+    ARActionButton *expBtn =
+        actionBtn(zoomHud, @"", NSMakeRect(108, 3, 24, 22), self, @selector(toggleComposeExpand:),
+                  ARBtnGhost, @"arrow.up.left.and.arrow.down.right");
+    expBtn.cornerRadius = 6;
+    expBtn.symbolPointSize = 10.0;
+    expBtn.toolTip = L(@"展开大画布便于细致标注", @"Expand canvas for detailed markup");
+    self.composeExpandBtn = expBtn;
+
+    [previewFrame addSubview:zoomHud];
+    self.composeZoomHud = zoomHud;
 
     // Auto-redact banner for detected API keys / tokens (dismissible via ×)
     ARDynamicBox *sBanner = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(10, 10, 298, 30)];
@@ -5631,6 +5928,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
 
     [bg addSubview:previewFrame];
     self.activeCanvas = canvas;
+    [self syncComposeZoomHud];
     __weak ARMarkupCanvas *weakCanvas = canvas;
     panel.onCancelOverride = ^BOOL {
       if (weakCanvas && weakCanvas.inlineTextEditor) {
@@ -5656,6 +5954,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         cb.cornerRadius = 12;
         cx += cw + 7;
     }
+    self.composeChipsMaxX = cx;
 
     // Live Pixel-to-Source pill docked cleanly on the right of the chips row (never obscures canvas)
     CGFloat srcMaxW = MAX(140, (W - 20) - (cx + 4));
@@ -5722,14 +6021,15 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         NSString *txt = [NSString stringWithFormat:L(@"候选 · %@:%ld", @"Hint · %@:%ld"), shortPath, (long)ln];
         weakSelf.composeSourceBtn.toolTip = [NSString stringWithFormat:L(@"由文本搜索找到 %@:%ld，点击在访达中查看", @"Text match at %@:%ld. Reveal in Finder."), rel, (long)ln];
         weakSelf.composeSourceBtn.title = txt;
-        CGFloat availW = MAX(136, (W - 20) - (cx + 4));
+        CGFloat curW = weakSelf.composePanelWidth > 0 ? weakSelf.composePanelWidth : W;
+        CGFloat availW = MAX(136, (curW - 20) - (cx + 4));
         CGFloat pw = MIN(availW, MAX(120, ceil([txt sizeWithAttributes:@{
                                                    NSFontAttributeName : weakSelf.composeSourceBtn.font
                                                }]
                                                         .width) +
                                                    32));
         NSRect pf = weakSelf.composeSourceBtn.frame;
-        weakSelf.composeSourceBtn.frame = NSMakeRect(W - 20 - pw, pf.origin.y, pw, pf.size.height);
+        weakSelf.composeSourceBtn.frame = NSMakeRect(curW - 20 - pw, pf.origin.y, pw, pf.size.height);
         weakSelf.composeSourceBtn.hidden = NO;
         [weakSelf.composeSourceBtn setNeedsDisplay:YES];
       }];
@@ -5766,6 +6066,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     fieldBox.borderColor = arCardBorder();
     fieldBox.bgColor = arCardBg();
     [bg addSubview:fieldBox];
+    self.composeFieldBox = fieldBox;
 
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 8, W - 64, 72)];
     field.bordered = NO;
@@ -5796,7 +6097,8 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
     ARDynamicBox *cmpFooter = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 0, W, 62)];
     cmpFooter.bgColor = arCardBg();
     [bg addSubview:cmpFooter];
-    hairline(cmpFooter, 0, 61, W);
+    self.composeFooter = cmpFooter;
+    self.composeFooterLine = hairline(cmpFooter, 0, 61, W);
 
     NSString *sendTitle = [self composeSendTitleForLinked:linked];
     ARActionButton *sendBtn =
@@ -5856,10 +6158,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
         if (code == NSAlertSecondButtonReturn) {
             [self clearDraftFor:info];
             [panel orderOut:nil];
-            self.activeCanvas = nil;
-            self.activeField = nil;
-            self.composeValLabel = nil;
-            self.composeActiveInfo=nil;
+            [self clearComposeState];
             return;
         }
         NSString *text = [field.stringValue
@@ -5879,10 +6178,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
                 [panel makeFirstResponder:field];
                 continue;
             }
-            self.activeCanvas=nil;
-            self.activeField=nil;
-            self.composeValLabel=nil;
-            self.composeActiveInfo=nil;
+            [self clearComposeState];
             return;
         }
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.35];
@@ -5904,10 +6200,7 @@ static NSArray<NSDictionary *> *arBuildVisualElements(CGImageRef cg, NSRect scre
             info[@"orig_size"] = @[@((NSInteger)origPx.width), @((NSInteger)origPx.height)];
         if (![self prepareBaseline:info mode:mode]) continue;
         [panel orderOut:nil];
-        self.activeCanvas = nil;
-        self.activeField = nil;
-        self.composeValLabel = nil;
-        self.composeActiveInfo=nil;
+        [self clearComposeState];
         if (code == NSAlertThirdButtonReturn) {
             [self.queue addObject:info];
             if ([self saveQueueToDisk]) [self clearDraftFor:info];
