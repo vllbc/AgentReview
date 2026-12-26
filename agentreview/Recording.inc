@@ -1,21 +1,44 @@
 // Recording composer and exact-export confirmation, included inside Desk.
 - (NSDictionary *)confirmRecordingExport:(NSDictionary *)entry queue:(BOOL)queue {
     // Do the encode off the main thread. Cancellation leaves the draft editable.
-    NSAlert *progress = [NSAlert new];
-    progress.messageText = L(@"正在本机导出录屏…", @"Exporting recording locally…");
-    progress.informativeText = L(@"导出后可以先查看成片。", @"Review the final clip before continuing.");
-    NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0,0,320,16)];
+    NSPanel *progPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, 420, 168)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    progPanel.titleVisibility = NSWindowTitleHidden;
+    progPanel.titlebarAppearsTransparent = YES;
+    progPanel.movableByWindowBackground = YES;
+    progPanel.level = MAX(NSFloatingWindowLevel, NSApp.keyWindow.level + 1);
+    progPanel.hasShadow = YES;
+    ARSheet *progRoot = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, 420, 168)];
+    progPanel.contentView = progRoot;
+    iconBadge(progRoot, @"film.stack", arAccentBlue(), NSMakeRect(20, 22, 32, 32));
+    caption(progRoot, L(@"正在本机导出录屏…", @"Exporting recording locally…"),
+            NSMakeRect(62, 20, 338, 22), 15.5, YES);
+    caption(progRoot, L(@"导出后可以先查看成片。", @"Review the final clip before continuing."),
+            NSMakeRect(62, 43, 338, 17), 12.0, NO);
+    NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 78, 380, 16)];
     spinner.indeterminate = YES;
     [spinner startAnimation:nil];
-    progress.accessoryView = spinner;
-    [progress addButtonWithTitle:L(@"返回编辑", @"Back to editing")];
+    [progRoot addSubview:spinner];
+    ARDynamicBox *pFoot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, 112, 420, 56)];
+    pFoot.flippedCoords = YES;
+    pFoot.bgColor = arCardBg();
+    [progRoot addSubview:pFoot];
+    hairline(pFoot, 0, 0, 420);
+    CGFloat pBackW = arUseEnglish() ? 128.0 : 96.0;
+    ARActionButton *pCancel = actionBtn(pFoot, L(@"返回编辑", @"Back to Editing"),
+                                        NSMakeRect(420 - 20 - pBackW, 13, pBackW, 30), self,
+                                        @selector(finishEvidence:), ARBtnSecondary, nil);
+    pCancel.tag = NSModalResponseCancel;
+    pCancel.keyEquivalent = @"\e";
+
     __block NSDictionary *result = nil;
     __block BOOL cancelled = NO;
     NSDictionary *snapshot = [entry copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *reply = [self bridge:@{@"client":@"prepare_recording",@"entry":snapshot}];
-        // This editor can itself be entered from a main dispatch callback.
-        // AppKit's nested modal loop does not drain that same dispatch queue.
         CFRunLoopPerformBlock(CFRunLoopGetMain(),
                               (__bridge CFArrayRef)@[NSModalPanelRunLoopMode, NSDefaultRunLoopMode], ^{
             if (cancelled) {
@@ -23,11 +46,15 @@
                 return;
             }
             result = reply;
-            if (NSApp.modalWindow == progress.window) [NSApp stopModalWithCode:NSModalResponseOK];
+            if (NSApp.modalWindow == progPanel) [NSApp stopModalWithCode:NSModalResponseOK];
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
     });
-    if ([progress runModal] != NSModalResponseOK) {
+    [self centerPanelOnActiveScreen:progPanel];
+    [progPanel makeKeyAndOrderFront:nil];
+    NSModalResponse progCode = [NSApp runModalForWindow:progPanel];
+    [progPanel orderOut:nil];
+    if (progCode != NSModalResponseOK) {
         cancelled = YES;
         if (result[@"video_path"]) [self removeOwnedRecording:result];
         return nil;
@@ -37,23 +64,84 @@
               result[@"error"] ?: L(@"请检查 FFmpeg 和磁盘空间，原片未发送。", @"Check FFmpeg and disk space. Original not sent."));
         return nil;
     }
-    NSAlert *preview = [NSAlert new];
-    preview.messageText = L(@"确认这段录屏", @"Check the exported clip");
-    preview.informativeText = [NSString stringWithFormat:
-        L(@"成片 %.1f 秒 · 固定遮挡 %ld 处%@。请播放检查，遮挡不会跟随移动的内容。",
-          @"%.1f seconds · %ld fixed masks%@. Play through to check. Masks don't follow moving content."),
-        [result[@"duration_ms"] doubleValue]/1000.0,(long)[result[@"masked_count"] integerValue],
-        [result[@"muted"] boolValue] ? L(@" · 已静音", @" · Muted") : @""];
-    AVPlayerView *movie = [[AVPlayerView alloc] initWithFrame:NSMakeRect(0,0,490,276)];
+
+    CGFloat PW = 564.0, PH = 436.0;
+    NSPanel *prevPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, PW, PH)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    prevPanel.titleVisibility = NSWindowTitleHidden;
+    prevPanel.titlebarAppearsTransparent = YES;
+    prevPanel.movableByWindowBackground = YES;
+    prevPanel.level = MAX(NSFloatingWindowLevel, NSApp.keyWindow.level + 1);
+    prevPanel.hasShadow = YES;
+    ARSheet *prevRoot = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, PW, PH)];
+    prevPanel.contentView = prevRoot;
+    iconBadge(prevRoot, @"checkmark.seal.fill", arAccentBlue(), NSMakeRect(20, 20, 32, 32));
+    caption(prevRoot, L(@"确认这段录屏", @"Check the exported clip"),
+            NSMakeRect(62, 18, PW - 82, 22), 16.0, YES);
+    NSInteger expMasks = [result[@"masked_count"] integerValue];
+    double expSec = [result[@"duration_ms"] doubleValue] / 1000.0;
+    NSString *expMuted = [result[@"muted"] boolValue] ? L(@" · 已静音", @" · Muted") : @"";
+    caption(prevRoot,
+            arUseEnglish()
+                ? [NSString stringWithFormat:@"%.1f s · %@%@ · Play through to verify masks",
+                                             expSec, arPlural(expMasks, @"fixed mask", @"fixed masks"), expMuted]
+                : [NSString stringWithFormat:@"成片 %.1f 秒 · 固定遮挡 %ld 处%@ · 请播放检查遮挡位置",
+                                             expSec, (long)expMasks, expMuted],
+            NSMakeRect(62, 42, PW - 82, 17), 12.0, NO);
+    hairline(prevRoot, 0, 68, PW);
+
+    ARDynamicBox *stage = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 80, PW - 40, 284)];
+    stage.cornerRadius = 10.0;
+    stage.bgColor = arStageBg();
+    stage.borderColor = arCardBorder();
+    stage.borderWidth = 1.0;
+    stage.wantsLayer = YES;
+    stage.layer.cornerRadius = 10.0;
+    stage.layer.masksToBounds = YES;
+    [prevRoot addSubview:stage];
+
+    AVPlayerView *movie = [[AVPlayerView alloc] initWithFrame:NSInsetRect(stage.bounds, 4, 4)];
     movie.controlsStyle = AVPlayerViewControlsStyleInline;
     movie.showsFullScreenToggleButton = NO;
     movie.showsSharingServiceButton = NO;
+    movie.wantsLayer = YES;
+    movie.layer.cornerRadius = 7.0;
+    movie.layer.masksToBounds = YES;
     movie.player = [AVPlayer playerWithURL:[NSURL fileURLWithPath:result[@"video_path"]]];
-    preview.accessoryView = movie;
-    [preview addButtonWithTitle:queue ? L(@"确认加入队列", @"Add to Queue") :
-                    [self composeSendTitleForLinked:[entry[@"target"] length] > 0]];
-    [preview addButtonWithTitle:L(@"返回编辑", @"Back to editing")];
-    NSModalResponse choice = [preview runModal];
+    [stage addSubview:movie];
+
+    ARDynamicBox *cFoot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, PH - 58, PW, 58)];
+    cFoot.flippedCoords = YES;
+    cFoot.bgColor = arCardBg();
+    [prevRoot addSubview:cFoot];
+    hairline(cFoot, 0, 0, PW);
+
+    CGFloat cBackW = arUseEnglish() ? 128.0 : 96.0;
+    ARActionButton *backBtn = actionBtn(cFoot, L(@"返回编辑", @"Back to Editing"),
+                                        NSMakeRect(20, 14, cBackW, 30), self, @selector(finishEvidence:),
+                                        ARBtnSecondary, nil);
+    backBtn.cornerRadius = 8.0;
+    backBtn.tag = NSAlertSecondButtonReturn;
+    backBtn.keyEquivalent = @"\e";
+
+    NSString *okTitle = queue ? L(@"确认加入队列", @"Add to Queue")
+                              : [self composeSendTitleForLinked:[entry[@"target"] length] > 0];
+    ARActionButton *okBtn = actionBtn(cFoot, okTitle, NSMakeRect(PW - 166, 14, 146, 30), self,
+                                      @selector(finishEvidence:), ARBtnPrimary,
+                                      queue ? @"tray.and.arrow.down" : @"paperplane.fill");
+    okBtn.tag = NSAlertFirstButtonReturn;
+    okBtn.cornerRadius = 8.5;
+    okBtn.keyEquivalent = @"\r";
+    okBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    okBtn.keycapHint = @"⌘↩";
+
+    [self centerPanelOnActiveScreen:prevPanel];
+    [prevPanel makeKeyAndOrderFront:nil];
+    NSModalResponse choice = [NSApp runModalForWindow:prevPanel];
+    [prevPanel orderOut:nil];
     [movie.player pause];
     BOOL failed = movie.player.currentItem.status == AVPlayerItemStatusFailed;
     movie.player = nil;
@@ -63,6 +151,15 @@
         return nil;
     }
     return result;
+}
+
+- (void)toggleRecordingMute:(ARActionButton *)sender {
+    sender.activeState = !sender.activeState;
+    sender.btnStyle = sender.activeState ? ARBtnTint : ARBtnSubtle;
+    sender.symbolName = sender.activeState ? @"speaker.slash.fill" : @"speaker.wave.2.fill";
+    sender.title = sender.activeState ? L(@"已静音", @"Muted") : L(@"保留声音", @"Audio On");
+    [sender setNeedsDisplay:YES];
+    arHaptic(NSHapticFeedbackPatternAlignment);
 }
 
 - (void)seekRecording:(NSSlider *)slider {
@@ -130,9 +227,9 @@
         [parts addObject:urlStr];
     else if (winTitle.length)
         [parts addObject:winTitle];
-    NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : @"屏幕选区录屏";
+    NSString *contextLine = parts.count ? [parts componentsJoinedByString:@" · "] : L(@"屏幕选区录屏", @"Screen Region Recording");
 
-    CGFloat W = 564, H = 534;
+    CGFloat W = 580, H = 562;
     ComposePanel *panel =
         [[ComposePanel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
                                         styleMask:NSWindowStyleMaskTitled |
@@ -185,7 +282,7 @@
     [bg addSubview:subLabel];
     self.composeSubLabel = subLabel;
 
-    ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 232, W - 40, H - 298)];
+    ARDynamicBox *previewFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 254, W - 40, H - 320)];
     previewFrame.wantsLayer = YES;
     previewFrame.layer.cornerRadius = 12;
     previewFrame.borderWidth = 1.0;
@@ -206,12 +303,33 @@
     overlay.identifier = @"recordingRegions";
     overlay.toolTip = L(@"拖动或点两个角遮挡整段录屏。可重复添加。",@"Drag or click two corners to mask this area for the entire clip.");
     id endObs = nil, timeObs = nil;
-    NSSlider *scrub = [NSSlider sliderWithValue:0 minValue:0 maxValue:MAX(.5,durMs/1000.0)
-                                      target:self action:@selector(seekRecording:)];
-    scrub.frame = NSMakeRect(18,203,W-36,22);
-    scrub.continuous = YES;
-    scrub.accessibilityLabel=L(@"预览原片进度",@"Original recording position");
-    [bg addSubview:scrub];
+
+    double totalSec = MAX(0.5, durMs / 1000.0);
+    __block double trimStartVal = 0.0, trimEndVal = 0.0;
+    ARTimelineScrubber *scrubber = [[ARTimelineScrubber alloc] initWithFrame:NSMakeRect(12, 198, W - 24, 48)];
+    scrubber.duration = totalSec;
+    scrubber.trimStart = 0.0;
+    scrubber.trimEnd = totalSec;
+    scrubber.currentTime = 0.0;
+    scrubber.accessibilityLabel = L(@"预览原片进度与裁剪轨道", @"Original recording timeline and trim scrubber");
+    __weak Desk *weakSelf = self;
+    scrubber.onSeek = ^(double sec) {
+        Desk *s = weakSelf;
+        if (!s.previewPlayer) return;
+        [s.previewPlayer pause];
+        [s.previewPlayer seekToTime:CMTimeMakeWithSeconds(sec, 600)
+                    toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        s.previewPlayBtn.title = L(@"播放原片", @"Preview");
+        if ([s.previewPlayBtn isKindOfClass:ARActionButton.class])
+            ((ARActionButton *)s.previewPlayBtn).symbolName = @"play.fill";
+        [s.previewPlayBtn setNeedsDisplay:YES];
+    };
+    scrubber.onTrimChange = ^(double sVal, double eVal) {
+        trimStartVal = sVal;
+        trimEndVal = eVal;
+    };
+    [bg addSubview:scrubber];
+
     if (videoPath.length && [NSFileManager.defaultManager isReadableFileAtPath:videoPath]) {
         AVPlayer *player = [AVPlayer playerWithURL:[NSURL fileURLWithPath:videoPath]];
         player.muted = YES;
@@ -223,19 +341,19 @@
         [previewFrame addSubview:videoHost positioned:NSWindowAbove relativeTo:preview];
         self.previewPlayer = player;
         overlay.playerLayer = playerLayer;
-        __weak NSSlider *weakSlider = scrub;
+        __weak ARTimelineScrubber *weakScrub = scrubber;
         timeObs = [player addPeriodicTimeObserverForInterval:CMTimeMake(1,10) queue:dispatch_get_main_queue() usingBlock:^(CMTime time) {
-            if (CMTIME_IS_NUMERIC(time) && !weakSlider.cell.isHighlighted)
-                weakSlider.doubleValue = CMTimeGetSeconds(time);
+            if (CMTIME_IS_NUMERIC(time) && weakScrub && weakScrub.dragMode == 0)
+                weakScrub.currentTime = CMTimeGetSeconds(time);
         }];
 
         ARActionButton *playBtn =
-            actionBtn(bg, L(@"播放原片", @"Preview"), NSMakeRect(20, 130, 96, 26), self,
+            actionBtn(bg, L(@"播放原片", @"Preview"), NSMakeRect(20, 132, 98, 28), self,
                       @selector(toggleVideoPreview:), ARBtnSecondary, @"play.fill");
+        playBtn.cornerRadius = 8.0;
         playBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         self.previewPlayBtn = playBtn;
 
-        __weak Desk *weakSelf = self;
         endObs = [NSNotificationCenter.defaultCenter
             addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                         object:player.currentItem
@@ -250,16 +368,22 @@
     }
     [previewFrame addSubview:overlay];
     [bg addSubview:previewFrame];
-    ARActionButton *undo = actionBtn(bg, L(@"撤销遮挡",@"Undo mask"),NSMakeRect(W-132,170,112,26),overlay,
-                                      @selector(undoRegion:),ARBtnSecondary,@"arrow.uturn.backward");
-    undo.enabled = NO;
+
+    // Mask status row + unified pill toolbar
     NSTextField *maskHint = [NSTextField labelWithString:
-        L(@"拖框或点两个角，遮挡整段录屏的固定位置", @"Drag or click two corners to mask an area throughout.")];
-    maskHint.font = [NSFont systemFontOfSize:12];
+        L(@"在画面中拖框或点两角，可遮挡整段录屏的固定区域", @"Drag or click two corners on the video to mask a fixed area.")];
+    maskHint.font = [NSFont systemFontOfSize:11.5];
     maskHint.textColor = NSColor.secondaryLabelColor;
-    maskHint.frame = NSMakeRect(21,174,W-160,17);
+    maskHint.frame = NSMakeRect(21, 171, W - 150, 17);
     maskHint.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:maskHint];
+
+    ARActionButton *undo = actionBtn(bg, L(@"撤销遮挡", @"Undo Mask"), NSMakeRect(W - 122, 166, 102, 26),
+                                     overlay, @selector(undoRegion:), ARBtnSubtle, @"arrow.uturn.backward");
+    undo.cornerRadius = 7.5;
+    undo.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    undo.enabled = NO;
+
     __weak ARRegions *weakRegions = overlay;
     __weak ARActionButton *weakUndo = undo;
     __weak NSTextField *weakHint = maskHint;
@@ -267,11 +391,15 @@
     overlay.onChange = ^{
         ARRegions *view = weakRegions;
         weakUndo.enabled = view.selecting || view.regions.count;
+        [weakUndo setNeedsDisplay:YES];
         weakContext.stringValue = view.regions.count ?
              L(@"已隐藏窗口标题、网址及附加信息", @"Window, URL and extra context removed") : contextLine;
         weakHint.stringValue = view.selecting ? L(@"请选择另一个角，Esc 取消当前框", @"Select the other corner. Esc cancels this mask.")
-            : view.regions.count ? [NSString stringWithFormat:L(@"已加 %ld 处固定遮挡 · 导出后请检查移动内容",@"%ld fixed masks · Check moving content after export."),(long)view.regions.count]
-            : L(@"拖框或点两个角，遮挡整段录屏的固定位置", @"Drag or click two corners to mask an area throughout.");
+            : view.regions.count ? (arUseEnglish()
+                ? [NSString stringWithFormat:@"%ld fixed %@ · Check moving content after export.",
+                                             (long)view.regions.count, view.regions.count == 1 ? @"mask" : @"masks"]
+                : [NSString stringWithFormat:@"已加 %ld 处固定遮挡 · 导出后请检查移动内容", (long)view.regions.count])
+            : L(@"在画面中拖框或点两角，可遮挡整段录屏的固定区域", @"Drag or click two corners on the video to mask a fixed area.");
     };
     panel.onCancelOverride = ^BOOL{
         if (!weakRegions.selecting) return NO;
@@ -283,23 +411,24 @@
         [weakRegions undoRegion:nil];
         return YES;
     };
-    NSTextField *trimStart = [[NSTextField alloc] initWithFrame:NSMakeRect(126, 130, 78, 25)];
-    NSTextField *trimEnd = [[NSTextField alloc] initWithFrame:NSMakeRect(210, 130, 78, 25)];
-    trimStart.placeholderString = L(@"起点(秒)", @"Start (s)");
-    trimEnd.placeholderString = L(@"终点(秒)", @"End (s)");
-    NSButton *mute = [NSButton checkboxWithTitle:L(@"静音", @"Mute") target:nil action:nil];
-    mute.frame = NSMakeRect(294, 130, 80, 25);
-    ARActionButton *stamp = actionBtn(bg,L(@"标记时间",@"Timestamp"),NSMakeRect(W-138,130,118,25),self,@selector(insertVideoTime:),ARBtnSecondary,@"clock");
-    stamp.enabled = self.previewPlayer != nil;
-    [bg addSubview:trimStart]; [bg addSubview:trimEnd]; [bg addSubview:mute];
-    trimStart.toolTip = trimEnd.toolTip = L(@"导出时裁剪，预览为原片", @"Trim on export. Preview plays original.");
 
-    ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
-    fieldBox.cornerRadius = 10;
-    fieldBox.borderWidth = 1.0;
-    fieldBox.borderColor = arCardBorder();
-    fieldBox.bgColor = arCardBg();
+    ARActionButton *muteBtn = actionBtn(bg, L(@"保留声音", @"Audio On"),
+                                        NSMakeRect(126, 132, 98, 28), self,
+                                        @selector(toggleRecordingMute:), ARBtnSubtle, @"speaker.wave.2.fill");
+    muteBtn.cornerRadius = 8.0;
+    muteBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    muteBtn.toolTip = L(@"点击切换导出时是否静音", @"Toggle whether exported clip is muted");
+
+    ARActionButton *stamp = actionBtn(bg, L(@"标记时间", @"Timestamp"),
+                                      NSMakeRect(W - 122, 132, 102, 28), self,
+                                      @selector(insertVideoTime:), ARBtnSubtle, @"clock");
+    stamp.cornerRadius = 8.0;
+    stamp.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    stamp.enabled = self.previewPlayer != nil;
+
+    ARInputBox *fieldBox = [[ARInputBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
     [bg addSubview:fieldBox];
+    self.recordingFieldBox = fieldBox;
 
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
     field.bordered = NO;
@@ -320,23 +449,25 @@
 
     NSString *sendTitle = [self composeSendTitleForLinked:linked];
     ARActionButton *sendBtn =
-        actionBtn(recFooter, sendTitle, NSMakeRect(W - 144, 14, 124, 32), self,
+        actionBtn(recFooter, sendTitle, NSMakeRect(W - 156, 14, 136, 32), self,
                   @selector(submitComposer:), ARBtnPrimary, @"paperplane.fill");
     sendBtn.cornerRadius = 8.5;
+    sendBtn.keycapHint = @"⌘↩";
     sendBtn.toolTip=L(@"⌘↩ 发送，⌥↩ 加入队列",@"⌘↩ Send, ⌥↩ Queue");
     self.composeSendBtn = sendBtn;
 
     ARActionButton *queueBtn =
-        actionBtn(recFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - 246, 14, 94, 32),
+        actionBtn(recFooter, L(@"加入队列", @"Queue"), NSMakeRect(W - 282, 14, 118, 32),
                   self, @selector(queueComposer:), ARBtnSecondary, @"tray.and.arrow.down");
     queueBtn.cornerRadius = 8.5;
+    queueBtn.keycapHint = @"⌥↩";
     self.composeQueueBtn = queueBtn;
     self.composeMdBtn = nil;
     [self reflowComposeFooterForLinked:linked];
 
     ARActionButton *cancelBtn =
         actionBtn(recFooter, L(@"丢弃", @"Discard"), NSMakeRect(20, 14, 72, 32), self,
-                  @selector(cancelComposer:), ARBtnSubtle, nil);
+                  @selector(cancelComposer:), ARBtnSecondary, nil);
     cancelBtn.cornerRadius = 8.5;
     cancelBtn.toolTip=L(@"丢弃原始录屏",@"Discard original recording");
 
@@ -361,15 +492,9 @@
             [panel makeFirstResponder:overlay];
             continue;
         }
-        double start = trimStart.doubleValue, end = trimEnd.doubleValue;
-        if (start < 0 || (start > 0 && start >= durMs / 1000.0) || (trimEnd.stringValue.length && (end <= start || end > durMs / 1000.0)) ||
-            (trimStart.stringValue.length && ![[NSPredicate predicateWithFormat:@"SELF MATCHES %@", @"[0-9]+([.][0-9]+)?"] evaluateWithObject:trimStart.stringValue]) ||
-            (trimEnd.stringValue.length && ![[NSPredicate predicateWithFormat:@"SELF MATCHES %@", @"[0-9]+([.][0-9]+)?"] evaluateWithObject:trimEnd.stringValue])) {
-            alert(L(@"请检查裁剪时间", @"Check trim times"), L(@"起点需小于终点，单位为秒。", @"Enter start and end in seconds."));
-            continue;
-        }
+        double start = trimStartVal, end = trimEndVal;
         info[@"trim_start"] = @(start); info[@"trim_end"] = @(end);
-        info[@"mute"] = @(mute.state == NSControlStateValueOn);
+        info[@"mute"] = @(muteBtn.activeState);
         if (overlay.regions.count) info[@"masks"] = [overlay.regions copy];
         else [info removeObjectForKey:@"masks"];
         if (start || end || [info[@"mute"] boolValue] || overlay.regions.count || [info[@"minimal"] boolValue]) {
@@ -391,6 +516,7 @@
     self.previewPlayer = nil;
     self.previewPlayBtn = nil;
     self.previewThumbView = nil;
+    self.recordingFieldBox = nil;
     self.composeActiveInfo=nil;
     self.activeField=nil;
     [panel orderOut:nil];

@@ -8,33 +8,51 @@ static NSString *arCaptureShortcut(void) {
 static NSRect arPracticeButton(void) { return NSMakeRect(392,43,124,40); }
 
 static NSImage *arPracticeSample(void) {
-    return [NSImage imageWithSize:NSMakeSize(544,126) flipped:NO drawingHandler:^BOOL(NSRect r) {
-        [arCardBg() setFill];
-        NSRectFill(r);
-        NSBezierPath *icon=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(24,33,60,60) xRadius:14 yRadius:14];
-        [[arAccentBlue() colorWithAlphaComponent:0.10] setFill];
-        [icon fill];
-        [arAccentBlue() setFill];
-        for (NSInteger k=0;k<3;k++) {
-            NSRect bar=NSMakeRect(38+12*k,48,8,15+8*k);
-            [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:3 yRadius:3] fill];
-        }
-        [L(@"项目周报",@"Weekly report") drawAtPoint:NSMakePoint(104,65) withAttributes:@{
-            NSFontAttributeName:[NSFont systemFontOfSize:20 weight:NSFontWeightBold],
-            NSForegroundColorAttributeName:NSColor.labelColor}];
-        [L(@"8 项修改已完成，2 项待确认",@"8 changes done, 2 pending review") drawAtPoint:NSMakePoint(104,40) withAttributes:@{
-            NSFontAttributeName:[NSFont systemFontOfSize:13],
-            NSForegroundColorAttributeName:NSColor.secondaryLabelColor}];
-        NSRect button=arPracticeButton();
-        [[NSColor colorWithRed:0.12 green:0.36 blue:0.86 alpha:1] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:button xRadius:10 yRadius:10] fill];
-        NSString *label=L(@"打开",@"Open");
-        NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold],
-                              NSForegroundColorAttributeName:NSColor.whiteColor};
-        NSSize size=[label sizeWithAttributes:attrs];
-        [label drawAtPoint:NSMakePoint(NSMidX(button)-size.width/2,NSMidY(button)-size.height/2) withAttributes:attrs];
-        return YES;
-    }];
+    NSInteger pxW = 2176, pxH = 504;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:pxW
+                      pixelsHigh:pxH
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0];
+    rep.size = NSMakeSize(544, 126);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    NSGraphicsContext.currentContext = ctx;
+    NSRect r = NSMakeRect(0, 0, 544, 126);
+    [arCardBg() setFill];
+    NSRectFill(r);
+    NSBezierPath *icon=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(24,33,60,60) xRadius:14 yRadius:14];
+    [[arAccentBlue() colorWithAlphaComponent:0.10] setFill];
+    [icon fill];
+    [arAccentBlue() setFill];
+    for (NSInteger k=0;k<3;k++) {
+        NSRect bar=NSMakeRect(38+12*k,48,8,15+8*k);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:3 yRadius:3] fill];
+    }
+    [L(@"项目周报",@"Weekly report") drawAtPoint:NSMakePoint(104,65) withAttributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:20 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName:NSColor.labelColor}];
+    [L(@"8 项修改已完成，2 项待确认",@"8 changes done, 2 pending review") drawAtPoint:NSMakePoint(104,40) withAttributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:13],
+        NSForegroundColorAttributeName:NSColor.secondaryLabelColor}];
+    NSRect button=arPracticeButton();
+    NSGradient *bg = [[NSGradient alloc] initWithStartingColor:arAccentBlueTop() endingColor:arAccentBlueBottom()];
+    [bg drawInBezierPath:[NSBezierPath bezierPathWithRoundedRect:button xRadius:10 yRadius:10] angle:-90.0];
+    NSString *label=L(@"打开",@"Open");
+    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold],
+                          NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSSize size=[label sizeWithAttributes:attrs];
+    [label drawAtPoint:NSMakePoint(NSMidX(button)-size.width/2,NSMidY(button)-size.height/2) withAttributes:attrs];
+    [NSGraphicsContext restoreGraphicsState];
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(544, 126)];
+    [img addRepresentation:rep];
+    return img;
 }
 
 @interface ARPracticeSelection : NSView

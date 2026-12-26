@@ -38,7 +38,7 @@
     NSFileManager *fm = NSFileManager.defaultManager;
     if ([[fm attributesOfItemAtPath:dir error:nil].fileType isEqual:NSFileTypeSymbolicLink] ||
         ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&err] || !arPrivateDirectory(dir)) {
-        alert(@"无法保存队列", err.localizedDescription ?: @"请检查队列目录");
+        alert(L(@"无法保存队列", @"Cannot Save Queue"), err.localizedDescription ?: L(@"请检查队列目录", @"Check the queue directory permissions."));
         return NO;
     }
     NSMutableArray *index = [NSMutableArray array];
@@ -65,7 +65,7 @@
                     [[NSData alloc] initWithBase64EncodedString:row[field] options:0];
                 NSString *digest=arImageDigest(bytes);
                 if (!digest || ![bytes writeToFile:file options:NSDataWritingAtomic error:&err]) {
-                    alert(@"无法保存截图",err.localizedDescription ?: @"请检查磁盘空间和截图大小");
+                    alert(L(@"无法保存截图", @"Cannot Save Image"), err.localizedDescription ?: L(@"请检查磁盘空间和截图大小", @"Check available disk space and image size."));
                     return NO;
                 }
                 chmod(file.fileSystemRepresentation,0600);
@@ -236,7 +236,7 @@
 
 - (void)showQueueRecovery {
     if (!self.queueReadOnly && !self.recoveryDirectory) return;
-    NSAlert *notice=[NSAlert new];
+    NSAlert *notice=arMakeAlert();
     notice.alertStyle=NSAlertStyleWarning;
     notice.messageText=self.queueReadOnly ? L(@"队列无法安全读取",@"Could not read the queue") :
         L(@"已保护损坏的待发队列",@"Damaged queue preserved");
@@ -245,7 +245,7 @@
         L(@"可确认完整的草稿已恢复。原索引和无法归类的截图已单独保留，可能包含私密信息。请核对原对话再决定是否重新批注，处理后可删除恢复目录。",
           @"Intact drafts were recovered. The original index and unmatched screenshots are saved separately and may be private. Check your conversation before resending, then remove the recovery folder.");
     [notice addButtonWithTitle:L(@"知道了",@"OK")];
-    [notice addButtonWithTitle:L(@"查看文件",@"Show files")];
+    [notice addButtonWithTitle:L(@"查看文件",@"Show Files")];
     if ([notice runModal]==NSAlertSecondButtonReturn)
         [NSWorkspace.sharedWorkspace selectFile:self.recoveryDirectory ?: queueStorePath() inFileViewerRootedAtPath:@""];
 }
@@ -321,14 +321,14 @@
             [self dispatchItems:items];
             return;
         }
-        NSAlert *confirm=[NSAlert new];
+        NSAlert *confirm=arMakeAlert();
         confirm.messageText=L(@"没有找到上次提交的回执",@"No receipt found");
         confirm.informativeText=[NSString stringWithFormat:
             L(@"请先核对“%@”是否已收到这批批注。若历史已被删除，重试可能重复发送。",
               @"Check whether “%@” already received this batch. Retrying after history was cleared may send it twice."),
             self.label ?: @""];
         [confirm addButtonWithTitle:L(@"取消",@"Cancel")];
-        [confirm addButtonWithTitle:target.length ? L(@"确认重试",@"Retry") : L(@"复制批注",@"Copy notes")];
+        [confirm addButtonWithTitle:target.length ? L(@"确认重试",@"Retry") : L(@"复制批注",@"Copy Notes")];
         if ([confirm runModal]==NSAlertSecondButtonReturn && [[self currentDestination] isEqual:target])
             [self dispatchItems:items];
     }];
@@ -374,51 +374,97 @@
     [self redrawQueueWindow];
     [self updateBadgeTitle];
 }
+- (void)moveQueuedItemToCurrent:(NSButton *)sender {
+    if (self.sending || self.binding || sender.tag < 0 || sender.tag >= (NSInteger)self.queue.count) return;
+    NSMutableDictionary *entry = self.queue[sender.tag];
+    if (entry[@"request_id"] || entry[@"media_missing"]) return;
+    NSString *text = entry[@"text"] ?: @"";
+    if ([self applyQueueEdit:entry text:text move:YES]) {
+        arHaptic(NSHapticFeedbackPatternGeneric);
+        [self updateBadgeTitle];
+        [self redrawQueueWindow];
+    }
+}
 - (void)editQueuedNote:(NSButton *)sender {
     if (self.sending || self.busy || sender.tag<0 || sender.tag>=(NSInteger)self.queue.count) return;
     NSMutableDictionary *entry=self.queue[sender.tag];
     BOOL locked=entry[@"request_id"]!=nil;
     NSString *destination=[self currentDestination];
     BOOL canMove=!locked && !entry[@"media_missing"] && ![entry[@"target"] isEqual:destination] && !getenv("AR_MANUAL_ONLY");
-    NSAlert *dialog=[NSAlert new];
-    dialog.messageText=locked ? L(@"待确认的批注",@"Unconfirmed note") : L(@"编辑待发批注",@"Edit queued note");
-    dialog.informativeText=[NSString stringWithFormat:L(@"接收者 · %@",@"Recipient · %@"),
-        entry[@"receiver_label"] ?: L(@"手动复制",@"Manual copy")];
-    CGFloat w=456, h=canMove ? 360 : 308;
-    ARStack *stack=[[ARStack alloc] initWithFrame:NSMakeRect(0,0,w,h)];
+    CGFloat W = 524, H = canMove ? 476 : 424;
+    ComposePanel *panel = [[ComposePanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, W, H)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.movableByWindowBackground = YES;
+    panel.level = MAX(NSFloatingWindowLevel, NSApp.keyWindow.level + 1);
+    panel.hasShadow = YES;
+    ARSheet *root = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    panel.contentView = root;
+
+    iconBadge(root, locked ? @"eye.fill" : @"pencil", arAccentBlue(), NSMakeRect(20, 20, 32, 32));
+    caption(root, locked ? L(@"待确认的批注", @"Unconfirmed note") : L(@"编辑待发批注", @"Edit queued note"),
+            NSMakeRect(62, 18, W - 82, 22), 16, YES);
+    NSTextField *subLbl = caption(root,
+        [NSString stringWithFormat:L(@"接收者 · %@", @"Recipient · %@"),
+         entry[@"receiver_label"] ?: L(@"手动复制", @"Manual copy")],
+        NSMakeRect(62, 41, W - 82, 17), 12, NO);
+    hairline(root, 0, 68, W);
+
+    ARDynamicBox *stage = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 80, W - 40, 194)];
+    stage.cornerRadius = 10;
+    stage.bgColor = arStageBg();
+    stage.borderColor = arCardBorder();
+    stage.borderWidth = 1.0;
+    stage.wantsLayer = YES;
+    stage.layer.cornerRadius = 10;
+    stage.layer.masksToBounds = YES;
+    [root addSubview:stage];
+
     NSString *path=entry[@"video_path"];
-    NSRect stage=NSMakeRect(0,0,w,197);
     AVPlayerView *player=nil;
     if (path && arPrivateFile(path,2LL*1024*1024*1024) &&
         [path.stringByDeletingLastPathComponent isEqual:supportDir()] &&
         [[NSUUID alloc] initWithUUIDString:path.lastPathComponent.stringByDeletingPathExtension]) {
-        player=[[AVPlayerView alloc] initWithFrame:stage];
+        player=[[AVPlayerView alloc] initWithFrame:NSInsetRect(stage.bounds, 4, 4)];
         player.controlsStyle=AVPlayerViewControlsStyleInline;
         player.showsSharingServiceButton=NO;
         player.showsFullScreenToggleButton=NO;
         player.player=[AVPlayer playerWithURL:[NSURL fileURLWithPath:path]];
-        [stack addSubview:player];
+        [stage addSubview:player];
     } else {
         NSData *bytes=entry[@"stored_image"] ? arReadQueueImage(entry,NO) :
             [entry[@"png"] isKindOfClass:NSData.class] ? entry[@"png"] : nil;
         NSImage *image=bytes ? [[NSImage alloc] initWithData:bytes] : nil;
         if (image) {
             NSImageView *view=[NSImageView imageViewWithImage:image];
-            view.frame=stage;
+            view.frame=NSInsetRect(stage.bounds, 8, 8);
             view.imageScaling=NSImageScaleProportionallyUpOrDown;
             view.accessibilityLabel=L(@"待发送的截图",@"Queued screenshot");
-            [stack addSubview:view];
+            [stage addSubview:view];
         } else {
-            caption(stack,L(@"无法读取原附件，未重新发送。",@"Attachment unavailable. Nothing resent."),
-                NSMakeRect(0,80,w,28),13,NO).alignment=NSTextAlignmentCenter;
+            caption(stage,L(@"无法读取原附件，未重新发送。",@"Attachment unavailable. Nothing resent."),
+                NSMakeRect(16,84,W-72,24),12.5,NO).alignment=NSTextAlignmentCenter;
         }
     }
-    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,207,w,78)];
+
+    ARInputBox *edBox = [[ARInputBox alloc] initWithFrame:NSMakeRect(20, 286, W - 40, 74)];
+    edBox.focused = !locked;
+    [root addSubview:edBox];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSInsetRect(edBox.bounds, 6, 6)];
+    scroll.drawsBackground = NO;
     scroll.hasVerticalScroller=YES;
-    scroll.borderType=NSBezelBorder;
-    NSTextView *editor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,w-18,74)];
+    scroll.autohidesScrollers=YES;
+    scroll.scrollerStyle=NSScrollerStyleOverlay;
+    NSTextView *editor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,W-56,62)];
+    editor.drawsBackground = NO;
     editor.font=[NSFont systemFontOfSize:13];
-    editor.textContainerInset=NSMakeSize(5,5);
+    editor.textColor = NSColor.labelColor;
+    editor.insertionPointColor = arAccentBlue();
+    editor.textContainerInset=NSMakeSize(4,4);
     editor.verticallyResizable=YES;
     editor.autoresizingMask=NSViewWidthSizable;
     editor.richText=NO;
@@ -427,38 +473,66 @@
     editor.string=entry[@"text"] ?: @"";
     editor.accessibilityLabel=L(@"批注意见",@"Feedback");
     scroll.documentView=editor;
-    [stack addSubview:scroll];
-    NSButton *move=nil;
+    [edBox addSubview:scroll];
+
+    ARCheckboxButton *move=nil;
     if (canMove) {
-        move=[NSButton checkboxWithTitle:[NSString stringWithFormat:L(@"仅将这一条移到 %@",
-            @"Move this note only to %@"),self.label ?: L(@"手动复制",@"Manual copy")] target:nil action:nil];
-        move.frame=NSMakeRect(0,294,w,22);
-        move.toolTip=move.title;
-        [stack addSubview:move];
-        caption(stack,L(@"移动后不附带原项目的窗口、OCR、元素或源码。",@"Moving removes original window, OCR, element and source hints."),
-            NSMakeRect(19,317,w-20,18),11.5,NO);
+        move = [[ARCheckboxButton alloc] initWithFrame:NSMakeRect(20, 368, W - 40, 22)];
+        move.title = [NSString stringWithFormat:L(@"仅将这一条移到 %@", @"Move this note only to %@"),
+                      self.label ?: L(@"手动复制", @"Manual copy")];
+        move.toolTip = move.title;
+        [root addSubview:move];
+        caption(root, L(@"移动后不附带原项目的窗口、OCR、元素或源码。",
+                        @"Moving removes original window, OCR, element and source hints."),
+                NSMakeRect(44, 391, W - 64, 16), 11.5, NO);
     } else if (locked) {
-        caption(stack,L(@"须先确认原批次，不能单独改写。",@"Check the original receipt before making changes."),
-            NSMakeRect(0,291,w,17),11.5,NO);
+        caption(root, L(@"须先确认原批次，不能单独改写。", @"Check the original receipt before making changes."),
+                NSMakeRect(20, 368, W - 40, 17), 11.5, NO);
     }
-    dialog.accessoryView=stack;
-    [dialog addButtonWithTitle:locked ? L(@"关闭",@"Close") : L(@"取消",@"Cancel")];
-    if (!locked) [dialog addButtonWithTitle:L(@"保存修改",@"Save changes")];
-    dialog.window.initialFirstResponder=editor;
-    while ([dialog runModal]==NSAlertSecondButtonReturn && !locked) {
+
+    ARDynamicBox *foot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
+    foot.flippedCoords = YES;
+    foot.bgColor = arCardBg();
+    [root addSubview:foot];
+    hairline(foot, 0, 0, W);
+
+    ARActionButton *cancelBtn = actionBtn(foot, locked ? L(@"关闭", @"Close") : L(@"取消", @"Cancel"),
+                                          NSMakeRect(20, 14, 78, 30), self, @selector(finishEvidence:),
+                                          ARBtnSecondary, nil);
+    cancelBtn.tag = NSAlertSecondButtonReturn;
+    cancelBtn.cornerRadius = 8.0;
+    if (!locked) {
+        ARActionButton *saveBtn = actionBtn(foot, L(@"保存修改", @"Save Changes"),
+                                            NSMakeRect(W - 144, 14, 124, 30), self, @selector(finishEvidence:),
+                                            ARBtnPrimary, @"checkmark.circle.fill");
+        saveBtn.tag = NSAlertFirstButtonReturn;
+        saveBtn.cornerRadius = 8.0;
+        saveBtn.keycapHint = @"⌘↩";
+    }
+
+    panel.initialFirstResponder = editor;
+    [self centerPanelOnActiveScreen:panel];
+    [panel makeKeyAndOrderFront:nil];
+    if (!locked) [panel makeFirstResponder:editor];
+    while ([NSApp runModalForWindow:panel] == NSAlertFirstButtonReturn && !locked) {
         if (editor.hasMarkedText) continue;
         if (![[self currentDestination] isEqual:destination]) {
+            [panel orderOut:nil];
             alert(L(@"接收者已变更",@"Recipient changed"),L(@"请重新打开这条批注。",@"Reopen the queued note."));
             break;
         }
         NSString *text=[editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if ((!text.length && !path) || text.length>4000) {
-            dialog.informativeText=L(@"请填写不超过 4000 字的意见。",@"Enter a note up to 4000 characters.");
+            edBox.errorState = YES;
+            subLbl.textColor = NSColor.systemRedColor;
+            subLbl.stringValue = L(@"请填写不超过 4000 字的意见。",@"Enter a note up to 4000 characters.");
+            NSBeep();
             continue;
         }
         if (![arRedactedText(text) isEqual:text]) {
             editor.string=arRedactedText(text);
-            dialog.informativeText=L(@"已隐藏疑似密钥，请核对后再保存。",@"Possible credentials hidden. Review the text before saving.");
+            subLbl.textColor = NSColor.systemOrangeColor;
+            subLbl.stringValue = L(@"已隐藏疑似密钥，请核对后再保存。",@"Possible credentials hidden. Review the text before saving.");
             continue;
         }
         if ([self applyQueueEdit:entry text:text move:move.state==NSControlStateValueOn]) {
@@ -467,6 +541,7 @@
         }
         break;
     }
+    [panel orderOut:nil];
     [player.player pause];
     player.player=nil;
 }

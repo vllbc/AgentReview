@@ -105,13 +105,13 @@
                 @"keyframe_saved" : @0,
             },
             @"agents" : @[
-                @{@"id" : @"t3", @"name" : @"T3 Code", @"mode" : @"原对话"},
-                @{@"id" : @"codex", @"name" : @"Codex", @"mode" : @"原终端直投 / 桌面队列"},
-                @{@"id" : @"claude", @"name" : @"Claude Code", @"mode" : @"原终端直投 / 续接"},
-                @{@"id" : @"opencode", @"name" : @"OpenCode", @"mode" : @"原终端直投 / GUI 接口"},
-                @{@"id" : @"agy", @"name" : @"Antigravity", @"mode" : @"终端续接"},
-                @{@"id" : @"pi", @"name" : @"Pi", @"mode" : @"终端续接"},
-                @{@"id" : @"manual", @"name" : @"手动复制", @"mode" : @"Zed、Gemini"}
+                @{@"id" : @"t3", @"name" : @"T3 Code", @"mode" : @"原对话", @"mode_en" : @"Native chat"},
+                @{@"id" : @"codex", @"name" : @"Codex", @"mode" : @"原终端直投 / 桌面队列", @"mode_en" : @"Live terminal / Desktop queue"},
+                @{@"id" : @"claude", @"name" : @"Claude Code", @"mode" : @"原终端直投 / 续接", @"mode_en" : @"Live terminal / Resume"},
+                @{@"id" : @"opencode", @"name" : @"OpenCode", @"mode" : @"原终端直投 / GUI 接口", @"mode_en" : @"Live terminal / GUI"},
+                @{@"id" : @"agy", @"name" : @"Antigravity", @"mode" : @"终端续接", @"mode_en" : @"Terminal resume"},
+                @{@"id" : @"pi", @"name" : @"Pi", @"mode" : @"终端续接", @"mode_en" : @"Terminal resume"},
+                @{@"id" : @"manual", @"name" : @"手动复制", @"mode" : @"Zed、Gemini", @"mode_en" : @"Zed, Gemini"}
             ]
         };
     if ([info[@"client"] isEqual:@"history"])
@@ -447,7 +447,7 @@ int main(void) {
                                    [desk.queue addObject:[@{
                                        @"text" : @"把导航栏按钮圆角改成 8px，并加大左右内边距",
                                        @"application" : @"Brave Browser",
-                                       @"element_label" : @"按钮 #submit-btn",
+                                       @"element_label" : L(@"按钮 #submit-btn", @"Button #submit-btn"),
                                        @"png" : b64
                                    } mutableCopy]];
                                    [desk.queue addObject:[@{
@@ -569,7 +569,7 @@ int main(void) {
                                    desk.verifyBatchIndex=0;
                                    [desk showVerifyModalForReport:pageReport];
                                    if (desk.verifyPages.count!=2) exit(79);
-                                   if (![desk.verifyAcceptBtn.title isEqualToString:@"通过并下一条"]) exit(112);
+                                   if (![desk.verifyAcceptBtn.title isEqualToString:L(@"通过并下一条", @"Accept & Next")]) exit(112);
                                    snapshot(desk.verifyPanel.contentView,@"verify_pages");
                                    [desk verifyNextItem:nil];
                                    if (desk.verifyBatchIndex!=1 || ![desk.verifyReport[@"comment_id"] isEqualToString:@"c2"]) exit(113);

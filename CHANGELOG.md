@@ -2,6 +2,14 @@
 
 All notable changes to AgentReview are documented in this file.
 
+## [0.10.0] - 2026-12-26
+
+- **Unified Native macOS AppKit Control Language & Accessibility**: Introduced adaptive `ARInputBox`, `ARCheckboxButton`, `ARSegmentedControl`, `ARSwitch`, `ARPageImageView`, rounded `ARScrollFadeView`, and `ARActionButton` hover/press states + `⌘↩`/`⌥↩` keycap hints; unified all alerts via `arMakeAlert()` with app icon & effective appearance; added native Full Keyboard Access focus rings (`focusRingMaskBounds`/`drawFocusRingMask`) across all 7 custom unbordered controls plus keyboard/VoiceOver controls.
+- **Compose Canvas, Markup & Quick-Note Polish**: Added canvas zoom/pan, resizable Compose window, 6-color palette with high-contrast Dark Mode swatch rings, `S/M/L` stroke weights, snapshot-based undo/redo (`⌘Z`/`⌘⇧Z`), geometric shape hit-testing/drag/delete, `@4x` Retina practice assets, and smooth dynamic height expansion with 1-click inline secret redaction in Quick-Note popover.
+- **Visual Recording Timeline & Export Preview**: Replaced legacy sliders with a filmstrip `ARTimelineScrubber` featuring tabular timecodes, draggable trim handles, clamped playhead, and arrow-key/VoiceOver seeking; migrated recording export progress and preview to bespoke `ARSheet` panels.
+- **Verification, Queue, History & Delivery UX**: Added sequential multi-item verification navigation/auto-advance, `2-Up`/`Slider` side-by-side comparison mode with synced zoom/pan, framed multi-page document comparison with custom page pickers, bespoke `ARSheet` batch/ignore/queue-edit modals, 1-click inline cross-session `Move Here` in Queue, Linear-style History Detail timeline, strict single-primary-CTA delivery recovery banners, and stronger active-receiver/live-terminal differentiation in Sessions.
+- **Complete Bilingual (ZH/EN) Localization & Apple HIG Consistency**: Added `mode_en` / `arLocalizedAgentMode()`, `arPlural()`, localized macOS Edit menu (live-updated on language switch), 20-role English AX labels, localized capture/recording HUD & alerts, and consistent Apple macOS HIG Title Case across all English buttons, menus, and dock pills.
+
 ## [0.9.0] - 2026-12-24
 
 - Use the native macOS floating dock for all document reviews. The local web reader, browser pairing, and Linux installation support have been removed. Existing Linux installations can still be uninstalled.

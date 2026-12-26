@@ -456,9 +456,12 @@ static void testLiveCaptureAndQuickPopover(Desk *desk, NSImage *img) {
 
     // Inline 1-click secret redaction directly inside Quick-Note Popover
     desk.quickNoteSecretRects = @[[NSValue valueWithRect:NSMakeRect(0.18, 0.22, 0.45, 0.16)]];
-    desk.quickNoteSecretBadge.stringValue = L(@"⚠ 发现 1 处疑似密钥", @"⚠ 1 possible secret(s)");
+    desk.quickNoteSecretBadge.stringValue = arUseEnglish()
+        ? [NSString stringWithFormat:@"⚠ %@", arPlural(1, @"possible secret", @"possible secrets")]
+        : @"⚠ 发现 1 处疑似密钥";
     desk.quickNoteSecretBadge.hidden = NO;
     desk.quickNoteRedactBtn.hidden = NO;
+    [desk updateQuickNoteSecretLayoutAnimated:NO];
     if (shotDir && *shotDir) {
         NSView *qv = desk.quickNotePanel.contentView;
         [qv displayIfNeeded];
@@ -904,6 +907,8 @@ static void testPractice(Desk *desk, BOOL click) {
         case 2:
             if (!desk.composeValLabel.stringValue.length) exit(154);
             desk.activeField.stringValue=note;
+            if (desk.activeField.currentEditor)
+                desk.activeField.currentEditor.selectedRange = NSMakeRange(note.length, 0);
             [desk controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
                                                                     object:desk.activeField]];
             if (desk.composeValLabel.stringValue.length) exit(160);
@@ -979,6 +984,13 @@ static void testMovie(Desk *desk) {
             NSLog(@"Video letterboxing and two-click masks OK");
             [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
         } else if (findView(root,AVPlayerView.class)) {
+            if (getenv("AR_TEST_SHOTS")) {
+                [root displayIfNeeded];
+                NSBitmapImageRep *rep = [root bitmapImageRepForCachingDisplayInRect:root.bounds];
+                [root cacheDisplayInRect:root.bounds toBitmapImageRep:rep];
+                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                    writeToFile:[NSString stringWithFormat:@"%s/confirm_recording.png",getenv("AR_TEST_SHOTS")] atomically:YES];
+            }
             NSLog(@"Rendered clip reached final confirmation");
             reviewed = YES;
             [t invalidate];

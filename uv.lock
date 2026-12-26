@@ -21,7 +21,7 @@ constraints = [{ name = "cryptography", marker = "platform_machine == 'x86_64' a
 
 [[package]]
 name = "agentreview-local"
-version = "0.9.0"
+version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

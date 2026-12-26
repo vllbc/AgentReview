@@ -205,6 +205,7 @@ def catalog(target, *, force: bool = False, manual_only: bool = False):
                 "id": "online:" + item["session_id"],
                 "name": item["name"],
                 "mode": f"在线接收 · 剩余 {ttl}s",
+                "mode_en": f"Live inbox · {ttl}s left",
                 "until": float(item.get("until", 0)),
             }
         )
@@ -225,6 +226,8 @@ def catalog(target, *, force: bool = False, manual_only: bool = False):
             copies.append(item["name"])
         else:
             row = {k: item[k] for k in ("id", "name", "mode")}
+            if item.get("mode_en"):
+                row["mode_en"] = item["mode_en"]
             if item.get("app"):
                 row["app"] = item["app"]
             row.update(providers.capabilities_for(row["id"]))
@@ -234,6 +237,7 @@ def catalog(target, *, force: bool = False, manual_only: bool = False):
             "id": "manual",
             "name": "手动复制",
             "mode": "、".join(copies) or "任意本机 Agent",
+            "mode_en": ", ".join(copies) or "Any local agent",
             **providers.capabilities_for("manual"),
         }
     )

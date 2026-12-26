@@ -487,14 +487,66 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
 - (void)dismissQuickNotePopover { \
     [self.quickNotePanel orderOut:nil]; \
     self.quickNotePanel = nil; \
+    self.quickNoteRoot = nil; \
+    self.quickNoteThumbBox = nil; \
+    self.quickNoteThumbHit = nil; \
+    self.quickNoteHeaderLbl = nil; \
+    self.quickNoteSubLbl = nil; \
+    self.quickNoteCloseBtn = nil; \
     self.quickNoteField = nil; \
     self.quickNoteFieldBox = nil; \
     self.quickNoteThumbView = nil; \
+    self.quickNoteSecretStrip = nil; \
     self.quickNoteSecretBadge = nil; \
     self.quickNoteRedactBtn = nil; \
     self.quickNoteSecretRects = nil; \
     self.quickNoteImage = nil; \
     self.quickNoteInfo = nil; \
+} \
+- (void)updateQuickNoteSecretLayoutAnimated:(BOOL)animated { \
+    NSPanel *panel = self.quickNotePanel; \
+    if (!panel || !self.quickNoteRoot) return; \
+    BOOL showStrip = self.quickNoteSecretBadge && !self.quickNoteSecretBadge.hidden; \
+    BOOL redacted = showStrip && (!self.quickNoteRedactBtn || self.quickNoteRedactBtn.hidden); \
+    CGFloat W = 372.0; \
+    CGFloat targetH = showStrip ? 168.0 : 128.0; \
+    NSRect pf = panel.frame; \
+    CGFloat topY = NSMaxY(pf); \
+    NSRect newF = NSMakeRect(pf.origin.x, topY - targetH, W, targetH); \
+    if (self.quickNoteSecretStrip) { \
+        self.quickNoteSecretStrip.hidden = !showStrip; \
+        if (redacted) { \
+            self.quickNoteSecretStrip.bgColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.11]; \
+            self.quickNoteSecretStrip.borderColor = [NSColor.systemGreenColor colorWithAlphaComponent:0.32]; \
+        } else { \
+            self.quickNoteSecretStrip.bgColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.11]; \
+            self.quickNoteSecretStrip.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.34]; \
+        } \
+        [self.quickNoteSecretStrip setNeedsDisplay:YES]; \
+    } \
+    void (^applyFrames)(void) = ^{ \
+        self.quickNoteRoot.frame = NSMakeRect(0, 0, W, targetH); \
+        self.quickNoteThumbBox.frame = NSMakeRect(12, targetH - 50, 52, 38); \
+        self.quickNoteThumbHit.frame = self.quickNoteThumbBox.frame; \
+        self.quickNoteHeaderLbl.frame = NSMakeRect(72, targetH - 29, W - 108, 17); \
+        self.quickNoteSubLbl.frame = NSMakeRect(72, targetH - 46, W - 84, 15); \
+        self.quickNoteCloseBtn.frame = NSMakeRect(W - 32, targetH - 31, 22, 22); \
+        self.quickNoteFieldBox.frame = NSMakeRect(12, targetH - 88, W - 24, 30); \
+        if (self.quickNoteSecretStrip) \
+            self.quickNoteSecretStrip.frame = NSMakeRect(12, 46, W - 24, 28); \
+    }; \
+    if (animated && fabs(pf.size.height - targetH) > 0.5) { \
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) { \
+            ctx.duration = 0.16; \
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]; \
+            [panel.animator setFrame:newF display:YES]; \
+            applyFrames(); \
+        } completionHandler:nil]; \
+    } else { \
+        [panel setFrame:newF display:YES]; \
+        applyFrames(); \
+    } \
+    [self.quickNoteRoot setNeedsDisplay:YES]; \
 } \
 - (void)showQuickNotePopoverForImage:(NSImage *)img info:(NSMutableDictionary *)info quartzRect:(NSRect)qRect { \
     [self dismissQuickNotePopover]; \
@@ -509,7 +561,7 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     } \
     self.quickNoteImage = img; \
     self.quickNoteInfo = info; \
-    CGFloat W = 368, H = 142; \
+    CGFloat W = 372, H = 128; \
     CGFloat primaryTop = NSScreen.screens.count ? NSMaxY(NSScreen.screens.firstObject.frame) : 0.0; \
     NSRect appBox = NSMakeRect(qRect.origin.x, primaryTop - NSMaxY(qRect), qRect.size.width, qRect.size.height); \
     NSScreen *sc = NSScreen.mainScreen ?: NSScreen.screens.firstObject; \
@@ -537,6 +589,7 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     root.borderWidth = 1.0; \
     root.cornerRadius = 12.0; \
     panel.contentView = root; \
+    self.quickNoteRoot = root; \
     ARDynamicBox *thumbFrame = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(12, H - 50, 52, 38)]; \
     thumbFrame.bgColor = arStageBg(); \
     thumbFrame.borderColor = arCardBorder(); \
@@ -546,6 +599,7 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     thumbFrame.layer.cornerRadius = 6.0; \
     thumbFrame.layer.masksToBounds = YES; \
     [root addSubview:thumbFrame]; \
+    self.quickNoteThumbBox = thumbFrame; \
     NSImageView *thumb = [[NSImageView alloc] initWithFrame:NSMakeRect(1, 1, 50, 36)]; \
     thumb.image = img; \
     thumb.imageScaling = NSImageScaleProportionallyUpOrDown; \
@@ -562,36 +616,28 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     thumbHit.action = @selector(quickNoteExpandCompose:); \
     thumbHit.toolTip = L(@"点击展开完整标注与放大预览 (⌘E)", @"Click to expand full markup canvas (⌘E)"); \
     [root addSubview:thumbHit]; \
+    self.quickNoteThumbHit = thumbHit; \
     NSString *ctxText = [info[@"native_page_text"] length] \
         ? [NSString stringWithFormat:@"%@ · %@", info[@"application"] ?: @"", info[@"native_page_text"]] \
         : (info[@"application"] ?: L(@"桌面批注", @"Annotation")); \
     NSTextField *hdr = caption(root, ctxText, NSMakeRect(72, H - 29, W - 108, 17), 12.0, YES); \
     hdr.lineBreakMode = NSLineBreakByTruncatingTail; \
+    self.quickNoteHeaderLbl = hdr; \
     ARActionButton *closeBtn = actionBtn(root, @"", NSMakeRect(W - 32, H - 31, 22, 22), \
                                          self, @selector(dismissQuickNotePopover), ARBtnGhost, @"xmark"); \
     closeBtn.keyEquivalent = @"\x1b"; \
     closeBtn.toolTip = L(@"取消 (Esc)", @"Cancel (Esc)"); \
+    self.quickNoteCloseBtn = closeBtn; \
     BOOL linked = [info[@"target"] length]>0; \
     NSString *shortcut = linked ? L(@"↩ 入队继续标 · ⌘↩ 发送 · ⌘E 标注", @"↩ Queue · ⌘↩ Send · ⌘E Markup") \
                                 : L(@"↩ 入队继续标 · ⌘↩ 复制 · ⌘E 标注", @"↩ Queue · ⌘↩ Copy · ⌘E Markup"); \
     NSTextField *sub = caption(root, shortcut, \
                                NSMakeRect(72, H - 46, W - 84, 15), 10.5, NO); \
     sub.textColor = NSColor.secondaryLabelColor; \
-    NSTextField *sec = caption(root, @"", NSMakeRect(12, 39, W - 116, 16), 10.5, YES); \
-    sec.textColor = NSColor.systemOrangeColor; \
-    sec.lineBreakMode = NSLineBreakByTruncatingTail; \
-    sec.hidden = YES; \
-    self.quickNoteSecretBadge = sec; \
-    ARActionButton *redactBtn = actionBtn(root, L(@"一键打码", @"Redact"), NSMakeRect(W - 94, 37, 82, 20), \
-                                          self, @selector(quickNoteRedactSecrets:), ARBtnTint, @"eye.slash"); \
-    redactBtn.cornerRadius = 6.0; \
-    redactBtn.hidden = YES; \
-    self.quickNoteRedactBtn = redactBtn; \
-    ARDynamicBox *fieldBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(12, 60, W - 24, 30)]; \
-    fieldBox.bgColor = arDynamicColor(NSColor.whiteColor, [NSColor colorWithRed:0.155 green:0.165 blue:0.192 alpha:1.0]); \
-    fieldBox.borderColor = [arAccentBlue() colorWithAlphaComponent:0.48]; \
-    fieldBox.borderWidth = 1.25; \
+    self.quickNoteSubLbl = sub; \
+    ARInputBox *fieldBox = [[ARInputBox alloc] initWithFrame:NSMakeRect(12, H - 88, W - 24, 30)]; \
     fieldBox.cornerRadius = 8.0; \
+    fieldBox.focused = YES; \
     [root addSubview:fieldBox]; \
     self.quickNoteFieldBox = fieldBox; \
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(9, 5, W - 42, 20)]; \
@@ -606,16 +652,36 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     field.delegate = self; \
     [fieldBox addSubview:field]; \
     self.quickNoteField = field; \
-    ARActionButton *markupBtn = actionBtn(root, L(@"标注/打码", @"Markup"), NSMakeRect(12, 9, 96, 26), \
+    ARDynamicBox *secStrip = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(12, 46, W - 24, 28)]; \
+    secStrip.cornerRadius = 7.5; \
+    secStrip.borderWidth = 1.0; \
+    secStrip.bgColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.11]; \
+    secStrip.borderColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.34]; \
+    secStrip.hidden = YES; \
+    [root addSubview:secStrip]; \
+    self.quickNoteSecretStrip = secStrip; \
+    NSTextField *sec = caption(secStrip, @"", NSMakeRect(10, 6, W - 126, 16), 11.0, YES); \
+    sec.textColor = arDynamicColor([NSColor colorWithRed:0.745 green:0.345 blue:0.025 alpha:1.0], \
+                                   [NSColor colorWithRed:0.992 green:0.765 blue:0.220 alpha:1.0]); \
+    sec.lineBreakMode = NSLineBreakByTruncatingTail; \
+    sec.hidden = YES; \
+    self.quickNoteSecretBadge = sec; \
+    ARActionButton *redactBtn = actionBtn(secStrip, L(@"一键打码", @"Redact"), NSMakeRect(W - 114, 3, 84, 22), \
+                                          self, @selector(quickNoteRedactSecrets:), ARBtnWarning, @"eye.slash"); \
+    redactBtn.cornerRadius = 6.0; \
+    redactBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold]; \
+    redactBtn.hidden = YES; \
+    self.quickNoteRedactBtn = redactBtn; \
+    ARActionButton *markupBtn = actionBtn(root, L(@"标注/打码", @"Markup"), NSMakeRect(12, 10, 96, 26), \
                                           self, @selector(quickNoteExpandCompose:), ARBtnSecondary, @"pencil.and.outline"); \
     markupBtn.keyEquivalent = @"e"; \
     markupBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand; \
     markupBtn.toolTip = L(@"展开完整标注/马赛克画布 (⌘E)", @"Open full markup & redaction canvas (⌘E)"); \
-    ARActionButton *sendBtn = actionBtn(root, linked ? L(@"发送", @"Send") : L(@"复制", @"Copy"), NSMakeRect(W - 84, 9, 72, 26), \
+    ARActionButton *sendBtn = actionBtn(root, linked ? L(@"发送", @"Send") : L(@"复制", @"Copy"), NSMakeRect(W - 86, 10, 74, 26), \
                                         self, @selector(quickNoteSendNow:), ARBtnPrimary, linked ? @"paperplane.fill" : @"doc.on.doc"); \
     sendBtn.keyEquivalent = @"\r"; \
     sendBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand; \
-    ARActionButton *addBtn = actionBtn(root, L(@"入队", @"Queue"), NSMakeRect(W - 160, 9, 70, 26), \
+    ARActionButton *addBtn = actionBtn(root, L(@"入队", @"Queue"), NSMakeRect(W - 162, 10, 70, 26), \
                                        self, @selector(quickNoteQueueAndContinue:), ARBtnTint, @"plus"); \
     (void)addBtn; \
     self.quickNotePanel = panel; \
@@ -630,11 +696,12 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
         dispatch_async(dispatch_get_main_queue(), ^{ \
             if (self.quickNoteImage != scanImg || !self.quickNoteSecretBadge) return; \
             self.quickNoteSecretRects = hits; \
-            self.quickNoteSecretBadge.stringValue = [NSString stringWithFormat: \
-                L(@"⚠ 发现 %lu 处疑似密钥", @"⚠ %lu possible secret(s)"), \
-                (unsigned long)hits.count]; \
+            self.quickNoteSecretBadge.stringValue = arUseEnglish() \
+                ? [NSString stringWithFormat:@"⚠ %@", arPlural((NSInteger)hits.count, @"possible secret", @"possible secrets")] \
+                : [NSString stringWithFormat:@"⚠ 发现 %lu 处疑似密钥", (unsigned long)hits.count]; \
             self.quickNoteSecretBadge.hidden = NO; \
             self.quickNoteRedactBtn.hidden = NO; \
+            [self updateQuickNoteSecretLayoutAnimated:YES]; \
         }); \
     }); \
 } \
@@ -664,22 +731,22 @@ static CGEventRef arLiveAnnotateTapCallback(CGEventTapProxy proxy, CGEventType t
     self.quickNoteThumbView.image = masked; \
     self.quickNoteSecretRects = nil; \
     self.quickNoteRedactBtn.hidden = YES; \
-    self.quickNoteSecretBadge.textColor = NSColor.systemGreenColor; \
-    self.quickNoteSecretBadge.stringValue = [NSString stringWithFormat: \
-        L(@"✓ 已一键打码 %lu 处敏感内容", @"✓ Redacted %lu secret(s)"), (unsigned long)count]; \
+    self.quickNoteSecretBadge.textColor = arDynamicColor([NSColor colorWithRed:0.082 green:0.502 blue:0.239 alpha:1.0], \
+                                                         [NSColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0]); \
+    self.quickNoteSecretBadge.stringValue = arUseEnglish() \
+        ? [NSString stringWithFormat:@"✓ Redacted %@", arPlural((NSInteger)count, @"secret", @"secrets")] \
+        : [NSString stringWithFormat:@"✓ 已一键打码 %lu 处敏感内容", (unsigned long)count]; \
     self.quickNoteSecretBadge.hidden = NO; \
+    [self updateQuickNoteSecretLayoutAnimated:NO]; \
     arHaptic(NSHapticFeedbackPatternGeneric); \
 } \
 - (void)flashQuickNoteEmptyFeedback { \
     NSBeep(); \
     if (self.quickNoteFieldBox) { \
-        self.quickNoteFieldBox.borderColor = NSColor.systemRedColor; \
-        [self.quickNoteFieldBox setNeedsDisplay:YES]; \
+        self.quickNoteFieldBox.errorState = YES; \
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ \
-            if (self.quickNoteFieldBox) { \
-                self.quickNoteFieldBox.borderColor = [arAccentBlue() colorWithAlphaComponent:0.48]; \
-                [self.quickNoteFieldBox setNeedsDisplay:YES]; \
-            } \
+            if (self.quickNoteFieldBox) \
+                self.quickNoteFieldBox.errorState = NO; \
         }); \
     } \
     self.quickNoteField.stringValue = @""; \

@@ -56,12 +56,17 @@
 }
 - (void)toggleBatchCheck:(NSButton *)sender {
     if (sender==self.batchAll)
-        for (NSButton *box in self.batchChecks) box.state=sender.state==NSControlStateValueOff ? NSControlStateValueOff : NSControlStateValueOn;
+        for (NSButton *box in self.batchChecks) {
+            box.state=sender.state==NSControlStateValueOff ? NSControlStateValueOff : NSControlStateValueOn;
+            [box setNeedsDisplay:YES];
+        }
     NSInteger n=0;
     for (NSButton *box in self.batchChecks) if (box.state==NSControlStateValueOn) n++;
     self.batchAll.state=n==0 ? NSControlStateValueOff : (n==self.batchChecks.count ? NSControlStateValueOn : NSControlStateValueMixed);
+    [self.batchAll setNeedsDisplay:YES];
     self.batchApprove.enabled=n>0;
-    self.batchApprove.title=[NSString stringWithFormat:L(@"通过所选（%ld）",@"Approve selected (%ld)"),(long)n];
+    self.batchApprove.title=[NSString stringWithFormat:L(@"通过所选（%ld）",@"Approve Selected (%ld)"),(long)n];
+    [self.batchApprove setNeedsDisplay:YES];
 }
 - (void)inspectBatchRow:(NSButton *)sender {
     [NSApp stopModalWithCode:2000+sender.tag];
@@ -70,30 +75,69 @@
     NSArray *rows=list[@"items"];
     NSString *rid=list[@"id"];
     if (!rows.count || self.batchChecks) return;
-    NSAlert *dialog=[NSAlert new];
-    dialog.messageText=[NSString stringWithFormat:L(@"验收 %lu 条批注",@"Review %lu comments"),(unsigned long)rows.count];
-    dialog.informativeText=[NSString stringWithFormat:@"%@\n%@",list[@"name"] ?: @"",L(@"需要手动核对的条目默认不勾选。点「查看」可连续逐条核对与通过，或勾选后批量通过。",@"Items that need a manual check start unchecked. Click Inspect to step through them sequentially, or select to bulk-approve.")];
-    [dialog addButtonWithTitle:L(@"取消",@"Cancel")];
-    self.batchApprove=[dialog addButtonWithTitle:L(@"通过所选",@"Approve selected")];
-    CGFloat width=490, height=MIN(330,rows.count*56);
-    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height+34)];
-    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
-    scroll.hasVerticalScroller=YES;
-    scroll.drawsBackground=NO;
-    NSView *doc=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width-18,rows.count*56)];
-    scroll.documentView=doc;
-    [body addSubview:scroll];
-    self.batchAll=[NSButton checkboxWithTitle:L(@"全选",@"Select all") target:self action:@selector(toggleBatchCheck:)];
-    self.batchAll.frame=NSMakeRect(0,height+5,160,24);
-    self.batchAll.allowsMixedState=YES;
-    [body addSubview:self.batchAll];
+    CGFloat W = 588.0;
+    CGFloat rowH = 62.0, rowGap = 8.0;
+    CGFloat listH = MIN(342.0, MAX(rowH + 8.0, rows.count * (rowH + rowGap)));
+    CGFloat H = 114.0 + listH + 62.0;
+    NSPanel *panel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, W, H)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.movableByWindowBackground = YES;
+    panel.level = MAX(NSFloatingWindowLevel, NSApp.keyWindow.level + 1);
+    panel.hasShadow = YES;
+
+    ARSheet *root = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    panel.contentView = root;
+
+    iconBadge(root, @"checklist.checked", arAccentBlue(), NSMakeRect(20, 20, 32, 32));
+    NSString *titleTxt = [NSString stringWithFormat:L(@"验收 %lu 条批注", @"Review %lu comments"),
+                                                    (unsigned long)rows.count];
+    NSTextField *hdr = caption(root, titleTxt, NSMakeRect(62, 18, W - 180, 22), 16.0, YES);
+    hdr.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightBold];
+    NSString *docName = [list[@"name"] length] ? list[@"name"] : L(@"待验收批注", @"Pending review");
+    CGFloat nameW = MIN(160.0, arMeasurePillWidth(docName, 64.0));
+    pillBadge(root, docName, NSMakeRect(W - 20 - nameW, 20, nameW, 22),
+              NSColor.secondaryLabelColor, arSubtleSurface());
+    caption(root,
+            L(@"点「查看」可逐条对比并连续通过，或勾选后一键批量通过。",
+              @"Click Inspect to step through items sequentially, or select to bulk-approve."),
+            NSMakeRect(62, 42, W - 82, 17), 12.0, NO);
+    hairline(root, 0, 68, W);
+
+    // Select-all bar
+    ARCheckboxButton *allBox = [[ARCheckboxButton alloc] initWithFrame:NSMakeRect(22, 78, 120, 24)];
+    allBox.title = L(@"全选", @"Select All");
+    allBox.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    allBox.allowsMixedState = YES;
+    allBox.target = self;
+    allBox.action = @selector(toggleBatchCheck:);
+    [root addSubview:allBox];
+    self.batchAll = allBox;
+
+    NSTextField *checkNote = caption(
+        root, L(@"需手动核对的条目默认不勾选", @"Manual-check items start unchecked"),
+        NSMakeRect(148, 81, W - 168, 17), 11.5, NO);
+    checkNote.alignment = NSTextAlignmentRight;
+    checkNote.textColor = NSColor.tertiaryLabelColor;
+
+    NSScrollView *scroll = scroller(root, NSMakeRect(20, 108, W - 40, listH));
+    NSView *doc = scroll.documentView;
+    CGFloat rowW = W - 40.0;
+
     NSString *key=[NSString stringWithFormat:@"%@/%@/%@",rid,list[@"version"],list[@"completed_at"]];
     if (![self.batchSelectionKey isEqual:key]) self.batchUnchecked=nil;
     self.batchSelectionKey=key;
+
+    NSColor *aaAmber = arDynamicColor([NSColor colorWithRed:0.745 green:0.345 blue:0.025 alpha:1.0],
+                                      [NSColor colorWithRed:0.992 green:0.765 blue:0.220 alpha:1.0]);
     NSMutableArray *boxes=[NSMutableArray array];
-    for (NSInteger i=0;i<rows.count;i++) {
+    for (NSInteger i=0;i<(NSInteger)rows.count;i++) {
         NSDictionary *row=rows[i];
-        CGFloat y=(rows.count-1-i)*56;
+        CGFloat y = i * (rowH + rowGap);
         NSString *note=row[@"note"] ?: @"";
         NSDictionary *proof=row[@"auto_report"];
         BOOL check=[row[@"needs_review"] boolValue];
@@ -107,30 +151,74 @@
         } else if (check) label=L(@"需手动核对",@"Check manually");
         else if ([row[@"page"] integerValue]>0) label=[NSString stringWithFormat:L(@"第 %@ 页",@"Page %@"),row[@"page"]];
         else label=L(@"屏幕选区",@"Screen selection");
+
+        ARCardView *card = cardBox(doc, NSMakeRect(0, y, rowW, rowH));
+        card.cornerRadius = 10.0;
+
         NSString *title=[NSString stringWithFormat:@"%ld. %@",(long)i+1,[note stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
-        NSButton *box=[NSButton checkboxWithTitle:title target:self action:@selector(toggleBatchCheck:)];
-        box.frame=NSMakeRect(0,y+26,381,24);
-        box.cell.lineBreakMode=NSLineBreakByTruncatingTail;
-        box.toolTip=note;
-        box.accessibilityLabel=[NSString stringWithFormat:@"%@ · %@",title,label];
-        BOOL off=self.batchUnchecked ? [self.batchUnchecked containsObject:row[@"comment_id"]] : check;
-        box.state=off ? NSControlStateValueOff : NSControlStateValueOn;
-        NSTextField *hint=caption(doc,label,NSMakeRect(21,y+6,358,18),11.5,NO);
-        hint.textColor=check ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
-        [doc addSubview:box];
+        ARCheckboxButton *box = [[ARCheckboxButton alloc] initWithFrame:NSMakeRect(12, 9, rowW - 114, 22)];
+        box.title = title;
+        box.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        box.target = self;
+        box.action = @selector(toggleBatchCheck:);
+        box.toolTip = note;
+        box.accessibilityLabel = [NSString stringWithFormat:@"%@ · %@", title, label];
+        BOOL off = self.batchUnchecked ? [self.batchUnchecked containsObject:row[@"comment_id"]] : check;
+        box.state = off ? NSControlStateValueOff : NSControlStateValueOn;
+        [card addSubview:box];
         [boxes addObject:box];
-        NSButton *view=[NSButton buttonWithTitle:L(@"查看",@"Inspect") target:self action:@selector(inspectBatchRow:)];
-        view.tag=i;
-        view.frame=NSMakeRect(384,y+12,86,32);
-        [doc addSubview:view];
-        hairline(doc,0,y,470);
+
+        if (check) {
+            CGFloat pw = MIN(rowW - 140, arMeasurePillWidth(label, 84.0));
+            pillBadge(card, label, NSMakeRect(36, 35, pw, 19), aaAmber,
+                      [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]);
+        } else {
+            NSTextField *hint = caption(card, label, NSMakeRect(37, 36, rowW - 142, 16), 11.5, NO);
+            hint.textColor = NSColor.secondaryLabelColor;
+        }
+
+        ARActionButton *view = actionBtn(card, L(@"查看", @"Inspect"),
+                                         NSMakeRect(rowW - 92, 17, 80, 28), self,
+                                         @selector(inspectBatchRow:), ARBtnSubtle, @"chevron.right");
+        view.symbolTrailing = YES;
+        view.symbolPointSize = 9.5;
+        view.cornerRadius = 7.5;
+        view.tag = i;
     }
-    self.batchChecks=boxes;
+    doc.frame = NSMakeRect(0, 0, rowW, MAX(listH, rows.count * (rowH + rowGap)));
+
+    ARDynamicBox *foot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, H - 60, W, 60)];
+    foot.flippedCoords = YES;
+    foot.bgColor = arCardBg();
+    [root addSubview:foot];
+    hairline(foot, 0, 0, W);
+
+    ARActionButton *cancelBtn = actionBtn(foot, L(@"取消", @"Cancel"),
+                                          NSMakeRect(20, 15, 76, 30), self, @selector(finishEvidence:),
+                                          ARBtnSecondary, nil);
+    cancelBtn.tag = NSAlertFirstButtonReturn;
+    cancelBtn.cornerRadius = 8.0;
+    cancelBtn.keyEquivalent = @"\e";
+
+    CGFloat appW = arUseEnglish() ? 208.0 : 168.0;
+    ARActionButton *approveBtn = actionBtn(foot, L(@"通过所选", @"Approve Selected"),
+                                           NSMakeRect(W - 20 - appW, 15, appW, 30), self, @selector(finishEvidence:),
+                                           ARBtnPrimary, @"checkmark.circle.fill");
+    approveBtn.tag = NSAlertSecondButtonReturn;
+    approveBtn.cornerRadius = 8.5;
+    approveBtn.keyEquivalent = @"\r";
+    approveBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    approveBtn.keycapHint = @"⌘↩";
+    self.batchApprove = approveBtn;
+    self.batchChecks = boxes;
     [self toggleBatchCheck:nil];
-    dialog.accessoryView=body;
-    [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0,doc.frame.size.height-height))];
+
     [NSApp activateIgnoringOtherApps:YES];
-    NSInteger code=[dialog runModal];
+    [self centerPanelOnActiveScreen:panel];
+    [panel makeKeyAndOrderFront:nil];
+    NSInteger code = [NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
+
     NSMutableSet *unchecked=[NSMutableSet set];
     for (NSUInteger i=0;i<boxes.count;i++)
         if ([boxes[i] state]!=NSControlStateValueOn) [unchecked addObject:rows[i][@"comment_id"]];
@@ -209,7 +297,7 @@
         NSString *rid = item[@"id"] ?: @"";
         BOOL inBatch = self.verifyBatchItems.count > 1 && [self.verifyBatchReviewId isEqualToString:rid];
         NSInteger prevIdx = self.verifyBatchIndex;
-        NSAlert *a=[NSAlert new];
+        NSAlert *a=arMakeAlert();
         BOOL video=[item[@"recording"] boolValue], file=[item[@"deliverable_kind"] isEqual:@"file"];
         BOOL canPlay=video && [item[@"video_path"] length];
         NSString *baseTitle = video ? L(@"核对录屏中的操作",@"Check the recorded interaction") :
@@ -222,7 +310,7 @@
              L(@"没有可用的屏幕选区，请在历史中核对原批注。",@"No capture region is available. Check the original note in History."));
         a.informativeText=[NSString stringWithFormat:@"%@\n\n%@",item[@"note"] ?: @"",tip];
         [a addButtonWithTitle:L(@"稍后",@"Later")];
-        [a addButtonWithTitle:canPlay ? L(@"播放录屏",@"Play recording") : (file ? L(@"打开文件",@"Open file") : L(@"查看记录",@"History"))];
+        [a addButtonWithTitle:canPlay ? L(@"播放录屏",@"Play Recording") : (file ? L(@"打开文件",@"Open File") : L(@"查看记录",@"History"))];
         [a addButtonWithTitle:inBatch ? L(@"通过并下一条",@"Approve & Next") : L(@"已核对，通过",@"Approve")];
         NSModalResponse result=[a runModal];
         if (result==NSAlertSecondButtonReturn) {
@@ -333,10 +421,10 @@
         }
         if ([self.pendingVerifyInfo[@"count"] integerValue]<=1 && [anchor[@"comment_id"] isEqual:self.pendingVerifyInfo[@"comment_id"]])
             self.verifyUnavailable = YES;
-        NSAlert *pause=[NSAlert new];
+        NSAlert *pause=arMakeAlert();
         pause.messageText=L(@"请重新定位原来的选区", @"Locate the original area again");
         pause.informativeText=L(@"无法确认原窗口、位置或显示比例。请检查页面和遮挡，框选后会先预览。", @"The window, position or scale could not be confirmed. Check the page and select again for a preview.");
-        [pause addButtonWithTitle:L(@"重新框选", @"Select area")];
+        [pause addButtonWithTitle:L(@"重新框选", @"Select Area")];
         [pause addButtonWithTitle:L(@"取消", @"Cancel")];
         if ([pause runModal]!=NSAlertFirstButtonReturn) { [self finishVerification:nil]; return; }
         [app activateWithOptions:0];
@@ -388,7 +476,7 @@
             data=image ? pngFor(image) : nil;
         }
         if (!image || !data.length) { [self finishVerification:L(@"无法生成预览", @"Could not create a preview")]; return; }
-        NSAlert *a=[NSAlert new];
+        NSAlert *a=arMakeAlert();
         a.messageText=L(@"确认验收画面", @"Check the comparison image");
         a.informativeText=masks.count ? L(@"遮挡沿用原来的相对位置。请确认敏感内容全部被覆盖后再保存。", @"Masks use the original relative positions. Check that private content is covered before saving.") :
             L(@"请确认这是原来的选区。确认后只在本机比较。", @"Check the original area. Comparison runs locally.");
@@ -397,7 +485,7 @@
         view.imageScaling=NSImageScaleProportionallyUpOrDown;
         a.accessoryView=view;
         [a addButtonWithTitle:L(@"取消", @"Cancel")];
-        [a addButtonWithTitle:L(@"保存并比较", @"Save and compare")];
+        [a addButtonWithTitle:L(@"保存并比较", @"Save and Compare")];
         if ([a runModal]!=NSAlertSecondButtonReturn) { [self finishVerification:nil]; return; }
     }
     NSDictionary *payload=@{@"client":@"verify_capture",@"id":anchor[@"id"],@"comment_id":anchor[@"comment_id"],
@@ -423,38 +511,97 @@
     NSDictionary *report=self.verifyReport;
     NSImage *image=self.verifyCompareView.afterImage;
     if (self.verifying || !image || ![report[@"report_id"] length]) return;
-    NSAlert *editor=[NSAlert new];
-    editor.messageText=L(@"忽略动态区域", @"Ignore dynamic areas");
-    editor.informativeText=L(@"拖动或点两个角，排除计时器等变化。这里只影响比较，不会遮住截图内容。", @"Drag or click two corners to exclude areas such as timers. This changes the comparison only. The screenshot stays visible.");
-    NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,540,344)];
-    NSImageView *view=[[NSImageView alloc] initWithFrame:NSMakeRect(0,40,540,304)];
+    CGFloat W = 592.0, H = 486.0;
+    NSPanel *panel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, W, H)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.movableByWindowBackground = YES;
+    panel.level = MAX(NSFloatingWindowLevel, NSApp.keyWindow.level + 1);
+    panel.hasShadow = YES;
+
+    ARSheet *root = [[ARSheet alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    panel.contentView = root;
+
+    iconBadge(root, @"rectangle.dashed", arAccentBlue(), NSMakeRect(20, 20, 32, 32));
+    NSTextField *hdr = caption(root, L(@"忽略动态区域", @"Ignore dynamic areas"),
+                               NSMakeRect(62, 18, W - 82, 22), 16.0, YES);
+    hdr.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightBold];
+    caption(root,
+            L(@"拖动或点两个角排除计时器等变化，只影响差异计算，不会遮挡原图。",
+              @"Drag or click two corners to exclude dynamic areas like timers. The image stays visible."),
+            NSMakeRect(62, 42, W - 82, 17), 12.0, NO);
+    hairline(root, 0, 68, W);
+
+    ARDynamicBox *stage = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 80, W - 40, 304)];
+    stage.cornerRadius = 10.0;
+    stage.bgColor = arStageBg();
+    stage.borderColor = arCardBorder();
+    stage.borderWidth = 1.0;
+    stage.wantsLayer = YES;
+    stage.layer.cornerRadius = 10.0;
+    stage.layer.masksToBounds = YES;
+    [root addSubview:stage];
+
+    NSImageView *view=[[NSImageView alloc] initWithFrame:NSInsetRect(stage.bounds, 8, 8)];
     view.image=image;
     view.imageScaling=NSImageScaleProportionallyUpOrDown;
-    [container addSubview:view];
+    [stage addSubview:view];
     ARRegions *overlay=[[ARRegions alloc] initWithFrame:view.frame];
     overlay.diffMode=YES;
     overlay.mediaSize=image.size;
     [overlay.regions addObjectsFromArray:report[@"ignore_regions"] ?: @[]];
-    [container addSubview:overlay];
-    NSTextField *hint=[NSTextField labelWithString:@""];
-    hint.frame=NSMakeRect(0,8,408,20);
-    hint.textColor=NSColor.secondaryLabelColor;
-    [container addSubview:hint];
-    ARActionButton *undo=actionBtn(container,L(@"撤销", @"Undo"),NSMakeRect(444,6,94,28),overlay,@selector(undoRegion:),ARBtnSecondary,@"arrow.uturn.backward");
-    editor.accessoryView=container;
-    NSButton *apply=[editor addButtonWithTitle:L(@"重新比较", @"Compare again")];
-    [editor addButtonWithTitle:L(@"取消", @"Cancel")];
+    [stage addSubview:overlay];
+
+    NSTextField *hint = caption(root, @"", NSMakeRect(22, 396, W - 144, 18), 12.0, NO);
+    hint.textColor = NSColor.secondaryLabelColor;
+    ARActionButton *undo = actionBtn(root, L(@"撤销", @"Undo"), NSMakeRect(W - 114, 391, 94, 28),
+                                     overlay, @selector(undoRegion:), ARBtnSecondary, @"arrow.uturn.backward");
+    undo.cornerRadius = 7.5;
+
+    ARDynamicBox *foot = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, H - 58, W, 58)];
+    foot.flippedCoords = YES;
+    foot.bgColor = arCardBg();
+    [root addSubview:foot];
+    hairline(foot, 0, 0, W);
+
+    ARActionButton *cancelBtn = actionBtn(foot, L(@"取消", @"Cancel"),
+                                          NSMakeRect(20, 14, 76, 30), self, @selector(finishEvidence:),
+                                          ARBtnSecondary, nil);
+    cancelBtn.tag = NSAlertSecondButtonReturn;
+    cancelBtn.cornerRadius = 8.0;
+    cancelBtn.keyEquivalent = @"\e";
+
+    CGFloat cmpW = arUseEnglish() ? 168.0 : 134.0;
+    ARActionButton *apply = actionBtn(foot, L(@"重新比较", @"Compare Again"),
+                                      NSMakeRect(W - 20 - cmpW, 14, cmpW, 30), self, @selector(finishEvidence:),
+                                      ARBtnPrimary, @"checkmark.circle.fill");
+    apply.tag = NSAlertFirstButtonReturn;
+    apply.cornerRadius = 8.5;
+    apply.keyEquivalent = @"\r";
+    apply.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    apply.keycapHint = @"⌘↩";
+
     __weak ARRegions *weakOverlay=overlay;
     overlay.onChange=^{
         ARRegions *o=weakOverlay;
-        hint.stringValue=o.selecting ? L(@"请选择另一个角", @"Select the other corner") :
+        hint.stringValue=o.selecting ? L(@"请选择另一个角（Esc 取消当前框）", @"Select the other corner (Esc cancels)") :
             [NSString stringWithFormat:L(@"已忽略 %ld 处 · 方向键移动，空格选角", @"%ld excluded · Arrows to move, Space to set a corner"),(long)o.regions.count];
         undo.enabled=o.selecting || o.regions.count;
         apply.enabled=!o.selecting;
+        [undo setNeedsDisplay:YES];
+        [apply setNeedsDisplay:YES];
     };
     [overlay invalidateRegions];
-    editor.window.initialFirstResponder=overlay;
-    NSModalResponse answer=[editor runModal];
+    panel.initialFirstResponder=overlay;
+    [self centerPanelOnActiveScreen:panel];
+    [panel makeKeyAndOrderFront:nil];
+    [panel makeFirstResponder:overlay];
+    NSModalResponse answer=[NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
     overlay.onChange=nil;
     if (answer!=NSAlertFirstButtonReturn || overlay.selecting ||
         [overlay.regions isEqual:report[@"ignore_regions"]]) return;
@@ -478,17 +625,86 @@
 }
 
 - (void)zoomDocumentProof:(NSButton *)sender {
+    CGFloat latest = 1.0;
+    self.verifyPageSyncing = YES;
     for (NSScrollView *page in self.verifyPages) {
         CGFloat m = sender.tag == 0 ? 1 : MIN(6, MAX(1, page.magnification * (sender.tag > 0 ? 1.5 : 1/1.5)));
         NSRect visible = page.documentVisibleRect;
         [page setMagnification:m centeredAtPoint:NSMakePoint(NSMidX(visible), NSMidY(visible))];
+        latest = m;
     }
+    self.verifyPageSyncing = NO;
+    if (self.verifyZoomResetBtn) {
+        self.verifyZoomResetBtn.title = [NSString stringWithFormat:@"%ld%%", (long)llround(latest * 100.0)];
+        [self.verifyZoomResetBtn setNeedsDisplay:YES];
+    }
+}
+
+- (void)showProofPageMenu:(ARActionButton *)sender {
+    NSDictionary *rep = self.verifyReport;
+    NSInteger side = sender.tag; // 0 = before, 1 = after
+    NSInteger total = [rep[side ? @"page_count" : @"before_count"] integerValue];
+    NSInteger current = [rep[side ? @"after_page" : @"page"] integerValue];
+    if (total <= 1) return;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    NSString *prefix = side ? L(@"修改后", @"After") : L(@"修改前", @"Before");
+    for (NSInteger n = 1; n <= total; n++) {
+        BOOL candidate = side && [rep[@"requires_page_check"] boolValue] &&
+                         [rep[@"candidate_pages"] containsObject:@(n)];
+        NSString *itemTitle = [NSString stringWithFormat:L(@"%@ · 第 %ld 页", @"%@ · Page %ld"), prefix, (long)n];
+        if (candidate) itemTitle = [itemTitle stringByAppendingString:L(@"（候选）", @" (suggested)")];
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:itemTitle action:@selector(selectProofPageMenuItem:) keyEquivalent:@""];
+        mi.target = self;
+        mi.tag = side * 10000 + n;
+        mi.state = (n == current) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:mi];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:sender];
+}
+
+- (void)selectProofPageMenuItem:(NSMenuItem *)sender {
+    NSDictionary *rep = self.verifyReport;
+    NSInteger side = sender.tag / 10000;
+    NSInteger selected = sender.tag % 10000;
+    NSInteger current = [rep[side ? @"after_page" : @"page"] integerValue];
+    if (selected == current || self.verifying) return;
+    NSInteger page = side ? selected : [rep[@"after_page"] integerValue];
+    NSInteger before = side ? [rep[@"page"] integerValue] : selected;
+    self.verifying = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *reply = [self bridge:@{@"client":@"verify_page",@"id":rep[@"id"],@"comment_id":rep[@"comment_id"],@"report_id":rep[@"report_id"],@"page":@(page),@"before":@(before)}];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.verifying = NO;
+            [self refreshActiveReview:nil];
+            if (self.verifyReport != rep || !self.verifyPanel.isVisible) return;
+            if (![reply[@"ok"] boolValue]) { alert(L(@"无法切换页面", @"Cannot change page"), reply[@"error"] ?: @""); return; }
+            NSString *draft = self.verifyRejectField.stringValue;
+            [self showVerifyModalForReport:reply];
+            self.verifyRejectField.stringValue = draft;
+        });
+    });
 }
 
 - (void)openProofAnnotation:(id)sender {
     NSString *path=self.verifyReport[@"annotation_path"];
     if (path.length && [path.pathExtension.lowercaseString isEqual:@"png"])
         [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]];
+}
+
+- (void)toggleVerifySideBySide:(ARActionButton *)sender {
+    if (!self.verifyCompareView) return;
+    self.verifyCompareView.sideBySide = !self.verifyCompareView.sideBySide;
+    if (self.verifyCompareView.sideBySide && self.verifyCompareView.showDiff) {
+        self.verifyCompareView.showDiff = NO;
+        self.verifyDiffBtn.activeState = NO;
+        [self.verifyDiffBtn setNeedsDisplay:YES];
+    }
+    sender.activeState = self.verifyCompareView.sideBySide;
+    sender.title = self.verifyCompareView.sideBySide ? L(@"滑块", @"Slider") : L(@"并排", @"2-Up");
+    [sender setNeedsDisplay:YES];
+    [self.verifyCompareView setNeedsDisplay:YES];
+    [self.verifyCompareView.window invalidateCursorRectsForView:self.verifyCompareView];
+    arHaptic(NSHapticFeedbackPatternAlignment);
 }
 
 - (void)toggleVerifyDiff:(ARActionButton *)sender {
@@ -502,6 +718,11 @@
     if (!self.verifyCompareView)
         return;
     self.verifyCompareView.showDiff = !self.verifyCompareView.showDiff;
+    if (self.verifyCompareView.showDiff && self.verifyCompareView.sideBySide) {
+        self.verifyCompareView.sideBySide = NO;
+        self.verifyLayoutBtn.activeState = NO;
+        [self.verifyLayoutBtn setNeedsDisplay:YES];
+    }
     sender.activeState = self.verifyCompareView.showDiff;
     [sender setNeedsDisplay:YES];
     [self.verifyCompareView setNeedsDisplay:YES];
@@ -726,6 +947,13 @@
         if (delta < 0) [weakSelf verifyPrevItem:nil];
         else if (delta > 0) [weakSelf verifyNextItem:nil];
     };
+    ((VerifyPanel *)self.verifyPanel).onAccept = ^BOOL {
+        Desk *s = weakSelf;
+        if (!s || s.verifying || !s.verifyAcceptBtn.enabled) return NO;
+        if (s.verifyRejectField.stringValue.length) return NO;
+        [s acceptVerifyNow:nil];
+        return YES;
+    };
     BOOL wasVisible = self.verifyPanel.isVisible;
     NSSize prevSz = wasVisible ? self.verifyPanel.contentView.bounds.size : NSZeroSize;
     [self.verifyPanel setContentSize:NSMakeSize(W,H)];
@@ -767,23 +995,38 @@
     [bg addSubview:sLbl];
 
     ARActionButton *diffBtn =
-        actionBtn(bg, L(@"Diff 热图", @"Diff Map"), NSMakeRect(W - 118, H - 63, 98, 28), self,
+        actionBtn(bg, L(@"Diff 热图", @"Diff Map"), NSMakeRect(W - 114, H - 63, 94, 28), self,
                   @selector(toggleVerifyDiff:), ARBtnSecondary, @"square.on.square.dashed");
     diffBtn.cornerRadius = 8;
     self.verifyDiffBtn = diffBtn;
 
+    CGFloat leftActionX = W - 114;
+    if (!pages) {
+        CGFloat sbsW = arUseEnglish() ? 80.0 : 76.0;
+        leftActionX -= (sbsW + 8);
+        ARActionButton *sbsBtn =
+            actionBtn(bg, L(@"并排", @"2-Up"), NSMakeRect(leftActionX, H - 63, sbsW, 28), self,
+                      @selector(toggleVerifySideBySide:), ARBtnSecondary, @"rectangle.split.2x1");
+        sbsBtn.cornerRadius = 8;
+        sbsBtn.toolTip = L(@"切换滑块对比 / 左右并排视图", @"Toggle slider vs 2-up side-by-side view");
+        self.verifyLayoutBtn = sbsBtn;
+    } else {
+        self.verifyLayoutBtn = nil;
+    }
+
     NSUInteger ignored=[rep[@"ignore_regions"] count];
     NSString *ignoreTitle=ignored ? [NSString stringWithFormat:L(@"已忽略 %lu 处", @"Ignoring %lu"),(unsigned long)ignored] :
-        L(@"忽略动态区域", @"Ignore areas");
-    ARActionButton *ignore=actionBtn(bg,ignoreTitle,NSMakeRect(W-262,H-63,136,28),self,
+        L(@"忽略区域", @"Ignore");
+    CGFloat ignW = arUseEnglish() ? 104.0 : 108.0;
+    ARActionButton *ignore=actionBtn(bg,ignoreTitle,NSMakeRect(leftActionX - ignW - 8, H - 63, ignW, 28),self,
         @selector(ignoreVerificationRegions:),ARBtnSecondary,@"rectangle.dashed");
     ignore.hidden=pages;
     if (pages && [rep[@"annotation_path"] length])
-        actionBtn(bg,L(@"原批注截图",@"Original crop"),NSMakeRect(W-262,H-63,136,28),self,
+        actionBtn(bg,L(@"原批注截图",@"Original Crop"),NSMakeRect(W-258,H-63,136,28),self,
                   @selector(openProofAnnotation:),ARBtnSecondary,@"photo");
     ignore.enabled=[rep[@"report_id"] length]>0;
     ignore.toolTip=L(@"只影响差异计算，截图内容仍可见", @"Only affects the comparison. The screenshot remains visible.");
-    sLbl.frame=NSMakeRect(58,H-72,W-325,16);
+    sLbl.frame=NSMakeRect(58,H-72,MAX(120, (pages ? W - 325 : leftActionX - ignW - 76)),16);
     NSString *original=rep[@"note"] ?: @"";
     ARDynamicBox *quoteBar = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, H - 110, W - 40, 30)];
     quoteBar.cornerRadius = 8.0;
@@ -794,11 +1037,11 @@
     CGFloat qbW = W - 40;
     CGFloat navReserve = 0;
     if (inBatch) {
-        CGFloat listW = arUseEnglish() ? 50.0 : 52.0;
+        CGFloat listW = arUseEnglish() ? 54.0 : 54.0;
         CGFloat listX = qbW - listW - 5;
         ARActionButton *listBtn =
             actionBtn(quoteBar, L(@"列表", @"List"), NSMakeRect(listX, 4, listW, 22), self,
-                      @selector(verifyBackToList:), ARBtnGhost, @"list.bullet");
+                      @selector(verifyBackToList:), ARBtnSubtle, @"list.bullet");
         listBtn.cornerRadius = 6;
         listBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
         listBtn.symbolPointSize = 10.0;
@@ -811,7 +1054,7 @@
         CGFloat nextX = listX - 5 - 24 - 2;
         ARActionButton *nextBtn =
             actionBtn(quoteBar, @"", NSMakeRect(nextX, 4, 24, 22), self, @selector(verifyNextItem:),
-                      ARBtnGhost, @"chevron.right");
+                      ARBtnSubtle, @"chevron.right");
         nextBtn.cornerRadius = 6;
         nextBtn.symbolPointSize = 10.0;
         nextBtn.enabled = (batchIdx + 1 < (NSInteger)batchCount);
@@ -831,7 +1074,7 @@
         CGFloat prevX = idxX - 24 - 1;
         ARActionButton *prevBtn =
             actionBtn(quoteBar, @"", NSMakeRect(prevX, 4, 24, 22), self, @selector(verifyPrevItem:),
-                      ARBtnGhost, @"chevron.left");
+                      ARBtnSubtle, @"chevron.left");
         prevBtn.cornerRadius = 6;
         prevBtn.symbolPointSize = 10.0;
         prevBtn.enabled = (batchIdx > 0);
@@ -882,51 +1125,112 @@
             alert(@"AgentReview",L(@"页面已失效，请重新打开历史。",@"Page unavailable. Reopen history."));
             return;
         }
-        NSMutableArray *views=[NSMutableArray array];
+        NSMutableArray<NSScrollView *> *views=[NSMutableArray array];
         CGFloat width=floor((W-52)/2);
+        CGFloat hdrH = 36.0;
+        NSColor *aaAmber = arDynamicColor([NSColor colorWithRed:0.745 green:0.345 blue:0.025 alpha:1.0],
+                                          [NSColor colorWithRed:0.992 green:0.765 blue:0.220 alpha:1.0]);
         for (int i=0;i<2;i++) {
             CGFloat x=i*(width+12);
-            NSTextField *title=[NSTextField labelWithString:i ? L(@"修改后",@"After") : L(@"修改前",@"Before")];
-            title.frame=NSMakeRect(x,stageH-24,width,20);
-            title.alignment=NSTextAlignmentCenter;
-            title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-            NSInteger total=[rep[i ? @"page_count" : @"before_count"] integerValue];
-            if (total>1) {
-                NSPopUpButton *pick=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(x+width/2-90,stageH-27,180,26) pullsDown:NO];
-                for (NSInteger n=1;n<=total;n++) {
-                    BOOL candidate=i && [rep[@"requires_page_check"] boolValue] && [rep[@"candidate_pages"] containsObject:@(n)];
-                    NSString *pageTitle=[NSString stringWithFormat:L(@"%@ · 第 %ld 页",@"%@ · Page %ld"),title.stringValue,(long)n];
-                    [pick addItemWithTitle:candidate ? [pageTitle stringByAppendingString:L(@"（候选）",@" (suggested)")] : pageTitle];
-                }
-                [pick selectItemAtIndex:[rep[i ? @"after_page" : @"page"] integerValue]-1];
-                pick.tag=i;
-                pick.target=self; pick.action=@selector(selectProofPage:);
-                [stageFrame addSubview:pick];
-            } else [stageFrame addSubview:title];
-            NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(x,0,width,stageH-28)];
-            scroll.drawsBackground=NO;
-            NSImageView *image=[[NSImageView alloc] initWithFrame:scroll.bounds];
-            image.image=i ? cmp.afterImage : cmp.beforeImage;
-            image.imageScaling=NSImageScaleProportionallyUpOrDown;
-            image.accessibilityLabel=title.stringValue;
-            scroll.documentView=image;
-            scroll.allowsMagnification=YES;
-            scroll.minMagnification=1;
-            scroll.maxMagnification=6;
+            ARDynamicBox *pageCard = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(x, 0, width, stageH)];
+            pageCard.cornerRadius = 10.0;
+            pageCard.bgColor = arStageBg();
+            pageCard.borderColor = arCardBorder();
+            pageCard.borderWidth = 1.0;
+            pageCard.wantsLayer = YES;
+            pageCard.layer.cornerRadius = 10.0;
+            pageCard.layer.masksToBounds = YES;
+            [stageFrame addSubview:pageCard];
+
+            ARDynamicBox *hdrBar = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(0, stageH - hdrH, width, hdrH)];
+            hdrBar.bgColor = arCardBg();
+            [pageCard addSubview:hdrBar];
+            hairline(hdrBar, 0, 0, width);
+
+            NSString *sideTitle = i ? L(@"修改后", @"After") : L(@"修改前", @"Before");
+            BOOL needCheck = i && [rep[@"requires_page_check"] boolValue];
+            NSColor *pillFg = needCheck ? aaAmber : (i ? arAccentBlue() : NSColor.secondaryLabelColor);
+            NSColor *pillBg = needCheck ? [NSColor.systemOrangeColor colorWithAlphaComponent:0.14]
+                                        : (i ? [arAccentBlue() colorWithAlphaComponent:0.12] : arSubtleSurface());
+            CGFloat pw = arMeasurePillWidth(sideTitle, 52.0);
+            pillBadge(hdrBar, sideTitle, NSMakeRect(10, 8, pw, 20), pillFg, pillBg);
+
+            NSInteger curPg = [rep[i ? @"after_page" : @"page"] integerValue];
+            NSInteger total = [rep[i ? @"page_count" : @"before_count"] integerValue];
+            if (total > 1) {
+                NSString *pgLabel = [NSString stringWithFormat:L(@"第 %ld / %ld 页", @"Page %ld / %ld"),
+                                                               (long)curPg, (long)total];
+                CGFloat btnW = MIN(width - pw - 28.0, MAX(104.0, ceil([pgLabel sizeWithAttributes:@{
+                    NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium]
+                }].width) + 32.0));
+                ARActionButton *pick = actionBtn(hdrBar, pgLabel,
+                                                 NSMakeRect(width - btnW - 10, 6, btnW, 24), self,
+                                                 @selector(showProofPageMenu:), ARBtnSubtle,
+                                                 @"chevron.up.chevron.down");
+                pick.symbolTrailing = YES;
+                pick.symbolPointSize = 9.0;
+                pick.cornerRadius = 6.5;
+                pick.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+                pick.tag = i;
+                pick.toolTip = L(@"切换对照页码", @"Switch comparison page");
+            } else {
+                NSTextField *singleLbl = caption(hdrBar,
+                    [NSString stringWithFormat:L(@"第 %ld 页", @"Page %ld"), (long)MAX(1, curPg)],
+                    NSMakeRect(width - 96, 9, 86, 17), 11.5, NO);
+                singleLbl.alignment = NSTextAlignmentRight;
+            }
+
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 10, width - 20, stageH - hdrH - 20)];
+            scroll.drawsBackground = NO;
+            scroll.hasVerticalScroller = YES;
+            scroll.hasHorizontalScroller = YES;
+            scroll.autohidesScrollers = YES;
+            scroll.scrollerStyle = NSScrollerStyleOverlay;
+            NSImage *pgImg = i ? cmp.afterImage : cmp.beforeImage;
+            ARPageImageView *image = [[ARPageImageView alloc] initWithFrame:scroll.bounds];
+            image.image = pgImg;
+            image.imageScaling = NSImageScaleProportionallyUpOrDown;
+            image.accessibilityLabel = sideTitle;
+            scroll.documentView = image;
+            scroll.allowsMagnification = YES;
+            scroll.minMagnification = 1;
+            scroll.maxMagnification = 6;
             [views addObject:scroll];
-            [stageFrame addSubview:scroll];
+            [pageCard addSubview:scroll];
+        }
+        // Synchronize zoom & scroll between left and right document pages
+        for (NSUInteger i = 0; i < 2; i++) {
+            NSScrollView *src = views[i];
+            NSScrollView *dst = views[1 - i];
+            src.contentView.postsBoundsChangedNotifications = YES;
+            __weak NSScrollView *wSrc = src;
+            __weak NSScrollView *wDst = dst;
+            [NSNotificationCenter.defaultCenter addObserverForName:NSViewBoundsDidChangeNotification
+                                                            object:src.contentView
+                                                             queue:NSOperationQueue.mainQueue
+                                                        usingBlock:^(NSNotification *n) {
+                                                          Desk *s = weakSelf;
+                                                          if (!s || s.verifyPageSyncing || !wSrc || !wDst) return;
+                                                          s.verifyPageSyncing = YES;
+                                                          if (fabs(wDst.magnification - wSrc.magnification) > 0.01)
+                                                              wDst.magnification = wSrc.magnification;
+                                                          [wDst.contentView scrollToPoint:wSrc.contentView.bounds.origin];
+                                                          [wDst reflectScrolledClipView:wDst.contentView];
+                                                          if (s.verifyZoomResetBtn) {
+                                                              s.verifyZoomResetBtn.title = [NSString stringWithFormat:@"%ld%%", (long)llround(wSrc.magnification * 100.0)];
+                                                              [s.verifyZoomResetBtn setNeedsDisplay:YES];
+                                                          }
+                                                          s.verifyPageSyncing = NO;
+                                                        }];
         }
         self.verifyPages=views;
     } else [stageFrame addSubview:cmp];
     [bg addSubview:stageFrame];
     self.verifyCompareView = cmp;
 
-    ARDynamicBox *rBox = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
-    rBox.cornerRadius = 10;
-    rBox.borderWidth = 1.0;
-    rBox.borderColor = arCardBorder();
-    rBox.bgColor = arCardBg();
+    ARInputBox *rBox = [[ARInputBox alloc] initWithFrame:NSMakeRect(20, 74, W - 40, 46)];
     [bg addSubview:rBox];
+    self.verifyRejectBox = rBox;
     NSTextField *rField = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 12, W - 64, 22)];
     rField.bordered = NO;
     rField.drawsBackground = NO;
@@ -945,29 +1249,51 @@
     hairline(vFoot, 0, 61, W);
 
     if (pages) {
-        for (NSInteger i=0;i<3;i++) {
-            NSArray *titles=@[L(@"缩小",@"Out"),L(@"整页",@"Fit"),L(@"放大",@"In")];
-            NSArray *symbols=@[@"minus.magnifyingglass",@"arrow.down.right.and.arrow.up.left",@"plus.magnifyingglass"];
-            ARActionButton *zoom=actionBtn(vFoot,titles[i],NSMakeRect(20+i*86,15,80,32),self,
-                @selector(zoomDocumentProof:),ARBtnSecondary,symbols[i]);
-            zoom.tag=i-1;
-        }
+        // Compact Craft zoom HUD pill matching Compose (- 100% +)
+        ARDynamicBox *zHud = [[ARDynamicBox alloc] initWithFrame:NSMakeRect(20, 16, 112, 30)];
+        zHud.cornerRadius = 8.5;
+        zHud.bgColor = arSubtleSurface();
+        zHud.borderColor = arCardBorder();
+        zHud.borderWidth = 0.85;
+        zHud.blockWindowDrag = YES;
+        [vFoot addSubview:zHud];
+        ARActionButton *zOut = actionBtn(zHud, @"", NSMakeRect(3, 3, 28, 24), self,
+                                         @selector(zoomDocumentProof:), ARBtnGhost, @"minus");
+        zOut.tag = -1;
+        zOut.cornerRadius = 6.0;
+        zOut.symbolPointSize = 10.5;
+        zOut.toolTip = L(@"同步缩小两侧页面", @"Zoom out both pages");
+        ARActionButton *zFit = actionBtn(zHud, @"100%", NSMakeRect(33, 3, 46, 24), self,
+                                         @selector(zoomDocumentProof:), ARBtnGhost, nil);
+        zFit.tag = 0;
+        zFit.cornerRadius = 6.0;
+        zFit.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+        zFit.toolTip = L(@"重置为整页适应", @"Reset to fit page");
+        self.verifyZoomResetBtn = zFit;
+        ARActionButton *zIn = actionBtn(zHud, @"", NSMakeRect(81, 3, 28, 24), self,
+                                        @selector(zoomDocumentProof:), ARBtnGhost, @"plus");
+        zIn.tag = 1;
+        zIn.cornerRadius = 6.0;
+        zIn.symbolPointSize = 10.5;
+        zIn.toolTip = L(@"同步放大两侧页面", @"Zoom in both pages");
     } else {
-    actionBtn(vFoot, L(@"重新截取", @"Recapture"), NSMakeRect(20, 15, 98, 32), self,
-              @selector(recaptureVerify:), ARBtnSecondary, @"camera.viewfinder")
-        .cornerRadius = 8.5;
+        self.verifyZoomResetBtn = nil;
+        actionBtn(vFoot, L(@"重新截取", @"Recapture"), NSMakeRect(20, 15, 98, 32), self,
+                  @selector(recaptureVerify:), ARBtnSecondary, @"camera.viewfinder")
+            .cornerRadius = 8.5;
 
-    actionBtn(vFoot, L(@"重新框选", @"Reselect"), NSMakeRect(126, 15, 104, 32), self,
-              @selector(reframeVerify:), ARBtnSecondary, @"crop").cornerRadius=8.5;
+        actionBtn(vFoot, L(@"重新框选", @"Reselect"), NSMakeRect(126, 15, 104, 32), self,
+                  @selector(reframeVerify:), ARBtnSecondary, @"crop").cornerRadius=8.5;
     }
-    CGFloat okW = inBatch ? 128 : 114;
+    CGFloat okW = inBatch ? 156 : 142;
     ARActionButton *okBtn =
         actionBtn(vFoot, inBatch ? L(@"通过并下一条", @"Accept & Next") : L(@"验收通过", @"Accept Fix"),
                   NSMakeRect(W - 20 - okW, 15, okW, 32), self,
                   @selector(acceptVerifyNow:), ARBtnPrimary, @"checkmark.circle.fill");
     okBtn.cornerRadius = 8.5;
-    okBtn.toolTip = inBatch ? L(@"通过当前批注并自动进入下一条", @"Approve this item and continue to the next")
-                            : L(@"标记当前修改已验收通过", @"Mark this fix as verified");
+    okBtn.keycapHint = @"⌘↩";
+    okBtn.toolTip = inBatch ? L(@"通过当前批注并自动进入下一条 (⌘↩)", @"Approve this item and continue to the next (⌘↩)")
+                            : L(@"标记当前修改已验收通过 (⌘↩)", @"Mark this fix as verified (⌘↩)");
     self.verifyAcceptBtn = okBtn;
 
     ARActionButton *rejBtn =

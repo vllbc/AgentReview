@@ -578,14 +578,17 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
     ARBtnDanger = 3,
     ARBtnGhost = 4,
     ARBtnTint = 5,
+    ARBtnWarning = 6,
 };
 
 @interface ARActionButton : NSButton
 @property ARBtnStyle btnStyle;
 @property(copy) NSString *symbolName;
+@property(copy) NSString *keycapHint;
 @property CGFloat cornerRadius;
 @property CGFloat symbolPointSize;
 @property BOOL symbolTrailing;
+@property BOOL leadingAligned;
 @property BOOL hovered;
 @property BOOL activeState;
 @end
@@ -603,6 +606,13 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
+}
+- (NSRect)focusRingMaskBounds {
+    return NSInsetRect(self.bounds, 0.75, 1.0);
+}
+- (void)drawFocusRingMask {
+    NSRect b = [self focusRingMaskBounds];
+    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:self.cornerRadius yRadius:self.cornerRadius] fill];
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -625,7 +635,9 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
-    CGFloat alpha = self.enabled ? 1.0 : 0.42;
+    BOOL pressed = self.enabled && self.highlighted;
+    BOOL hover = self.enabled && self.hovered && !pressed;
+    CGFloat alpha = self.enabled ? 1.0 : (dark ? 0.56 : 0.48);
     NSRect b = NSInsetRect(self.bounds, 0.75, 1.0);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b
                                                          xRadius:self.cornerRadius
@@ -641,66 +653,84 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         if (!self.enabled) {
             fill = arSubtleSurface();
             stroke = arCardBorder();
-            fg = NSColor.tertiaryLabelColor;
+            fg = [NSColor.secondaryLabelColor colorWithAlphaComponent:dark ? 0.72 : 0.66];
             alpha = 1.0;
         } else {
-            grad = [[NSGradient alloc]
-                initWithStartingColor:(self.hovered || self.highlighted) ? arAccentBlueHoverTop()
-                                                                         : arAccentBlueTop()
-                          endingColor:(self.hovered || self.highlighted) ? arAccentBlueHover()
-                                                                         : arAccentBlueBottom()];
-            stroke = [NSColor colorWithRed:0.06 green:0.20 blue:0.65 alpha:0.35];
+            NSColor *topC = pressed ? [NSColor colorWithRed:0.105 green:0.320 blue:0.840 alpha:1.0]
+                                    : (hover ? arAccentBlueHoverTop() : arAccentBlueTop());
+            NSColor *botC = pressed ? [NSColor colorWithRed:0.085 green:0.275 blue:0.780 alpha:1.0]
+                                    : (hover ? arAccentBlueHover() : arAccentBlueBottom());
+            grad = [[NSGradient alloc] initWithStartingColor:topC endingColor:botC];
+            stroke = [NSColor colorWithRed:0.06 green:0.20 blue:0.65 alpha:pressed ? 0.48 : 0.35];
             fg = NSColor.whiteColor;
-            drawTopSheen = YES;
-            drawElevation = YES;
+            drawTopSheen = !pressed;
+            drawElevation = !pressed;
         }
     } else if (self.btnStyle == ARBtnTint) {
-        fill = (self.hovered || self.highlighted)
-                   ? [arAccentBlue() colorWithAlphaComponent:0.17]
-                   : [arAccentBlue() colorWithAlphaComponent:0.10];
-        stroke = [arAccentBlue() colorWithAlphaComponent:0.24];
+        fill = pressed ? [arAccentBlue() colorWithAlphaComponent:0.24]
+                       : (hover ? [arAccentBlue() colorWithAlphaComponent:0.17]
+                                : [arAccentBlue() colorWithAlphaComponent:0.10]);
+        stroke = [arAccentBlue() colorWithAlphaComponent:pressed ? 0.38 : 0.24];
         fg = arAccentBlue();
+    } else if (self.btnStyle == ARBtnWarning) {
+        NSColor *amber = arDynamicColor([NSColor colorWithRed:0.745 green:0.345 blue:0.025 alpha:1.0],
+                                        [NSColor colorWithRed:0.992 green:0.765 blue:0.220 alpha:1.0]);
+        fill = pressed ? [NSColor.systemOrangeColor colorWithAlphaComponent:dark ? 0.30 : 0.24]
+                       : (hover ? [NSColor.systemOrangeColor colorWithAlphaComponent:dark ? 0.23 : 0.18]
+                                : [NSColor.systemOrangeColor colorWithAlphaComponent:dark ? 0.16 : 0.12]);
+        stroke = [NSColor.systemOrangeColor colorWithAlphaComponent:dark ? 0.40 : 0.34];
+        fg = amber;
     } else if (self.btnStyle == ARBtnDanger) {
-        fill = (self.hovered || self.highlighted)
-                   ? [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.22 : 0.16]
-                   : [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.13 : 0.08];
-        stroke = [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.26 : 0.22];
-        fg = dark ? [NSColor colorWithRed:1.0 green:0.42 blue:0.38 alpha:1.0] : NSColor.systemRedColor;
+        fill = pressed ? [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.28 : 0.22]
+                       : (hover ? [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.21 : 0.15]
+                                : [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.13 : 0.08]);
+        stroke = [NSColor.systemRedColor colorWithAlphaComponent:dark ? 0.30 : 0.24];
+        fg = dark ? [NSColor colorWithRed:1.0 green:0.44 blue:0.40 alpha:1.0] : NSColor.systemRedColor;
     } else if (self.btnStyle == ARBtnGhost) {
         if (self.activeState) {
-            fill = [arAccentBlue() colorWithAlphaComponent:0.12];
-            stroke = [arAccentBlue() colorWithAlphaComponent:0.32];
+            fill = [arAccentBlue() colorWithAlphaComponent:pressed ? 0.20 : 0.12];
+            stroke = [arAccentBlue() colorWithAlphaComponent:0.34];
             fg = arAccentBlue();
         } else {
-            fill = (self.hovered || self.highlighted) ? arHoverSurface() : nil;
+            fill = pressed ? [NSColor.labelColor colorWithAlphaComponent:dark ? 0.14 : 0.10]
+                           : (hover ? arHoverSurface() : nil);
             stroke = nil;
-            fg = NSColor.secondaryLabelColor;
-            if (self.hovered || self.highlighted)
-                fg = NSColor.labelColor;
+            fg = (hover || pressed) ? NSColor.labelColor : NSColor.secondaryLabelColor;
         }
     } else if (self.btnStyle == ARBtnSubtle) {
         if (self.activeState) {
             fill = arCardBg();
             stroke = arCardBorder();
             fg = arAccentBlue();
+            drawElevation = !pressed;
         } else {
-            fill = (self.hovered || self.highlighted) ? arHoverSurface() : arSubtleSurface();
-            stroke = [arCardBorder() colorWithAlphaComponent:dark ? 0.08 : 0.065];
+            fill = pressed ? [NSColor.labelColor colorWithAlphaComponent:dark ? 0.14 : 0.10]
+                           : (hover ? arHoverSurface() : arSubtleSurface());
+            stroke = [arCardBorder() colorWithAlphaComponent:dark ? 0.09 : 0.068];
             fg = NSColor.labelColor;
         }
     } else {
-        if (self.hovered || self.highlighted) {
-            fill = arHoverSurface();
+        if (!self.enabled) {
+            fill = arSubtleSurface();
+            stroke = [NSColor.labelColor colorWithAlphaComponent:dark ? 0.14 : 0.12];
+            fg = [NSColor.secondaryLabelColor colorWithAlphaComponent:dark ? 0.65 : 0.60];
+            alpha = 1.0;
         } else {
-            grad = [[NSGradient alloc]
-                initWithStartingColor:dark ? [NSColor colorWithRed:0.165 green:0.173 blue:0.200 alpha:1.0]
-                                           : [NSColor colorWithWhite:1.0 alpha:1.0]
-                          endingColor:dark ? [NSColor colorWithRed:0.137 green:0.145 blue:0.169 alpha:1.0]
-                                           : [NSColor colorWithRed:0.968 green:0.973 blue:0.984 alpha:1.0]];
+            if (pressed) {
+                fill = [NSColor.labelColor colorWithAlphaComponent:dark ? 0.13 : 0.085];
+            } else if (hover) {
+                fill = arHoverSurface();
+            } else {
+                grad = [[NSGradient alloc]
+                    initWithStartingColor:dark ? [NSColor colorWithRed:0.165 green:0.173 blue:0.200 alpha:1.0]
+                                               : [NSColor colorWithWhite:1.0 alpha:1.0]
+                              endingColor:dark ? [NSColor colorWithRed:0.137 green:0.145 blue:0.169 alpha:1.0]
+                                               : [NSColor colorWithRed:0.968 green:0.973 blue:0.984 alpha:1.0]];
+            }
+            stroke = (hover || pressed) ? arCardBorderHover() : arCardBorder();
+            fg = NSColor.labelColor;
+            drawElevation = !pressed;
         }
-        stroke = (self.hovered || self.highlighted) ? arCardBorderHover() : arCardBorder();
-        fg = NSColor.labelColor;
-        drawElevation = !self.highlighted;
     }
 
     [NSGraphicsContext saveGraphicsState];
@@ -741,7 +771,7 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
         [sheen moveToPoint:NSMakePoint(b.origin.x + self.cornerRadius * 0.5, sy)];
         [sheen lineToPoint:NSMakePoint(NSMaxX(b) - self.cornerRadius * 0.5, sy)];
         sheen.lineWidth = 1.0;
-        [[NSColor colorWithWhite:1.0 alpha:0.15] setStroke];
+        [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
         [sheen stroke];
         [NSGraphicsContext restoreGraphicsState];
     }
@@ -783,33 +813,58 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
             [iconImg unlockFocus];
         }
     }
+    NSString *kc = self.keycapHint;
+    NSDictionary *kcAttrs = nil;
+    NSSize kcSz = NSZeroSize;
+    CGFloat kcW = 0.0, kcGap = 0.0;
+    if (kc.length) {
+        NSColor *kcFg = (self.btnStyle == ARBtnPrimary && self.enabled)
+                            ? [NSColor colorWithWhite:1.0 alpha:0.86]
+                            : [NSColor.secondaryLabelColor colorWithAlphaComponent:0.85];
+        kcAttrs = @{
+            NSFontAttributeName : [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName : kcFg,
+        };
+        kcSz = [kc sizeWithAttributes:kcAttrs];
+        kcW = ceil(kcSz.width) + 8.0;
+        kcGap = 6.0;
+    }
+
+    CGFloat pressY = pressed ? (self.isFlipped ? 0.5 : -0.5) : 0.0;
     CGFloat iconW = iconImg ? iconImg.size.width : 0.0;
     BOOL compact = self.btnStyle == ARBtnGhost && self.bounds.size.width < 72;
     CGFloat gap = (iconImg && label.length) ? (compact ? 2.0 : 5.0) : 0.0;
-    CGFloat hPad = compact ? 2.0 : MIN(8.0, MAX(3.0, floor((self.bounds.size.width - iconW - gap - ceil(txtSz.width)) / 2.0)));
-    CGFloat maxTxtW = MAX(0.0, self.bounds.size.width - hPad * 2.0 - iconW - gap);
+    CGFloat contentNeed = iconW + gap + ceil(txtSz.width) + (kcW > 0 ? (kcGap + kcW) : 0.0);
+    if (kcW > 0 && contentNeed + 10.0 > self.bounds.size.width) {
+        kcW = 0.0;
+        kcGap = 0.0;
+        contentNeed = iconW + gap + ceil(txtSz.width);
+    }
+    CGFloat hPad = compact ? 2.0 : MIN(8.0, MAX(3.0, floor((self.bounds.size.width - contentNeed) / 2.0)));
+    CGFloat maxTxtW = MAX(0.0, self.bounds.size.width - hPad * 2.0 - iconW - gap - (kcW > 0 ? (kcGap + kcW) : 0.0));
     CGFloat drawTxtW = MIN(ceil(txtSz.width), maxTxtW);
-    CGFloat totalW = iconW + gap + drawTxtW;
-    CGFloat x = MAX(hPad, floor((self.bounds.size.width - totalW) * 0.5));
+    CGFloat totalW = iconW + gap + drawTxtW + (kcW > 0 ? (kcGap + kcW) : 0.0);
+    CGFloat x = self.leadingAligned ? 6.0 : MAX(hPad, floor((self.bounds.size.width - totalW) * 0.5));
     if (self.symbolTrailing) {
         if (label.length && drawTxtW > 0) {
-            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
+            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5 + pressY;
             [label drawInRect:NSMakeRect(x, ty, drawTxtW, ceil(txtSz.height) + 1)
                withAttributes:attrs];
             x += drawTxtW + gap;
         }
         if (iconImg) {
-            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
+            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5) + pressY;
             [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
                        fromRect:NSZeroRect
                       operation:NSCompositingOperationSourceOver
                        fraction:iconAlpha
                  respectFlipped:YES
                           hints:nil];
+            x += iconW;
         }
     } else {
         if (iconImg) {
-            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5);
+            CGFloat iy = floor((self.bounds.size.height - iconImg.size.height) * 0.5) + pressY;
             [iconImg drawInRect:NSMakeRect(x, iy, iconImg.size.width, iconImg.size.height)
                        fromRect:NSZeroRect
                       operation:NSCompositingOperationSourceOver
@@ -819,19 +874,42 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
             x += iconW + gap;
         }
         if (label.length && drawTxtW > 0) {
-            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5;
+            CGFloat ty = floor((self.bounds.size.height - txtSz.height) * 0.5) - 0.5 + pressY;
             [label drawInRect:NSMakeRect(x, ty, drawTxtW, ceil(txtSz.height) + 1)
                withAttributes:attrs];
+            x += drawTxtW;
         }
+    }
+    if (kcW > 0 && kcAttrs) {
+        CGFloat kx = x + kcGap;
+        CGFloat kh = 16.0;
+        CGFloat ky = floor((self.bounds.size.height - kh) * 0.5) + pressY;
+        NSRect kr = NSMakeRect(kx, ky, kcW, kh);
+        NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(kr, 0.4, 0.4) xRadius:4.0 yRadius:4.0];
+        if (self.btnStyle == ARBtnPrimary && self.enabled) {
+            [[NSColor colorWithWhite:1.0 alpha:0.18] setFill];
+            [kp fill];
+            [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
+        } else {
+            [arSubtleSurface() setFill];
+            [kp fill];
+            [arCardBorder() setStroke];
+        }
+        kp.lineWidth = 0.7;
+        [kp stroke];
+        [kc drawAtPoint:NSMakePoint(floor(kr.origin.x + (kr.size.width - kcSz.width) * 0.5),
+                                    floor(kr.origin.y + (kr.size.height - kcSz.height) * 0.5))
+         withAttributes:kcAttrs];
     }
     [NSGraphicsContext restoreGraphicsState];
 }
 @end
 
-// CleanShot X-style color swatch dot with crisp outer ring when selected.
+// CleanShot X-style color swatch dot with crisp outer ring when selected & subtle hover halo.
 @interface ARSwatchButton : NSButton
 @property(strong) NSColor *swatchColor;
 @property BOOL selectedSwatch;
+@property BOOL hovered;
 @end
 @implementation ARSwatchButton
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -845,23 +923,66 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 - (BOOL)mouseDownCanMoveWindow {
     return NO;
 }
+- (NSRect)focusRingMaskBounds {
+    return NSInsetRect(self.bounds, 2.0, 2.0);
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithOvalInRect:[self focusRingMaskBounds]] fill];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *t in self.trackingAreas)
+        [self removeTrackingArea:t];
+    [self addTrackingArea:[[NSTrackingArea alloc]
+                              initWithRect:NSZeroRect
+                                   options:NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
+                                           NSTrackingActiveAlways
+                                     owner:self
+                                  userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e {
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)e {
+    self.hovered = NO;
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
     NSColor *c = self.swatchColor ?: arAccentBlue();
-    NSRect outer = NSInsetRect(self.bounds, 3.0, 3.0);
+    NSColor *srgb = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    CGFloat lum = srgb ? (0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent) : 0.5;
+    BOOL lowLumOnDark = dark && lum < 0.22;
+    NSRect outer = NSInsetRect(self.bounds, self.hovered && !self.selectedSwatch ? 2.2 : 3.0,
+                               self.hovered && !self.selectedSwatch ? 2.2 : 3.0);
     if (self.selectedSwatch) {
         NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(outer, 0.85, 0.85)];
-        [c setStroke];
+        [(lowLumOnDark ? [NSColor colorWithWhite:1.0 alpha:0.78] : c) setStroke];
         ring.lineWidth = 1.7;
         [ring stroke];
         NSRect inner = NSInsetRect(outer, 3.2, 3.2);
         [c setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:inner] fill];
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:inner];
+        [dot fill];
+        if (lowLumOnDark) {
+            [[NSColor colorWithWhite:1.0 alpha:0.32] setStroke];
+            dot.lineWidth = 0.7;
+            [dot stroke];
+        }
     } else {
+        if (self.hovered) {
+            [(lowLumOnDark ? [NSColor colorWithWhite:1.0 alpha:0.18] : [c colorWithAlphaComponent:0.20]) setFill];
+            [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 1.0, 1.0)] fill];
+        }
         [c setFill];
         [[NSBezierPath bezierPathWithOvalInRect:outer] fill];
-        [[NSColor colorWithWhite:0 alpha:0.14] setStroke];
+        NSColor *rimCol = lowLumOnDark
+                              ? [NSColor colorWithWhite:1.0 alpha:0.46]
+                              : [NSColor colorWithWhite:dark ? 1.0 : 0.0 alpha:dark ? 0.24 : 0.16];
+        [rimCol setStroke];
         NSBezierPath *rim = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(outer, 0.35, 0.35)];
-        rim.lineWidth = 0.7;
+        rim.lineWidth = lowLumOnDark ? 1.0 : 0.75;
         [rim stroke];
     }
 }
@@ -1056,6 +1177,13 @@ typedef NS_ENUM(NSInteger, ARBtnStyle) {
 - (BOOL)isFlipped {
     return YES;
 }
+- (NSRect)focusRingMaskBounds {
+    return self.cardStyle ? NSInsetRect(self.bounds, 1.0, 1.5) : NSInsetRect(self.bounds, 0.5, 0.5);
+}
+- (void)drawFocusRingMask {
+    CGFloat radius = self.cardStyle ? 11.0 : 9.0;
+    [[NSBezierPath bezierPathWithRoundedRect:[self focusRingMaskBounds] xRadius:radius yRadius:radius] fill];
+}
 - (NSView *)hitTest:(NSPoint)p {
     NSView *hit = [super hitTest:p];
     if (hit && [hit isKindOfClass:NSButton.class] && hit != self)
@@ -1190,24 +1318,45 @@ static NSString *arRedactedText(NSString *text) {
         range:NSMakeRange(0,text.length) withTemplate:@"[REDACTED]"] ?: @"[REDACTED]";
 }
 
-@interface ARMarkupShape : NSObject
+@interface ARMarkupShape : NSObject <NSCopying>
 @property ARMarkupTool tool;
 @property NSPoint startNorm; // normalized [0..1] in image space (bottom-left origin)
 @property NSPoint endNorm;
 @property(strong) NSColor *color;
+@property CGFloat strokeWeight;
 @property NSInteger stepNumber;
 @property(copy) NSString *text;
 @property(strong) NSMutableArray<NSValue *> *points;
 @end
 @implementation ARMarkupShape
+- (id)copyWithZone:(NSZone *)zone {
+    ARMarkupShape *c = [[ARMarkupShape allocWithZone:zone] init];
+    c.tool = self.tool;
+    c.startNorm = self.startNorm;
+    c.endNorm = self.endNorm;
+    c.color = self.color;
+    c.strokeWeight = self.strokeWeight;
+    c.stepNumber = self.stepNumber;
+    c.text = self.text;
+    c.points = self.points ? [self.points mutableCopy] : nil;
+    return c;
+}
 @end
 
 @interface ARMarkupCanvas : NSView <NSTextFieldDelegate>
 @property(strong, nonatomic) NSImage *image;
 @property ARMarkupTool tool;
 @property(strong) NSColor *strokeColor;
+@property CGFloat strokeWeight;
 @property(strong) NSMutableArray<ARMarkupShape *> *shapes;
+@property(strong) NSMutableArray<NSArray<ARMarkupShape *> *> *undoStack;
+@property(strong) NSMutableArray<NSArray<ARMarkupShape *> *> *redoStack;
 @property(strong) ARMarkupShape *activeShape;
+@property(weak) ARMarkupShape *selectedShape;
+@property BOOL draggingShape;
+@property BOOL draggedShapeMoved;
+@property(strong) NSArray<ARMarkupShape *> *dragStartSnapshot;
+@property NSPoint dragShapeLastNorm;
 @property(strong) NSTextField *inlineTextEditor;
 @property NSPoint pendingTextNorm;
 @property(nonatomic) CGFloat zoomScale;
@@ -1221,6 +1370,8 @@ static NSString *arRedactedText(NSString *text) {
 - (NSRect)fitImageRect;
 - (NSRect)imageDrawRect;
 - (BOOL)canPan;
+- (BOOL)canUndo;
+- (BOOL)canRedo;
 - (void)clampPanOffset;
 - (void)setZoomScale:(CGFloat)zoom aroundViewPoint:(NSPoint)anchor;
 - (void)zoomIn;
@@ -1229,6 +1380,8 @@ static NSString *arRedactedText(NSString *text) {
 - (void)commitInlineText;
 - (void)cancelInlineText;
 - (void)undoLast;
+- (void)redoLast;
+- (void)deleteSelectedShape;
 - (void)clearAll;
 - (NSImage *)renderedImage;
 - (NSImage *)renderedImageMasksOnly:(BOOL)masksOnly;
@@ -1242,12 +1395,36 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     self = [super initWithFrame:frame];
     if (self) {
         _shapes = [NSMutableArray array];
+        _undoStack = [NSMutableArray array];
+        _redoStack = [NSMutableArray array];
         _tool = ARMarkupToolArrow;
         _strokeColor = [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        _strokeWeight = 1.0;
         _zoomScale = 1.0;
         _panOffset = NSZeroPoint;
     }
     return self;
+}
+- (NSArray<ARMarkupShape *> *)snapshotShapes {
+    NSMutableArray<ARMarkupShape *> *snap = [NSMutableArray arrayWithCapacity:self.shapes.count];
+    for (ARMarkupShape *s in self.shapes)
+        [snap addObject:[s copy]];
+    return snap;
+}
+- (void)pushUndoSnapshot:(NSArray<ARMarkupShape *> *)snap {
+    [self.undoStack addObject:snap ?: @[]];
+    if (self.undoStack.count > 40)
+        [self.undoStack removeObjectAtIndex:0];
+    [self.redoStack removeAllObjects];
+}
+- (void)recordUndoSnapshot {
+    [self pushUndoSnapshot:[self snapshotShapes]];
+}
+- (BOOL)canUndo {
+    return self.undoStack.count > 0 || self.shapes.count > 0;
+}
+- (BOOL)canRedo {
+    return self.redoStack.count > 0;
 }
 - (void)setImage:(NSImage *)image {
     _image = image;
@@ -1420,11 +1597,13 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     self.inlineTextEditor = nil;
     [ed removeFromSuperview];
     if (txt.length) {
+        [self recordUndoSnapshot];
         ARMarkupShape *t = [ARMarkupShape new];
         t.tool = ARMarkupToolText;
         t.startNorm = self.pendingTextNorm;
         t.endNorm = self.pendingTextNorm;
         t.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        t.strokeWeight = self.strokeWeight > 0 ? self.strokeWeight : 1.0;
         txt=arRedactedText(txt);
         t.text=txt.length>60 ? [txt substringWithRange:[txt rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,60)]] : txt;
         [self.shapes addObject:t];
@@ -1432,6 +1611,8 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
         if (self.onChange)
             self.onChange(self.shapes.count);
     }
+    if (self.window)
+        [self.window makeFirstResponder:self];
 }
 - (void)cancelInlineText {
     if (!self.inlineTextEditor)
@@ -1439,6 +1620,17 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     NSTextField *ed = self.inlineTextEditor;
     self.inlineTextEditor = nil;
     [ed removeFromSuperview];
+}
+- (void)controlTextDidChange:(NSNotification *)note {
+    if (note.object != self.inlineTextEditor) return;
+    NSTextField *ed = self.inlineTextEditor;
+    NSString *s = ed.stringValue.length ? ed.stringValue : (ed.placeholderString ?: @"");
+    CGFloat tw = ceil([s sizeWithAttributes:@{NSFontAttributeName : ed.font}].width) + 28.0;
+    CGFloat newW = MAX(112.0, MIN(280.0, tw));
+    NSRect f = ed.frame;
+    CGFloat cx = NSMidX(f);
+    CGFloat nx = MAX(8.0, MIN(cx - newW * 0.5, self.bounds.size.width - newW - 8.0));
+    ed.frame = NSMakeRect(nx, f.origin.y, newW, f.size.height);
 }
 - (BOOL)control:(NSControl *)control
                textView:(NSTextView *)textView
@@ -1475,6 +1667,11 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     if (event.keyCode == 49 && !event.isARepeat && !self.inlineTextEditor) {
         self.spacePanHeld = YES;
         [self.window invalidateCursorRectsForView:self];
+        return;
+    }
+    if ((event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete) &&
+        !self.inlineTextEditor && self.selectedShape) {
+        [self deleteSelectedShape];
         return;
     }
     [super keyDown:event];
@@ -1591,6 +1788,80 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     }
     [super otherMouseUp:event];
 }
+- (NSRect)viewBoundsForShape:(ARMarkupShape *)s inRect:(NSRect)ir {
+    NSPoint a = NSMakePoint(ir.origin.x + s.startNorm.x * ir.size.width,
+                            ir.origin.y + s.startNorm.y * ir.size.height);
+    NSPoint b = NSMakePoint(ir.origin.x + s.endNorm.x * ir.size.width,
+                            ir.origin.y + s.endNorm.y * ir.size.height);
+    if (s.tool == ARMarkupToolPin)
+        return NSMakeRect(a.x - 14, a.y - 14, 28, 28);
+    if (s.tool == ARMarkupToolText) {
+        CGFloat w = MAX(52.0, s.text.length * 10.0 + 22.0);
+        return NSMakeRect(a.x - w * 0.5, a.y - 14, w, 28);
+    }
+    if (s.tool == ARMarkupToolPen && s.points.count) {
+        CGFloat minX = CGFLOAT_MAX, minY = CGFLOAT_MAX, maxX = -CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+        for (NSValue *v in s.points) {
+            NSPoint np = v.pointValue;
+            CGFloat vx = ir.origin.x + np.x * ir.size.width;
+            CGFloat vy = ir.origin.y + np.y * ir.size.height;
+            minX = MIN(minX, vx); minY = MIN(minY, vy);
+            maxX = MAX(maxX, vx); maxY = MAX(maxY, vy);
+        }
+        return NSInsetRect(NSMakeRect(minX, minY, MAX(12, maxX - minX), MAX(12, maxY - minY)), -8, -8);
+    }
+    return NSInsetRect(NSMakeRect(MIN(a.x, b.x), MIN(a.y, b.y), MAX(12, fabs(b.x - a.x)), MAX(12, fabs(b.y - a.y))), -8, -8);
+}
+static CGFloat arPointToSegmentDist(NSPoint p, NSPoint a, NSPoint b) {
+    CGFloat dx = b.x - a.x, dy = b.y - a.y;
+    CGFloat len2 = dx * dx + dy * dy;
+    if (len2 < 0.001) return hypot(p.x - a.x, p.y - a.y);
+    CGFloat t = MAX(0.0, MIN(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
+    return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+- (ARMarkupShape *)hitShapeAtViewPoint:(NSPoint)p {
+    NSRect ir = [self imageDrawRect];
+    for (ARMarkupShape *s in self.shapes.reverseObjectEnumerator) {
+        NSPoint a = NSMakePoint(ir.origin.x + s.startNorm.x * ir.size.width,
+                                ir.origin.y + s.startNorm.y * ir.size.height);
+        NSPoint b = NSMakePoint(ir.origin.x + s.endNorm.x * ir.size.width,
+                                ir.origin.y + s.endNorm.y * ir.size.height);
+        if (s.tool == ARMarkupToolArrow) {
+            if (arPointToSegmentDist(p, a, b) <= 10.0) return s;
+            continue;
+        }
+        if (s.tool == ARMarkupToolPen && s.points.count >= 2) {
+            for (NSUInteger i = 1; i < s.points.count; i++) {
+                NSPoint n0 = s.points[i - 1].pointValue;
+                NSPoint n1 = s.points[i].pointValue;
+                NSPoint p0 = NSMakePoint(ir.origin.x + n0.x * ir.size.width, ir.origin.y + n0.y * ir.size.height);
+                NSPoint p1 = NSMakePoint(ir.origin.x + n1.x * ir.size.width, ir.origin.y + n1.y * ir.size.height);
+                if (arPointToSegmentDist(p, p0, p1) <= 10.0) return s;
+            }
+            continue;
+        }
+        if (s.tool == ARMarkupToolRect) {
+            NSRect r = NSMakeRect(MIN(a.x, b.x), MIN(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
+            if (NSPointInRect(p, NSInsetRect(r, -8, -8)) && !NSPointInRect(p, NSInsetRect(r, 8, 8)))
+                return s;
+            continue;
+        }
+        if (NSPointInRect(p, [self viewBoundsForShape:s inRect:ir]))
+            return s;
+    }
+    return nil;
+}
+- (void)translateShape:(ARMarkupShape *)s byNormDelta:(NSPoint)d {
+    s.startNorm = NSMakePoint(MIN(1.0, MAX(0.0, s.startNorm.x + d.x)), MIN(1.0, MAX(0.0, s.startNorm.y + d.y)));
+    s.endNorm = NSMakePoint(MIN(1.0, MAX(0.0, s.endNorm.x + d.x)), MIN(1.0, MAX(0.0, s.endNorm.y + d.y)));
+    if (s.tool == ARMarkupToolPen && s.points.count) {
+        for (NSUInteger i = 0; i < s.points.count; i++) {
+            NSPoint pt = s.points[i].pointValue;
+            s.points[i] = [NSValue valueWithPoint:NSMakePoint(MIN(1.0, MAX(0.0, pt.x + d.x)),
+                                                              MIN(1.0, MAX(0.0, pt.y + d.y)))];
+        }
+    }
+}
 - (void)mouseDown:(NSEvent *)event {
     [self commitInlineText];
     if (!self.image)
@@ -1603,6 +1874,23 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
             [self setZoomScale:2.5 aroundViewPoint:p];
         return;
     }
+    if (self.tool == ARMarkupToolNone && !self.spacePanHeld) {
+        ARMarkupShape *hit = [self hitShapeAtViewPoint:p];
+        if (hit) {
+            [self.window makeFirstResponder:self];
+            self.selectedShape = hit;
+            self.draggingShape = YES;
+            self.draggedShapeMoved = NO;
+            self.dragStartSnapshot = [self snapshotShapes];
+            self.dragShapeLastNorm = [self normFromViewPoint:p];
+            [self setNeedsDisplay:YES];
+            return;
+        }
+        if (self.selectedShape) {
+            self.selectedShape = nil;
+            [self setNeedsDisplay:YES];
+        }
+    }
     if ((self.spacePanHeld || self.tool == ARMarkupToolNone) && [self canPan]) {
         [self.window makeFirstResponder:self];
         [self beginPanAtEvent:event];
@@ -1610,6 +1898,7 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     }
     if (self.tool == ARMarkupToolNone)
         return;
+    self.selectedShape = nil;
     if (!NSPointInRect(p, NSInsetRect([self imageDrawRect], -10, -10)))
         return;
     if (self.tool != ARMarkupToolText)
@@ -1641,11 +1930,13 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
         return;
     }
     if (self.tool == ARMarkupToolPin) {
+        [self recordUndoSnapshot];
         ARMarkupShape *pin = [ARMarkupShape new];
         pin.tool = ARMarkupToolPin;
         pin.startNorm = norm;
         pin.endNorm = norm;
         pin.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+        pin.strokeWeight = self.strokeWeight > 0 ? self.strokeWeight : 1.0;
         pin.stepNumber = [self nextPinNumber];
         [self.shapes addObject:pin];
         [self setNeedsDisplay:YES];
@@ -1658,6 +1949,7 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     s.startNorm = norm;
     s.endNorm = norm;
     s.color = self.strokeColor ?: [NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:1.0];
+    s.strokeWeight = self.strokeWeight > 0 ? self.strokeWeight : 1.0;
     if (self.tool == ARMarkupToolPen) {
         s.points = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:norm]];
     }
@@ -1667,6 +1959,17 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
 - (void)mouseDragged:(NSEvent *)event {
     if (self.isPanning) {
         [self updatePanAtEvent:event];
+        return;
+    }
+    if (self.draggingShape && self.selectedShape) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        NSPoint cur = [self normFromViewPoint:p];
+        NSPoint d = NSMakePoint(cur.x - self.dragShapeLastNorm.x, cur.y - self.dragShapeLastNorm.y);
+        if (fabs(d.x) > 0.0005 || fabs(d.y) > 0.0005)
+            self.draggedShapeMoved = YES;
+        [self translateShape:self.selectedShape byNormDelta:d];
+        self.dragShapeLastNorm = cur;
+        [self setNeedsDisplay:YES];
         return;
     }
     if (!self.activeShape)
@@ -1689,6 +1992,16 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
         [self endPan];
         return;
     }
+    if (self.draggingShape) {
+        self.draggingShape = NO;
+        if (self.draggedShapeMoved && self.dragStartSnapshot)
+            [self pushUndoSnapshot:self.dragStartSnapshot];
+        self.dragStartSnapshot = nil;
+        self.draggedShapeMoved = NO;
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+        return;
+    }
     if (!self.activeShape)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
@@ -1706,6 +2019,7 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
         keep = viewDist > 5.0 || hypot(dx, dy) > 0.015;
     }
     if (keep) {
+        [self recordUndoSnapshot];
         [self.shapes addObject:self.activeShape];
         if (self.onChange)
             self.onChange(self.shapes.count);
@@ -1714,8 +2028,44 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
     [self setNeedsDisplay:YES];
 }
 - (void)undoLast {
-    if (self.shapes.count) {
+    if (self.undoStack.count) {
+        [self.redoStack addObject:[self snapshotShapes]];
+        NSArray<ARMarkupShape *> *prev = self.undoStack.lastObject;
+        [self.undoStack removeLastObject];
+        self.selectedShape = nil;
+        [self.shapes setArray:prev];
+        [self setNeedsDisplay:YES];
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+    } else if (self.shapes.count) {
+        [self.redoStack addObject:[self snapshotShapes]];
+        ARMarkupShape *popped = self.shapes.lastObject;
+        if (self.selectedShape == popped) self.selectedShape = nil;
         [self.shapes removeLastObject];
+        [self setNeedsDisplay:YES];
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+    }
+}
+- (void)redoLast {
+    if (self.redoStack.count) {
+        [self.undoStack addObject:[self snapshotShapes]];
+        NSArray<ARMarkupShape *> *next = self.redoStack.lastObject;
+        [self.redoStack removeLastObject];
+        self.selectedShape = nil;
+        [self.shapes setArray:next];
+        [self setNeedsDisplay:YES];
+        if (self.onChange)
+            self.onChange(self.shapes.count);
+    }
+}
+- (void)deleteSelectedShape {
+    if (!self.selectedShape) return;
+    NSUInteger idx = [self.shapes indexOfObjectIdenticalTo:self.selectedShape];
+    if (idx != NSNotFound) {
+        [self recordUndoSnapshot];
+        [self.shapes removeObjectAtIndex:idx];
+        self.selectedShape = nil;
         [self setNeedsDisplay:YES];
         if (self.onChange)
             self.onChange(self.shapes.count);
@@ -1723,13 +2073,17 @@ static const CGFloat kARMarkupMaxZoom = 8.0;
 }
 - (void)clearAll {
     if (self.shapes.count) {
+        [self recordUndoSnapshot];
+        self.selectedShape = nil;
         [self.shapes removeAllObjects];
         [self setNeedsDisplay:YES];
         if (self.onChange)
             self.onChange(0);
     }
 }
-+ (void)drawShape:(ARMarkupShape *)s inRect:(NSRect)ir lineScale:(CGFloat)scale {
++ (void)drawShape:(ARMarkupShape *)s inRect:(NSRect)ir lineScale:(CGFloat)baseScale {
+    CGFloat wMul = (s.strokeWeight > 0.2 && s.strokeWeight < 3.0) ? s.strokeWeight : 1.0;
+    CGFloat scale = baseScale * wMul;
     NSPoint a = NSMakePoint(ir.origin.x + s.startNorm.x * ir.size.width,
                             ir.origin.y + s.startNorm.y * ir.size.height);
     NSPoint b = NSMakePoint(ir.origin.x + s.endNorm.x * ir.size.width,
@@ -1925,6 +2279,15 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
             [ARMarkupCanvas drawShape:s inRect:ir lineScale:screenScale];
         if (self.activeShape)
             [ARMarkupCanvas drawShape:self.activeShape inRect:ir lineScale:screenScale];
+        if (self.selectedShape && [self.shapes containsObject:self.selectedShape]) {
+            NSRect sb = [self viewBoundsForShape:self.selectedShape inRect:ir];
+            NSBezierPath *selP = [NSBezierPath bezierPathWithRoundedRect:sb xRadius:5 yRadius:5];
+            CGFloat dash[2] = {4.0, 3.0};
+            [selP setLineDash:dash count:2 phase:0];
+            selP.lineWidth = 1.4;
+            [arAccentBlue() setStroke];
+            [selP stroke];
+        }
         [NSGraphicsContext restoreGraphicsState];
 
         [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.16 : 0.09] setStroke];
@@ -1983,28 +2346,80 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
 }
 @end
 
-// Interactive Before/After visual verification slider + Diff Heatmap canvas.
+// Interactive Before/After visual verification slider + Side-by-Side + Diff Heatmap + Zoom/Pan canvas.
 @interface ARCompareView : NSView
 @property(strong) NSImage *beforeImage;
 @property(strong) NSImage *afterImage;
 @property(strong) NSImage *diffImage;
 @property(nonatomic) CGFloat splitPos;
 @property BOOL showDiff;
+@property BOOL sideBySide;
+@property(nonatomic) CGFloat zoomScale;
+@property(nonatomic) NSPoint panOffset;
+- (void)resetZoom;
 @end
 @implementation ARCompareView
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         _splitPos = 0.5;
+        _zoomScale = 1.0;
+        _panOffset = NSZeroPoint;
         [self setAccessibilityElement:YES];
         self.accessibilityRole=NSAccessibilitySliderRole;
         self.accessibilityLabel=L(@"修改前后对比", @"Before and after comparison");
-        self.accessibilityHelp=L(@"方向键移动分界线，空格切换两侧。", @"Use arrows to move the divider and Space to switch sides.");
+        self.accessibilityHelp=L(@"方向键移动分界线，空格切换两侧，双指捏合可放大查看细节。", @"Use arrows to move the divider, Space to switch sides, pinch to zoom.");
         self.accessibilityMinValue=@0;
         self.accessibilityMaxValue=@100;
         self.accessibilityValue=@50;
     }
     return self;
+}
+- (void)resetZoom {
+    _zoomScale = 1.0;
+    _panOffset = NSZeroPoint;
+    [self setNeedsDisplay:YES];
+}
+- (void)setZoomScale:(CGFloat)zoomScale {
+    _zoomScale = MAX(1.0, MIN(6.0, zoomScale));
+    if (_zoomScale <= 1.01) {
+        _zoomScale = 1.0;
+        _panOffset = NSZeroPoint;
+    }
+    [self setNeedsDisplay:YES];
+}
+- (void)magnifyWithEvent:(NSEvent *)event {
+    self.zoomScale = self.zoomScale * MAX(0.6, MIN(1.8, 1.0 + event.magnification));
+}
+- (void)smartMagnifyWithEvent:(NSEvent *)event {
+    self.zoomScale = (self.zoomScale > 1.05) ? 1.0 : 2.5;
+}
+- (void)scrollWheel:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if ((mods & (NSEventModifierFlagCommand | NSEventModifierFlagOption)) || !event.hasPreciseScrollingDeltas) {
+        CGFloat dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY * 10.0;
+        if (fabs(dy) < 0.01) return;
+        self.zoomScale = self.zoomScale * MAX(0.75, MIN(1.35, exp(dy * 0.01)));
+        return;
+    }
+    if (self.zoomScale > 1.01) {
+        NSRect base = [self baseImageFitRect];
+        CGFloat maxX = MAX(0.0, base.size.width * (self.zoomScale - 1.0) * 0.5);
+        CGFloat maxY = MAX(0.0, base.size.height * (self.zoomScale - 1.0) * 0.5);
+        _panOffset = NSMakePoint(MAX(-maxX, MIN(maxX, _panOffset.x + event.scrollingDeltaX)),
+                                 MAX(-maxY, MIN(maxY, _panOffset.y - event.scrollingDeltaY)));
+        [self setNeedsDisplay:YES];
+    }
+}
+- (NSRect)baseImageFitRect {
+    NSImage *ref = self.afterImage ?: self.beforeImage;
+    if (!ref || ref.size.width <= 0 || ref.size.height <= 0)
+        return NSInsetRect(self.bounds, 12, 12);
+    NSRect b = NSInsetRect(self.bounds, 14, 14);
+    CGFloat s = MIN(b.size.width / ref.size.width, b.size.height / ref.size.height);
+    CGFloat w = ref.size.width * s, h = ref.size.height * s;
+    return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
+                      b.origin.y + (b.size.height - h) * 0.5, w, h);
 }
 - (void)setSplitPos:(CGFloat)pos {
     _splitPos=MIN(1,MAX(0,pos));
@@ -2023,7 +2438,7 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
     return YES;
 }
 - (void)keyDown:(NSEvent *)e {
-    if (self.showDiff) { [super keyDown:e]; return; }
+    if (self.showDiff || self.sideBySide) { [super keyDown:e]; return; }
     CGFloat step=(e.modifierFlags & NSEventModifierFlagShift) ? .1 : .02;
     switch (e.keyCode) {
         case kVK_LeftArrow: self.splitPos-=step; break;
@@ -2042,20 +2457,18 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
 }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds
-                 cursor:self.showDiff ? NSCursor.arrowCursor : NSCursor.resizeLeftRightCursor];
+                 cursor:(self.showDiff || self.sideBySide) ? NSCursor.arrowCursor : NSCursor.resizeLeftRightCursor];
 }
 - (NSRect)imageFitRect {
-    NSImage *ref = self.afterImage ?: self.beforeImage;
-    if (!ref || ref.size.width <= 0 || ref.size.height <= 0)
-        return NSInsetRect(self.bounds, 12, 12);
-    NSRect b = NSInsetRect(self.bounds, 14, 14);
-    CGFloat s = MIN(b.size.width / ref.size.width, b.size.height / ref.size.height);
-    CGFloat w = ref.size.width * s, h = ref.size.height * s;
-    return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
-                      b.origin.y + (b.size.height - h) * 0.5, w, h);
+    NSRect base = [self baseImageFitRect];
+    if (_zoomScale <= 1.01) return base;
+    CGFloat w = base.size.width * _zoomScale;
+    CGFloat h = base.size.height * _zoomScale;
+    return NSMakeRect(NSMidX(base) + _panOffset.x - w * 0.5,
+                      NSMidY(base) + _panOffset.y - h * 0.5, w, h);
 }
 - (void)updateSplitFromEvent:(NSEvent *)event {
-    if (self.showDiff)
+    if (self.showDiff || self.sideBySide)
         return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     NSRect ir = [self imageFitRect];
@@ -2066,6 +2479,10 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
 }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
+    if (event.clickCount == 2 && self.zoomScale > 1.05) {
+        [self resetZoom];
+        return;
+    }
     [self updateSplitFromEvent:event];
 }
 - (void)mouseDragged:(NSEvent *)event {
@@ -2091,6 +2508,59 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
     NSRectFill(self.bounds);
     [arDotGridPatternColor(dark) setFill];
     NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
+
+    if (self.sideBySide && !self.showDiff) {
+        NSRect avail = NSInsetRect(self.bounds, 12, 12);
+        CGFloat halfW = floor((avail.size.width - 10.0) * 0.5);
+        CGFloat z = MAX(1.0, self.zoomScale);
+        for (int i = 0; i < 2; i++) {
+            NSImage *im = i ? self.afterImage : self.beforeImage;
+            NSRect box = NSMakeRect(avail.origin.x + i * (halfW + 10.0), avail.origin.y, halfW, avail.size.height);
+            NSRect fitR = box;
+            if (im && im.size.width > 0 && im.size.height > 0) {
+                CGFloat sc = MIN(box.size.width / im.size.width, box.size.height / im.size.height);
+                CGFloat fw = im.size.width * sc, fh = im.size.height * sc;
+                fitR = NSMakeRect(box.origin.x + (box.size.width - fw) * 0.5,
+                                  box.origin.y + (box.size.height - fh) * 0.5, fw, fh);
+            }
+            NSRect frameR = (z > 1.01) ? box : fitR;
+            CGFloat dw = fitR.size.width * z, dh = fitR.size.height * z;
+            CGFloat maxPanX = MAX(0.0, (dw - frameR.size.width) * 0.5);
+            CGFloat maxPanY = MAX(0.0, (dh - frameR.size.height) * 0.5);
+            CGFloat px = MAX(-maxPanX, MIN(maxPanX, self.panOffset.x));
+            CGFloat py = MAX(-maxPanY, MIN(maxPanY, self.panOffset.y));
+            NSRect drawR = NSMakeRect(NSMidX(frameR) + px - dw * 0.5,
+                                      NSMidY(frameR) + py - dh * 0.5, dw, dh);
+            [NSGraphicsContext saveGraphicsState];
+            NSShadow *ssh = [NSShadow new];
+            ssh.shadowBlurRadius = 10.0;
+            ssh.shadowOffset = NSMakeSize(0, -3);
+            ssh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.34 : 0.16];
+            [ssh set];
+            [arCardBg() setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:frameR xRadius:7 yRadius:7] fill];
+            [NSGraphicsContext restoreGraphicsState];
+            [NSGraphicsContext saveGraphicsState];
+            [[NSBezierPath bezierPathWithRoundedRect:frameR xRadius:7 yRadius:7] addClip];
+            if (im) [im drawInRect:drawR fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+            [NSGraphicsContext restoreGraphicsState];
+            [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.16 : 0.10] setStroke];
+            NSBezierPath *srim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(frameR, 0.5, 0.5) xRadius:7 yRadius:7];
+            srim.lineWidth = 1.0;
+            [srim stroke];
+            [self drawLabel:(i ? (arUseEnglish() ? @"After" : @"修改后") : (arUseEnglish() ? @"Before" : @"修改前"))
+                    atPoint:NSMakePoint(frameR.origin.x + 8, NSMaxY(frameR) - 28)];
+        }
+        if (z > 1.05) {
+            NSString *zLbl = [NSString stringWithFormat:@"%ld%%", (long)llround(z * 100.0)];
+            [self drawLabel:zLbl atPoint:NSMakePoint(self.bounds.size.width - 54, 10)];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        [arCardBorder() setStroke];
+        stagePath.lineWidth = 1.0;
+        [stagePath stroke];
+        return;
+    }
 
     NSRect ir = [self imageFitRect];
     [NSGraphicsContext saveGraphicsState];
@@ -2185,6 +2655,10 @@ static NSColor *arDotGridPatternColor(BOOL dark) {
         CGFloat afterW = ceil([afterLbl sizeWithAttributes:@{NSFontAttributeName : lf}].width) + 14;
         [self drawLabel:beforeLbl atPoint:NSMakePoint(ir.origin.x + 8, NSMaxY(ir) - 28)];
         [self drawLabel:afterLbl atPoint:NSMakePoint(NSMaxX(ir) - afterW - 8, NSMaxY(ir) - 28)];
+    }
+    if (self.zoomScale > 1.05) {
+        NSString *zLbl = [NSString stringWithFormat:@"%ld%%", (long)llround(self.zoomScale * 100.0)];
+        [self drawLabel:zLbl atPoint:NSMakePoint(self.bounds.size.width - 54, 10)];
     }
     [NSGraphicsContext restoreGraphicsState];
     [arCardBorder() setStroke];
@@ -2309,6 +2783,757 @@ static NSImage *cropImageProportional(NSImage *srcImg, NSRect normRect) {
     [path setLineDash:dash count:2 phase:0];
     [[NSColor colorWithRed:0.937 green:0.267 blue:0.267 alpha:0.92] setStroke];
     [path stroke];
+}
+@end
+
+static CGFloat arMeasurePillWidth(NSString *text, CGFloat minW) {
+    NSFont *f = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    CGFloat w = ceil([(text ?: @"") sizeWithAttributes:@{NSFontAttributeName : f}].width);
+    return MAX(minW, w + 18.0);
+}
+
+static NSImage *arAppBrandIcon(void) {
+    static NSImage *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      cached = [NSImage imageWithSize:NSMakeSize(64, 64)
+                              flipped:NO
+                       drawingHandler:^BOOL(NSRect r) {
+                         NSRect b = NSInsetRect(r, 3.0, 3.0);
+                         NSBezierPath *sq = [NSBezierPath bezierPathWithRoundedRect:b xRadius:14.0 yRadius:14.0];
+                         NSGradient *grad = [[NSGradient alloc]
+                             initWithStartingColor:[NSColor colorWithRed:0.231 green:0.510 blue:0.980 alpha:1.0]
+                                       endingColor:[NSColor colorWithRed:0.294 green:0.267 blue:0.882 alpha:1.0]];
+                         [grad drawInBezierPath:sq angle:-90.0];
+                         [[NSColor colorWithWhite:1.0 alpha:0.28] setStroke];
+                         sq.lineWidth = 1.2;
+                         [sq stroke];
+                         NSImageSymbolConfiguration *cfg =
+                             [NSImageSymbolConfiguration configurationWithPointSize:28.0 weight:NSFontWeightSemibold];
+                         NSImage *sym = [[NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:nil]
+                             imageWithSymbolConfiguration:cfg];
+                         if (sym) {
+                             NSImage *wSym = [sym copy];
+                             [wSym lockFocus];
+                             [NSColor.whiteColor set];
+                             NSRectFillUsingOperation(NSMakeRect(0, 0, wSym.size.width, wSym.size.height),
+                                                      NSCompositingOperationSourceAtop);
+                             [wSym unlockFocus];
+                             [wSym drawInRect:NSMakeRect(floor((r.size.width - wSym.size.width) * 0.5),
+                                                         floor((r.size.height - wSym.size.height) * 0.5),
+                                                         wSym.size.width, wSym.size.height)
+                                     fromRect:NSZeroRect
+                                    operation:NSCompositingOperationSourceOver
+                                     fraction:1.0];
+                         }
+                         return YES;
+                       }];
+    });
+    return cached;
+}
+
+// Unified focus-ring & error-state text container matching ARSearchBar craft.
+@interface ARInputBox : ARDynamicBox
+@property(nonatomic) BOOL focused;
+@property(nonatomic) BOOL errorState;
+@end
+@implementation ARInputBox
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.cornerRadius = 10.0;
+        self.borderWidth = 1.0;
+        self.bgColor = arCardBg();
+        self.borderColor = arCardBorder();
+    }
+    return self;
+}
+- (void)setFocused:(BOOL)focused {
+    if (_focused == focused) return;
+    _focused = focused;
+    [self setNeedsDisplay:YES];
+}
+- (void)setErrorState:(BOOL)errorState {
+    if (_errorState == errorState) return;
+    _errorState = errorState;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect b = NSInsetRect(self.bounds, 1.0, 1.0);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:self.cornerRadius yRadius:self.cornerRadius];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowBlurRadius = self.focused ? 4.0 : 2.5;
+    sh.shadowOffset = NSMakeSize(0, -1.0);
+    sh.shadowColor = self.errorState
+                         ? [NSColor.systemRedColor colorWithAlphaComponent:0.22]
+                         : (self.focused ? [arAccentBlue() colorWithAlphaComponent:dark ? 0.26 : 0.16]
+                                         : [NSColor colorWithWhite:0 alpha:dark ? 0.22 : 0.04]);
+    [sh set];
+    [(self.bgColor ?: arCardBg()) setFill];
+    [path fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    if (self.errorState) {
+        [NSColor.systemRedColor setStroke];
+        path.lineWidth = 1.5;
+    } else if (self.focused) {
+        [[arAccentBlue() colorWithAlphaComponent:dark ? 0.78 : 0.62] setStroke];
+        path.lineWidth = 1.5;
+    } else {
+        [(self.borderColor ?: arCardBorder()) setStroke];
+        path.lineWidth = 1.0;
+    }
+    [path stroke];
+}
+@end
+
+// Adaptive Craft checkbox (zero legacy NSButton Dark Mode washout, full NSButton state/performClick parity).
+@interface ARCheckboxButton : NSButton
+@property BOOL hovered;
+@end
+@implementation ARCheckboxButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self setButtonType:NSButtonTypeSwitch];
+        self.bordered = NO;
+    }
+    return self;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (NSRect)focusRingMaskBounds {
+    CGFloat h = self.bounds.size.height;
+    return NSMakeRect(1.0, floor((h - 16.0) * 0.5), 16.0, 16.0);
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:[self focusRingMaskBounds] xRadius:4.5 yRadius:4.5] fill];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *t in self.trackingAreas)
+        [self removeTrackingArea:t];
+    [self addTrackingArea:[[NSTrackingArea alloc]
+                              initWithRect:NSZeroRect
+                                   options:NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
+                                           NSTrackingActiveAlways
+                                     owner:self
+                                  userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e {
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)e {
+    self.hovered = NO;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    CGFloat h = self.bounds.size.height;
+    CGFloat boxSz = 16.0;
+    NSRect boxR = NSMakeRect(1.0, floor((h - boxSz) * 0.5), boxSz, boxSz);
+    NSBezierPath *boxP = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(boxR, 0.5, 0.5)
+                                                         xRadius:4.5
+                                                         yRadius:4.5];
+    BOOL checked = self.state == NSControlStateValueOn || self.state == NSControlStateValueMixed;
+    if (checked) {
+        NSGradient *g = [[NSGradient alloc] initWithStartingColor:arAccentBlueTop() endingColor:arAccentBlueBottom()];
+        [g drawInBezierPath:boxP angle:self.isFlipped ? 90.0 : -90.0];
+        [[NSColor colorWithRed:0.06 green:0.20 blue:0.65 alpha:0.32] setStroke];
+        boxP.lineWidth = 0.85;
+        [boxP stroke];
+        NSString *symName = (self.state == NSControlStateValueMixed) ? @"minus" : @"checkmark";
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:9.5 weight:NSFontWeightBold];
+        NSImage *raw = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+        if (raw) {
+            NSImage *glyph = [raw copy];
+            [glyph lockFocus];
+            [NSColor.whiteColor set];
+            NSRectFillUsingOperation(NSMakeRect(0, 0, glyph.size.width, glyph.size.height),
+                                     NSCompositingOperationSourceAtop);
+            [glyph unlockFocus];
+            [glyph drawInRect:NSMakeRect(floor(NSMidX(boxR) - glyph.size.width * 0.5),
+                                         floor(NSMidY(boxR) - glyph.size.height * 0.5),
+                                         glyph.size.width, glyph.size.height)
+                     fromRect:NSZeroRect
+                    operation:NSCompositingOperationSourceOver
+                     fraction:1.0
+               respectFlipped:YES
+                        hints:nil];
+        }
+    } else {
+        [(self.hovered ? arHoverSurface() : arCardBg()) setFill];
+        [boxP fill];
+        [(self.hovered ? arCardBorderHover() : arDynamicColor([NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.18],
+                                                              [NSColor colorWithWhite:1.0 alpha:0.22])) setStroke];
+        boxP.lineWidth = 1.0;
+        [boxP stroke];
+    }
+    NSString *lbl = self.title ?: @"";
+    if (lbl.length) {
+        NSFont *font = self.font ?: [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+        ps.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *attrs = @{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : self.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor,
+            NSParagraphStyleAttributeName : ps,
+        };
+        NSSize sz = [lbl sizeWithAttributes:attrs];
+        CGFloat tx = NSMaxX(boxR) + 8.0;
+        CGFloat ty = floor((h - sz.height) * 0.5) - 0.5;
+        [lbl drawInRect:NSMakeRect(tx, ty, MAX(8.0, self.bounds.size.width - tx - 2.0), ceil(sz.height) + 1.0)
+         withAttributes:attrs];
+    }
+}
+@end
+
+// Reusable Craft segmented pill control (replaces raw legacy NSSegmentedControl everywhere).
+@interface ARSegmentedControl : ARDynamicBox
+@property(nonatomic) NSInteger selectedSegment;
+@property(nonatomic) BOOL enabled;
+@property(weak) id target;
+@property SEL action;
+@property(strong) NSMutableArray<ARActionButton *> *segmentButtons;
++ (instancetype)segmentedWithLabels:(NSArray<NSString *> *)labels
+                              frame:(NSRect)frame
+                             target:(id)target
+                             action:(SEL)action;
+@end
+@implementation ARSegmentedControl
++ (instancetype)segmentedWithLabels:(NSArray<NSString *> *)labels
+                              frame:(NSRect)frame
+                             target:(id)target
+                             action:(SEL)action {
+    ARSegmentedControl *seg = [[ARSegmentedControl alloc] initWithFrame:frame];
+    seg.flippedCoords = YES;
+    seg.cornerRadius = 8.5;
+    seg.bgColor = arSubtleSurface();
+    seg.borderColor = arCardBorder();
+    seg.borderWidth = 0.85;
+    seg.blockWindowDrag = YES;
+    seg.accessibilityRole = NSAccessibilityRadioGroupRole;
+    seg.target = target;
+    seg.action = action;
+    seg->_enabled = YES;
+    seg.segmentButtons = [NSMutableArray array];
+    NSUInteger count = MAX(1, labels.count);
+    CGFloat innerW = frame.size.width - 6.0;
+    CGFloat btnH = MAX(18.0, frame.size.height - 6.0);
+    CGFloat eachW = floor(innerW / (CGFloat)count);
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        CGFloat w = (i + 1 == labels.count) ? (innerW - eachW * (CGFloat)i) : eachW;
+        ARActionButton *btn = [[ARActionButton alloc] initWithFrame:NSMakeRect(3.0 + eachW * (CGFloat)i, 3.0, w, btnH)];
+        btn.title = labels[i];
+        btn.tag = (NSInteger)i;
+        btn.target = seg;
+        btn.action = @selector(segmentClicked:);
+        btn.cornerRadius = 6.0;
+        [seg addSubview:btn];
+        [seg.segmentButtons addObject:btn];
+    }
+    [seg refreshSegments];
+    return seg;
+}
+- (void)setSelectedSegment:(NSInteger)selectedSegment {
+    _selectedSegment = selectedSegment;
+    [self refreshSegments];
+}
+- (void)setEnabled:(BOOL)enabled {
+    _enabled = enabled;
+    for (ARActionButton *btn in self.segmentButtons) {
+        btn.enabled = enabled;
+        [btn setNeedsDisplay:YES];
+    }
+}
+- (void)refreshSegments {
+    for (ARActionButton *btn in self.segmentButtons) {
+        BOOL sel = (btn.tag == _selectedSegment);
+        btn.btnStyle = sel ? ARBtnSubtle : ARBtnGhost;
+        btn.activeState = sel;
+        btn.accessibilityRole = NSAccessibilityRadioButtonRole;
+        btn.accessibilityValue = @(sel);
+        btn.font = [NSFont systemFontOfSize:11.5 weight:sel ? NSFontWeightSemibold : NSFontWeightMedium];
+        [btn setNeedsDisplay:YES];
+    }
+}
+- (void)segmentClicked:(ARActionButton *)sender {
+    if (!_enabled) return;
+    if (_selectedSegment == sender.tag) return;
+    _selectedSegment = sender.tag;
+    [self refreshSegments];
+    if (self.target && self.action) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [self.target performSelector:self.action withObject:self];
+#pragma clang diagnostic pop
+    }
+}
+@end
+
+static NSAlert *arMakeAlert(void) {
+    NSAlert *a = [NSAlert new];
+    a.icon = arAppBrandIcon();
+    a.window.appearance = NSApp.effectiveAppearance;
+    return a;
+}
+
+static NSString *arPlural(NSInteger count, NSString *singular, NSString *plural) {
+    return [NSString stringWithFormat:@"%ld %@", (long)count, count == 1 ? singular : plural];
+}
+
+static NSString *arLocalizedAgentMode(NSDictionary *agent) {
+    if (![agent isKindOfClass:NSDictionary.class]) return @"";
+    if (!arUseEnglish()) return agent[@"mode"] ?: @"";
+    NSString *en = [agent[@"mode_en"] isKindOfClass:NSString.class] ? agent[@"mode_en"] : nil;
+    if (en.length) return en;
+    NSString *raw = [agent[@"mode"] isKindOfClass:NSString.class] ? agent[@"mode"] : @"";
+    if (!raw.length) return @"";
+    NSDictionary<NSString *, NSString *> *map = @{
+        @"原对话" : @"Native chat",
+        @"对话队列 / 续接" : @"Chat queue / Resume",
+        @"原终端直投 / 桌面队列" : @"Live terminal / Desktop queue",
+        @"原终端直投 / 续接" : @"Live terminal / Resume",
+        @"原终端直投 / GUI 接口" : @"Live terminal / GUI",
+        @"在线发送 / 续接" : @"Live send / Resume",
+        @"在线发送 / 启动" : @"Live send / Launch",
+        @"终端续接" : @"Terminal resume",
+        @"本地服务" : @"Local server",
+        @"复制" : @"Copy",
+        @"任意本机 Agent" : @"Any local agent",
+    };
+    if (map[raw]) return map[raw];
+    if ([raw hasPrefix:@"在线接收 · 剩余 "]) {
+        NSString *tail = [raw substringFromIndex:[@"在线接收 · 剩余 " length]];
+        return [NSString stringWithFormat:@"Live inbox · %@ left", tail];
+    }
+    return [raw stringByReplacingOccurrencesOfString:@"、" withString:@", "];
+}
+
+// Custom Craft toggle switch (guarantees crisp Light/Dark & disabled contrast matching ARSegmentedControl).
+@interface ARSwitch : NSButton
+@property BOOL hovered;
+@end
+@implementation ARSwitch
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self setButtonType:NSButtonTypeSwitch];
+        self.bordered = NO;
+        self.title = @"";
+    }
+    return self;
+}
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (NSRect)trackRect {
+    CGFloat w = 40.0, h = 22.0;
+    return NSMakeRect(floor((self.bounds.size.width - w) * 0.5),
+                      floor((self.bounds.size.height - h) * 0.5), w, h);
+}
+- (NSRect)focusRingMaskBounds {
+    return [self trackRect];
+}
+- (void)drawFocusRingMask {
+    NSRect tr = [self trackRect];
+    [[NSBezierPath bezierPathWithRoundedRect:tr xRadius:tr.size.height * 0.5 yRadius:tr.size.height * 0.5] fill];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *t in self.trackingAreas)
+        [self removeTrackingArea:t];
+    [self addTrackingArea:[[NSTrackingArea alloc]
+                              initWithRect:NSZeroRect
+                                   options:NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
+                                           NSTrackingActiveAlways
+                                     owner:self
+                                  userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e { self.hovered = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)e { self.hovered = NO; [self setNeedsDisplay:YES]; }
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    BOOL on = self.state == NSControlStateValueOn;
+    NSRect track = [self trackRect];
+    CGFloat h = track.size.height;
+    NSBezierPath *tp = [NSBezierPath bezierPathWithRoundedRect:track xRadius:h * 0.5 yRadius:h * 0.5];
+    CGFloat alpha = self.enabled ? 1.0 : (dark ? 0.58 : 0.64);
+    [NSGraphicsContext saveGraphicsState];
+    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
+    if (on) {
+        NSGradient *g = [[NSGradient alloc] initWithStartingColor:arAccentBlueTop() endingColor:arAccentBlueBottom()];
+        [g drawInBezierPath:tp angle:self.isFlipped ? 90.0 : -90.0];
+    } else {
+        NSColor *offBg = dark
+                             ? [NSColor colorWithWhite:1.0 alpha:(self.hovered && self.enabled ? 0.22 : 0.16)]
+                             : [NSColor colorWithRed:0.06 green:0.09 blue:0.18
+                                               alpha:(!self.enabled ? 0.16 : (self.hovered ? 0.18 : 0.13))];
+        [offBg setFill];
+        [tp fill];
+        NSColor *offBd = dark
+                             ? [NSColor colorWithWhite:1.0 alpha:0.16]
+                             : [NSColor colorWithRed:0.06 green:0.09 blue:0.18
+                                               alpha:(!self.enabled ? 0.26 : 0.14)];
+        [offBd setStroke];
+        tp.lineWidth = (!self.enabled && !dark) ? 1.0 : 0.85;
+        [tp stroke];
+    }
+    CGFloat knob = 18.0;
+    CGFloat kx = on ? (NSMaxX(track) - knob - 2.0) : (track.origin.x + 2.0);
+    NSRect kr = NSMakeRect(kx, track.origin.y + 2.0, knob, knob);
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *ksh = [NSShadow new];
+    ksh.shadowBlurRadius = 2.5;
+    ksh.shadowOffset = NSMakeSize(0, -0.75);
+    ksh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.35 : 0.22];
+    [ksh set];
+    [NSColor.whiteColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:kr] fill];
+    [NSGraphicsContext restoreGraphicsState];
+    if (!self.enabled && !dark) {
+        [[NSColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:0.24] setStroke];
+        NSBezierPath *krim = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(kr, 0.4, 0.4)];
+        krim.lineWidth = 0.85;
+        [krim stroke];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+// Crisp paper-framed page view (gives PDF/PPTX pages a clean shadow & 1px rim in both Light & Dark).
+@interface ARPageImageView : NSImageView
+@end
+@implementation ARPageImageView
+- (void)drawRect:(NSRect)dirtyRect {
+    NSImage *im = self.image;
+    if (!im || im.size.width <= 0 || im.size.height <= 0) return;
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect avail = NSInsetRect(self.bounds, 8.0, 8.0);
+    CGFloat sc = MIN(avail.size.width / im.size.width, avail.size.height / im.size.height);
+    CGFloat w = MAX(12.0, round(im.size.width * sc));
+    CGFloat h = MAX(12.0, round(im.size.height * sc));
+    NSRect pageR = NSMakeRect(round(avail.origin.x + (avail.size.width - w) * 0.5),
+                              round(avail.origin.y + (avail.size.height - h) * 0.5), w, h);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:pageR xRadius:4.0 yRadius:4.0];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowBlurRadius = 7.0;
+    sh.shadowOffset = NSMakeSize(0, -2.0);
+    sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.36 : 0.14];
+    [sh set];
+    [NSColor.whiteColor setFill];
+    [p fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [NSGraphicsContext saveGraphicsState];
+    [p addClip];
+    [im drawInRect:pageR fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+
+    NSColor *rimCol = dark ? [NSColor colorWithWhite:1.0 alpha:0.14]
+                           : [NSColor colorWithRed:0.05 green:0.08 blue:0.18 alpha:0.12];
+    [rimCol setStroke];
+    NSBezierPath *rim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(pageR, 0.5, 0.5) xRadius:4.0 yRadius:4.0];
+    rim.lineWidth = 1.0;
+    [rim stroke];
+}
+@end
+
+// Soft 3-stop bottom-edge scroll-fade overlay for scrollable cards (never blocks clicks, zero clipped-glyph peek).
+@interface ARScrollFadeView : NSView
+@property(strong) NSColor *fadeColor;
+@property CGFloat cornerRadius;
+@end
+@implementation ARScrollFadeView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _cornerRadius = 8.5;
+    }
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSColor *base = self.fadeColor ?: arCardBg();
+    NSGradient *grad = [[NSGradient alloc]
+        initWithColors:@[
+            [base colorWithAlphaComponent:1.0],
+            [base colorWithAlphaComponent:1.0],
+            [base colorWithAlphaComponent:0.65],
+            [base colorWithAlphaComponent:0.0],
+        ]
+           atLocations:(const CGFloat[]){0.0, 0.34, 0.66, 1.0}
+            colorSpace:NSColorSpace.sRGBColorSpace];
+    [NSGraphicsContext saveGraphicsState];
+    CGFloat r = MIN(self.cornerRadius, MIN(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5));
+    if (r > 0.5) {
+        NSRect b = self.bounds;
+        CGFloat x0 = NSMinX(b), x1 = NSMaxX(b), y0 = NSMinY(b), y1 = NSMaxY(b);
+        NSBezierPath *clip = [NSBezierPath bezierPath];
+        if (self.isFlipped) {
+            [clip moveToPoint:NSMakePoint(x0, y0)];
+            [clip lineToPoint:NSMakePoint(x1, y0)];
+            [clip lineToPoint:NSMakePoint(x1, y1 - r)];
+            [clip appendBezierPathWithArcFromPoint:NSMakePoint(x1, y1) toPoint:NSMakePoint(x1 - r, y1) radius:r];
+            [clip lineToPoint:NSMakePoint(x0 + r, y1)];
+            [clip appendBezierPathWithArcFromPoint:NSMakePoint(x0, y1) toPoint:NSMakePoint(x0, y1 - r) radius:r];
+        } else {
+            [clip moveToPoint:NSMakePoint(x0, y1)];
+            [clip lineToPoint:NSMakePoint(x1, y1)];
+            [clip lineToPoint:NSMakePoint(x1, y0 + r)];
+            [clip appendBezierPathWithArcFromPoint:NSMakePoint(x1, y0) toPoint:NSMakePoint(x1 - r, y0) radius:r];
+            [clip lineToPoint:NSMakePoint(x0 + r, y0)];
+            [clip appendBezierPathWithArcFromPoint:NSMakePoint(x0, y0) toPoint:NSMakePoint(x0, y0 + r) radius:r];
+        }
+        [clip closePath];
+        [clip addClip];
+    }
+    [grad drawInRect:self.bounds angle:self.isFlipped ? -90.0 : 90.0];
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+// CleanShot X / Capso-style visual video timeline with playhead, tabular timecode & draggable trim handles.
+@interface ARTimelineScrubber : NSView
+@property(nonatomic) double duration;
+@property(nonatomic) double currentTime;
+@property(nonatomic) double trimStart;
+@property(nonatomic) double trimEnd;
+@property NSInteger dragMode; // 0 = none, 1 = playhead, 2 = trimStart, 3 = trimEnd
+@property(copy) void (^onSeek)(double seconds);
+@property(copy) void (^onTrimChange)(double startSec, double endSec);
+@end
+static NSString *arFmtTime(double sec) {
+    if (!isfinite(sec) || sec < 0) sec = 0;
+    int mins = (int)(sec / 60.0);
+    double rem = sec - mins * 60.0;
+    return [NSString stringWithFormat:@"%02d:%04.1f", mins, rem];
+}
+@implementation ARTimelineScrubber
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _duration = 1.0;
+        _trimStart = 0.0;
+        _trimEnd = 1.0;
+        [self setAccessibilityElement:YES];
+        self.accessibilityRole = NSAccessibilitySliderRole;
+        self.accessibilityLabel = L(@"录屏时间轴", @"Recording timeline");
+        self.accessibilityHelp = L(@"左右方向键微调时间，按住 Shift 快进或快退，双击轨道重置裁剪。",
+                                   @"Use Left and Right arrows to seek, hold Shift for larger steps, or double-click to reset trim.");
+    }
+    return self;
+}
+- (id)accessibilityValue {
+    return [NSString stringWithFormat:@"%@ / %@", arFmtTime(self.currentTime), arFmtTime(self.duration)];
+}
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (NSRect)trackRect {
+    return NSMakeRect(8.0, 2.0, MAX(40.0, self.bounds.size.width - 16.0), 26.0);
+}
+- (NSRect)focusRingMaskBounds {
+    return [self trackRect];
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:[self trackRect] xRadius:7.0 yRadius:7.0] fill];
+}
+- (void)seekByDelta:(double)delta {
+    self.currentTime = MAX(0.0, MIN(MAX(0.1, self.duration), self.currentTime + delta));
+    if (self.onSeek) self.onSeek(self.currentTime);
+    NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+}
+- (BOOL)accessibilityPerformIncrement {
+    [self seekByDelta:0.5];
+    return YES;
+}
+- (BOOL)accessibilityPerformDecrement {
+    [self seekByDelta:-0.5];
+    return YES;
+}
+- (void)keyDown:(NSEvent *)event {
+    double step = (event.modifierFlags & NSEventModifierFlagShift) ? 2.0 : 0.5;
+    switch (event.keyCode) {
+        case kVK_LeftArrow: [self seekByDelta:-step]; return;
+        case kVK_RightArrow: [self seekByDelta:step]; return;
+        case kVK_Home:
+            self.currentTime = self.trimStart;
+            if (self.onSeek) self.onSeek(self.currentTime);
+            NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+            return;
+        case kVK_End:
+            self.currentTime = self.trimEnd;
+            if (self.onSeek) self.onSeek(self.currentTime);
+            NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+            return;
+        default:
+            [super keyDown:event];
+            return;
+    }
+}
+- (double)timeForX:(CGFloat)x {
+    NSRect tr = [self trackRect];
+    CGFloat norm = MAX(0.0, MIN(1.0, (x - tr.origin.x) / MAX(1.0, tr.size.width)));
+    return norm * MAX(0.1, self.duration);
+}
+- (CGFloat)xForTime:(double)t {
+    NSRect tr = [self trackRect];
+    double norm = MAX(0.0, MIN(1.0, t / MAX(0.1, self.duration)));
+    return tr.origin.x + (CGFloat)norm * tr.size.width;
+}
+- (void)setCurrentTime:(double)currentTime {
+    _currentTime = MAX(0.0, MIN(MAX(0.1, self.duration), currentTime));
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (event.clickCount == 2) {
+        self.trimStart = 0.0;
+        self.trimEnd = self.duration;
+        [self setNeedsDisplay:YES];
+        if (self.onTrimChange) self.onTrimChange(0.0, 0.0);
+        return;
+    }
+    CGFloat sx = [self xForTime:self.trimStart];
+    CGFloat ex = [self xForTime:self.trimEnd];
+    if (fabs(p.x - sx) <= 10.0 && fabs(p.x - sx) <= fabs(p.x - ex)) {
+        self.dragMode = 2;
+    } else if (fabs(p.x - ex) <= 10.0) {
+        self.dragMode = 3;
+    } else {
+        self.dragMode = 1;
+        self.currentTime = [self timeForX:p.x];
+        if (self.onSeek) self.onSeek(self.currentTime);
+    }
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.dragMode) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    double t = [self timeForX:p.x];
+    double minGap = MIN(0.2, self.duration * 0.1);
+    if (self.dragMode == 1) {
+        self.currentTime = t;
+        if (self.onSeek) self.onSeek(t);
+    } else if (self.dragMode == 2) {
+        self.trimStart = MAX(0.0, MIN(self.trimEnd - minGap, t));
+        self.currentTime = self.trimStart;
+        if (self.onSeek) self.onSeek(self.trimStart);
+        if (self.onTrimChange) self.onTrimChange(self.trimStart, self.trimEnd >= self.duration - 0.05 ? 0.0 : self.trimEnd);
+    } else if (self.dragMode == 3) {
+        self.trimEnd = MIN(self.duration, MAX(self.trimStart + minGap, t));
+        self.currentTime = self.trimEnd;
+        if (self.onSeek) self.onSeek(self.trimEnd);
+        if (self.onTrimChange) self.onTrimChange(self.trimStart, self.trimEnd >= self.duration - 0.05 ? 0.0 : self.trimEnd);
+    }
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseUp:(NSEvent *)event {
+    self.dragMode = 0;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = arIsDarkAppearance(self.effectiveAppearance);
+    NSRect tr = [self trackRect];
+    CGFloat labelY = NSMaxY(tr) + 4.0;
+    NSFont *mono = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    NSDictionary *leftAttrs = @{NSFontAttributeName : mono, NSForegroundColorAttributeName : NSColor.labelColor};
+    NSDictionary *rightAttrs = @{NSFontAttributeName : mono, NSForegroundColorAttributeName : NSColor.secondaryLabelColor};
+    NSString *curStr = arFmtTime(self.currentTime);
+    NSString *durStr = arFmtTime(self.duration);
+    [curStr drawAtPoint:NSMakePoint(tr.origin.x, labelY) withAttributes:leftAttrs];
+    NSSize dsz = [durStr sizeWithAttributes:rightAttrs];
+    [durStr drawAtPoint:NSMakePoint(NSMaxX(tr) - dsz.width, labelY) withAttributes:rightAttrs];
+
+    BOOL trimmed = (self.trimStart > 0.04 || self.trimEnd < self.duration - 0.04);
+    NSString *midStr = trimmed
+        ? [NSString stringWithFormat:L(@"裁剪 %@ – %@（双击重置）", @"Trim %@ – %@ (double-click reset)"),
+                                     arFmtTime(self.trimStart), arFmtTime(self.trimEnd)]
+        : L(@"拖动两端手柄可裁剪 · 点击滑轨预览", @"Drag edge handles to trim · Click track to scrub");
+    NSDictionary *midAttrs = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:10.5 weight:trimmed ? NSFontWeightSemibold : NSFontWeightRegular],
+        NSForegroundColorAttributeName : trimmed ? arAccentBlue() : NSColor.secondaryLabelColor,
+    };
+    NSSize msz = [midStr sizeWithAttributes:midAttrs];
+    [midStr drawAtPoint:NSMakePoint(floor(NSMidX(tr) - msz.width * 0.5), labelY + 0.5) withAttributes:midAttrs];
+
+    // Background filmstrip rail
+    NSBezierPath *rail = [NSBezierPath bezierPathWithRoundedRect:tr xRadius:7.0 yRadius:7.0];
+    [arSubtleSurface() setFill];
+    [rail fill];
+    [arCardBorder() setStroke];
+    rail.lineWidth = 1.0;
+    [rail stroke];
+
+    // Subtle tick marks inside track
+    [NSGraphicsContext saveGraphicsState];
+    [rail addClip];
+    [[NSColor.labelColor colorWithAlphaComponent:dark ? 0.08 : 0.07] setStroke];
+    NSInteger ticks = 24;
+    for (NSInteger i = 1; i < ticks; i++) {
+        CGFloat tx = tr.origin.x + tr.size.width * ((CGFloat)i / (CGFloat)ticks);
+        CGFloat th = (i % 4 == 0) ? 10.0 : 5.0;
+        NSBezierPath *tk = [NSBezierPath bezierPath];
+        [tk moveToPoint:NSMakePoint(tx, NSMidY(tr) - th * 0.5)];
+        [tk lineToPoint:NSMakePoint(tx, NSMidY(tr) + th * 0.5)];
+        tk.lineWidth = 1.0;
+        [tk stroke];
+    }
+
+    // Active trim range window
+    CGFloat sx = [self xForTime:self.trimStart];
+    CGFloat ex = [self xForTime:self.trimEnd];
+    NSRect activeR = NSMakeRect(sx, tr.origin.y + 1.0, MAX(12.0, ex - sx), tr.size.height - 2.0);
+    [[arAccentBlue() colorWithAlphaComponent:trimmed ? (dark ? 0.24 : 0.16) : (dark ? 0.12 : 0.08)] setFill];
+    NSRectFillUsingOperation(activeR, NSCompositingOperationSourceOver);
+
+    // Top & bottom trim accent rails
+    [arAccentBlue() setFill];
+    NSRectFill(NSMakeRect(activeR.origin.x, NSMaxY(tr) - 2.0, activeR.size.width, 2.0));
+    NSRectFill(NSMakeRect(activeR.origin.x, tr.origin.y, activeR.size.width, 2.0));
+
+    // Left & right trim handles
+    CGFloat hw = 8.0;
+    NSRect leftH = NSMakeRect(sx, tr.origin.y, hw, tr.size.height);
+    NSRect rightH = NSMakeRect(ex - hw, tr.origin.y, hw, tr.size.height);
+    [arAccentBlue() setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:leftH xRadius:4.0 yRadius:4.0] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:rightH xRadius:4.0 yRadius:4.0] fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.9] setFill];
+    NSRectFill(NSMakeRect(NSMidX(leftH) - 0.75, NSMidY(tr) - 5.0, 1.5, 10.0));
+    NSRectFill(NSMakeRect(NSMidX(rightH) - 0.75, NSMidY(tr) - 5.0, 1.5, 10.0));
+    [NSGraphicsContext restoreGraphicsState];
+
+    // Playhead indicator needle (clamped cleanly inside inner rail between trim handles)
+    CGFloat minPx = MIN(NSMaxX(tr) - hw - 2.0, MAX(tr.origin.x + hw + 2.0, sx + hw + 2.0));
+    CGFloat maxPx = MAX(minPx, MIN(NSMaxX(tr) - hw - 2.0, ex - hw - 2.0));
+    CGFloat px = MAX(minPx, MIN(maxPx, [self xForTime:self.currentTime]));
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *psh = [NSShadow new];
+    psh.shadowBlurRadius = 3.0;
+    psh.shadowOffset = NSZeroSize;
+    psh.shadowColor = [NSColor colorWithWhite:0 alpha:0.35];
+    [psh set];
+    [NSColor.whiteColor setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(px - 1.5, tr.origin.y - 1.5, 3.0, tr.size.height + 3.0)
+                                     xRadius:1.5 yRadius:1.5] fill];
+    [NSGraphicsContext restoreGraphicsState];
+    [[arAccentBlue() colorWithAlphaComponent:0.9] setStroke];
+    NSBezierPath *phBorder = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(px - 1.5, tr.origin.y - 1.5, 3.0, tr.size.height + 3.0)
+                                                             xRadius:1.5 yRadius:1.5];
+    phBorder.lineWidth = 0.75;
+    [phBorder stroke];
 }
 @end
 
@@ -2601,6 +3826,7 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
 
 @interface ARHotkeyRecorderButton : NSButton
 @property BOOL recordingHotkey;
+@property BOOL hovered;
 @property uint32_t currentKeyCode;
 @property uint32_t currentMods;
 @property(copy) void (^onRecord)(uint32_t keyCode, uint32_t mods);
@@ -2619,6 +3845,31 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
 }
 - (BOOL)mouseDownCanMoveWindow {
     return NO;
+}
+- (NSRect)focusRingMaskBounds {
+    return NSInsetRect(self.bounds, 0.75, 1.0);
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:[self focusRingMaskBounds] xRadius:7.5 yRadius:7.5] fill];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *t in self.trackingAreas)
+        [self removeTrackingArea:t];
+    [self addTrackingArea:[[NSTrackingArea alloc]
+                              initWithRect:NSZeroRect
+                                   options:NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
+                                           NSTrackingActiveAlways
+                                     owner:self
+                                  userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e {
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseExited:(NSEvent *)e {
+    self.hovered = NO;
+    [self setNeedsDisplay:YES];
 }
 - (void)refreshTitle {
     self.title = self.recordingHotkey
@@ -2644,10 +3895,10 @@ static void arSaveHotkey(NSString *prefKey, uint32_t keyCode, uint32_t mods) {
         sh.shadowOffset = NSMakeSize(0, -0.75);
         sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0.28 : 0.065];
         [sh set];
-        [arSubtleSurface() setFill];
+        [(self.hovered ? arHoverSurface() : arSubtleSurface()) setFill];
         [path fill];
         [NSGraphicsContext restoreGraphicsState];
-        [arCardBorder() setStroke];
+        [(self.hovered ? arCardBorderHover() : arCardBorder()) setStroke];
         path.lineWidth = 1.0;
         [path stroke];
     }

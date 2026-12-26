@@ -94,6 +94,19 @@ def scan():
                 if binary
                 else ("本地服务" if key == "opencode" and app else None)
             )
+            mode_en = (
+                {
+                    "t3": "Native chat",
+                    "codex": "Chat queue / Resume",
+                    "claude": "Live send / Resume",
+                    "opencode": "Live send / Resume",
+                    "gemini": "Live send / Launch",
+                    "pi": "Live send / Resume",
+                    "agy": "Live send / Resume",
+                }.get(key)
+                if binary
+                else ("Local server" if key == "opencode" and app else None)
+            )
             rows.append(
                 {
                     "id": key,
@@ -101,6 +114,7 @@ def scan():
                     "binary": binary,
                     "app": app,
                     "mode": mode or "复制",
+                    "mode_en": mode_en or "Copy",
                 }
             )
     return rows

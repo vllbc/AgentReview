@@ -11,9 +11,9 @@
     background.borderWidth=0.85;
     background.cornerRadius=10;
     [parent addSubview:background];
-    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSInsetRect(background.bounds,8,8)];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSInsetRect(background.bounds,6,6)];
     scroll.drawsBackground=NO;
-    scroll.hasVerticalScroller=NO;
+    scroll.hasVerticalScroller=YES;
     scroll.autohidesScrollers=YES;
     scroll.scrollerStyle=NSScrollerStyleOverlay;
     NSTextView *text=[[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
@@ -26,7 +26,7 @@
     text.maxSize=NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
     text.textContainer.containerSize=NSMakeSize(NSWidth(text.bounds),CGFLOAT_MAX);
     text.textContainer.widthTracksTextView=YES;
-    text.textContainerInset=NSMakeSize(4,6);
+    text.textContainerInset=NSMakeSize(6,10);
     text.accessibilityLabel=title;
     NSMutableAttributedString *rich=[NSMutableAttributedString new];
     NSMutableParagraphStyle *keyStyle=[NSMutableParagraphStyle new];
@@ -72,8 +72,36 @@
         }
     }
     [text.textStorage setAttributedString:rich];
+    [text.layoutManager ensureLayoutForTextContainer:text.textContainer];
+    [text sizeToFit];
     scroll.documentView=text;
     [background addSubview:scroll];
+    CGFloat contentH = NSHeight(text.frame);
+    CGFloat viewH = NSHeight(scroll.contentView.bounds);
+    if (contentH > viewH + 2.0) {
+        ARScrollFadeView *fade = [[ARScrollFadeView alloc]
+            initWithFrame:NSMakeRect(1.5, 1.5, NSWidth(background.bounds) - 3.0, 28.0)];
+        fade.fadeColor = arCardBg();
+        fade.cornerRadius = 8.5;
+        [background addSubview:fade];
+        scroll.contentView.postsBoundsChangedNotifications = YES;
+        __weak NSScrollView *wScroll = scroll;
+        __weak NSView *wFade = fade;
+        [NSNotificationCenter.defaultCenter addObserverForName:NSViewBoundsDidChangeNotification
+                                                        object:scroll.contentView
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) {
+                                                      NSScrollView *s = wScroll;
+                                                      NSView *f = wFade;
+                                                      if (!s || !f) return;
+                                                      NSRect vis = s.documentVisibleRect;
+                                                      CGFloat docH = NSHeight(s.documentView.bounds);
+                                                      f.hidden = (NSMaxY(vis) >= docH - 6.0);
+                                                    }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [wScroll flashScrollers];
+        });
+    }
 }
 
 - (NSString *)evidenceSummary:(NSDictionary *)row {
@@ -245,12 +273,12 @@
             NSMakeRect(20,h-85,w-40,17),11.5,NO);
     footHint.textColor = NSColor.tertiaryLabelColor;
     hairline(root,0,h-58,w);
-    actionBtn(root,L(@"精简整批",@"Minimize all"),NSMakeRect(20,h-44,142,31),self,@selector(finishEvidence:),
+    actionBtn(root,L(@"精简整批",@"Minimize All"),NSMakeRect(20,h-44,142,31),self,@selector(finishEvidence:),
               ARBtnSecondary,@"eye.slash").tag=42;
     if (current && idx+1==rows.count)
-        actionBtn(root,L(@"仅复制这张图",@"Copy image only"),NSMakeRect(172,h-44,168,31),self,
+        actionBtn(root,L(@"仅复制这张图",@"Copy Image Only"),NSMakeRect(172,h-44,168,31),self,
             @selector(finishEvidence:),ARBtnSecondary,@"doc.on.doc").tag=43;
-    ARActionButton *back=actionBtn(root,L(@"返回编辑",@"Back to editing"),NSMakeRect(w-172,h-44,152,31),self,
+    ARActionButton *back=actionBtn(root,L(@"返回编辑",@"Back to Editing"),NSMakeRect(w-172,h-44,152,31),self,
         @selector(finishEvidence:),ARBtnPrimary,nil);
     back.tag=NSModalResponseCancel;
     back.keyEquivalent=@"\e";
@@ -287,7 +315,7 @@
         if (row[@"video_path"]) row[@"video_path"]=@"recording";
         [request addObject:row];
     }
-    CGFloat height=MIN(532,MAX(432,NSHeight((NSApp.keyWindow.screen ?: NSScreen.mainScreen).visibleFrame)-60));
+    CGFloat height=MIN(568,MAX(448,NSHeight((NSApp.keyWindow.screen ?: NSScreen.mainScreen).visibleFrame)-56));
     NSPanel *panel=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,656,height)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
         backing:NSBackingStoreBuffered defer:NO];
